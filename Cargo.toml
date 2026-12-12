@@ -9,6 +9,7 @@ anyhow = "1"
 base64 = "0.22"
 chrono = "0.4"
 dirs = "6"
+egui_extras = "0.33"
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 open = "5"
 rusqlite = { version = "0.37", features = ["bundled"] }

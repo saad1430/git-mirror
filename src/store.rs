@@ -16,6 +16,8 @@ pub struct Settings {
     pub theme: String, // "system" | "dark" | "light"
     pub log_to_file: bool,
     pub check_minutes: u32,
+    /// Pure black background when the dark theme is on.
+    pub amoled: bool,
     /// Where kept files go. Empty means the "downloads" folder inside the data folder.
     #[serde(skip_serializing)]
     pub downloads_dir: String,
@@ -23,7 +25,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: "system".into(), log_to_file: false, check_minutes: 30, downloads_dir: String::new() }
+        Self { theme: "system".into(), log_to_file: false, check_minutes: 30, amoled: false, downloads_dir: String::new() }
     }
 }
 
@@ -55,7 +57,8 @@ impl Store {
                 dst TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 keep_files INTEGER NOT NULL DEFAULT 0,
-                issues INTEGER NOT NULL DEFAULT 0);
+                issues INTEGER NOT NULL DEFAULT 0,
+                position INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS synced(
                 dst TEXT NOT NULL COLLATE NOCASE,
@@ -75,7 +78,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS issue_sync(dst TEXT PRIMARY KEY COLLATE NOCASE, since TEXT NOT NULL);",
         )?;
         // Databases from earlier versions don't have the newer columns yet; "duplicate column" is fine.
-        for col in ["keep_files", "issues"] {
+        for col in ["keep_files", "issues", "position"] {
             let _ = s.conn()?.execute(&format!("ALTER TABLE mirrors ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"), []);
         }
         Ok(s)
@@ -93,7 +96,7 @@ impl Store {
 
     pub fn list_mirrors(&self) -> Result<Vec<Mirror>> {
         let c = self.conn()?;
-        let mut st = c.prepare("SELECT src, dst, enabled, keep_files, issues FROM mirrors ORDER BY id")?;
+        let mut st = c.prepare("SELECT src, dst, enabled, keep_files, issues FROM mirrors ORDER BY position, id")?;
         let rows = st.query_map([], |r| {
             Ok(Mirror {
                 src: r.get(0)?,
@@ -108,7 +111,8 @@ impl Store {
 
     pub fn add_mirror(&self, m: &Mirror) -> Result<()> {
         let n = self.conn()?.execute(
-            "INSERT OR IGNORE INTO mirrors(src, dst, enabled, keep_files, issues) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR IGNORE INTO mirrors(src, dst, enabled, keep_files, issues, position)
+             VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM mirrors))",
             params![m.src, m.dst, m.enabled as i64, m.keep_files as i64, m.issues as i64],
         )?;
         if n == 0 {
@@ -119,6 +123,24 @@ impl Store {
 
     pub fn set_enabled(&self, dst: &str, enabled: bool) -> Result<()> {
         self.conn()?.execute("UPDATE mirrors SET enabled=?1 WHERE dst=?2", params![enabled as i64, dst])?;
+        Ok(())
+    }
+
+    /// Moves a mirror up (-1) or down (+1) in the order checks run.
+    pub fn move_mirror(&self, dst: &str, delta: i32) -> Result<()> {
+        let mut order: Vec<String> = self.list_mirrors()?.into_iter().map(|m| m.dst).collect();
+        let Some(i) = order.iter().position(|d| d.eq_ignore_ascii_case(dst)) else { return Ok(()) };
+        let j = i as i64 + delta as i64;
+        if j < 0 || j >= order.len() as i64 {
+            return Ok(());
+        }
+        order.swap(i, j as usize);
+        let mut c = self.conn()?;
+        let tx = c.transaction()?;
+        for (pos, d) in order.iter().enumerate() {
+            tx.execute("UPDATE mirrors SET position=?1 WHERE dst=?2", params![pos as i64 + 1, d])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -160,7 +182,8 @@ impl Store {
         tx.execute("DELETE FROM mirrors", [])?;
         for m in list {
             tx.execute(
-                "INSERT OR IGNORE INTO mirrors(src, dst, enabled, keep_files, issues) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR IGNORE INTO mirrors(src, dst, enabled, keep_files, issues, position)
+             VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM mirrors))",
                 params![m.src, m.dst, m.enabled as i64, m.keep_files as i64, m.issues as i64],
             )?;
         }
@@ -188,6 +211,7 @@ impl Store {
             theme: self.get("theme").filter(|t| matches!(t.as_str(), "system" | "dark" | "light")).unwrap_or(d.theme),
             log_to_file: self.get("log_to_file").map(|v| v == "1").unwrap_or(d.log_to_file),
             check_minutes: self.get("check_minutes").and_then(|v| v.parse().ok()).unwrap_or(d.check_minutes).clamp(1, 1440),
+            amoled: self.get("amoled").map(|v| v == "1").unwrap_or(d.amoled),
             downloads_dir: self.get("downloads_dir").unwrap_or(d.downloads_dir),
         }
     }
@@ -196,6 +220,7 @@ impl Store {
         self.set("theme", &s.theme)?;
         self.set("log_to_file", if s.log_to_file { "1" } else { "0" })?;
         self.set("check_minutes", &s.check_minutes.clamp(1, 1440).to_string())?;
+        self.set("amoled", if s.amoled { "1" } else { "0" })?;
         self.set("downloads_dir", s.downloads_dir.trim())?;
         Ok(())
     }
@@ -352,7 +377,7 @@ mod tests {
     #[test]
     fn settings_and_history_persist() {
         let s = temp_store("persist");
-        let st = Settings { theme: "dark".into(), log_to_file: true, check_minutes: 90, downloads_dir: String::new() };
+        let st = Settings { theme: "dark".into(), log_to_file: true, check_minutes: 90, amoled: true, downloads_dir: String::new() };
         s.save_settings(&st).unwrap();
         assert_eq!(s.load_settings(), st);
         let sig: Signature = [("f.zip".to_string(), 5u64)].into();
@@ -378,6 +403,23 @@ mod tests {
         s.remove_mirror("me/x", true).unwrap();
         assert!(s.issue_map("me/x").unwrap().is_empty());
         assert!(s.issue_since("me/x").is_none());
+    }
+
+    #[test]
+    fn run_order_can_be_changed_and_survives_new_additions() {
+        let s = temp_store("order");
+        for (a, b) in [("a/1", "me/one"), ("a/2", "me/two"), ("a/3", "me/three")] {
+            s.add_mirror(&m(a, b)).unwrap();
+        }
+        let names = |s: &Store| s.list_mirrors().unwrap().into_iter().map(|m| m.dst).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["me/one", "me/two", "me/three"]);
+        s.move_mirror("me/three", -1).unwrap();
+        assert_eq!(names(&s), ["me/one", "me/three", "me/two"]);
+        s.move_mirror("me/one", -1).unwrap(); // already first: nothing happens
+        s.move_mirror("me/two", 1).unwrap(); // already last: nothing happens
+        assert_eq!(names(&s), ["me/one", "me/three", "me/two"]);
+        s.add_mirror(&m("a/4", "me/four")).unwrap();
+        assert_eq!(names(&s).last().unwrap(), "me/four");
     }
 
     #[test]

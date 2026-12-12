@@ -26,10 +26,14 @@ pub enum Event {
     ProgressClear,
     Status { dst: String, text: String },
     NextCheck(Option<chrono::DateTime<chrono::Local>>),
+    /// The mirror (by destination) being worked on right now.
+    Current(Option<String>),
 }
 
 pub enum Cmd {
     CheckNow,
+    /// Check just this mirror (by destination), even while another check is running.
+    CheckOne(String),
 }
 
 static UI: OnceLock<(Sender<Event>, Box<dyn Fn() + Send + Sync>)> = OnceLock::new();
@@ -207,7 +211,7 @@ pub(crate) fn with_retry<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
                     Some(_) => false, // HTTP error status: retrying won't help
                     None => e.downcast_ref::<io::Error>().is_some(),
                 };
-                if !retryable || i == TRIES {
+                if !retryable || i == TRIES || cancelled() {
                     return Err(e);
                 }
                 let wait = 5 * i;
@@ -406,6 +410,34 @@ fn download(ctx: &Ctx, a: &Asset, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Reports how much of the file has been handed to the network, and aborts if the user pressed stop.
+struct ProgressReader<R> {
+    inner: R,
+    sent: u64,
+    total: u64,
+    last: i64,
+    name: String,
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped by user"));
+        }
+        let n = self.inner.read(buf)?;
+        self.sent += n as u64;
+        let pct = if self.total > 0 { (self.sent * 100 / self.total) as i64 } else { 0 };
+        if pct != self.last {
+            self.last = pct;
+            emit(Event::Progress {
+                label: format!("Uploading {} ({} / {})", self.name, fmt_size(self.sent), fmt_size(self.total)),
+                frac: Some(pct as f32 / 100.0),
+            });
+        }
+        Ok(n)
+    }
+}
+
 fn upload(ctx: &Ctx, rel_id: u64, upload_url: &str, a: &Asset, path: &Path) -> Result<()> {
     let dst = &ctx.dst;
     let cur: Vec<Asset> = ctx
@@ -423,7 +455,7 @@ fn upload(ctx: &Ctx, rel_id: u64, upload_url: &str, a: &Asset, path: &Path) -> R
     }
 
     logln!("  uploading {} ({})...", a.name, fmt_size(a.size));
-    emit(Event::Progress { label: format!("Uploading {} ({})", a.name, fmt_size(a.size)), frac: None });
+    emit(Event::Progress { label: format!("Uploading {} (starting...)", a.name), frac: Some(0.0) });
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     ctx.req("POST", upload_url)
@@ -431,7 +463,8 @@ fn upload(ctx: &Ctx, rel_id: u64, upload_url: &str, a: &Asset, path: &Path) -> R
         .set("Content-Type", a.content_type.as_deref().unwrap_or("application/octet-stream"))
         .set("Content-Length", &len.to_string())
         .timeout(Duration::from_secs(900))
-        .send(file)?; // streamed from disk, not loaded into RAM
+        .send(ProgressReader { inner: file, sent: 0, total: len, last: -1, name: a.name.clone() })?; // streamed from disk, not loaded into RAM
+    emit(Event::ProgressClear);
     Ok(())
 }
 
@@ -579,16 +612,26 @@ pub fn spawn_worker(
 fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiver<Cmd>) {
     let client = make_client();
     loop {
-        sync_all(&client, &dir, &store, &token);
+        sync_all(&client, &dir, &store, &token, &rx, None);
         let finished = Instant::now();
         let mut secs = store.load_settings().check_minutes as u64 * 60;
         let mut next = finished + Duration::from_secs(secs);
-        emit(Event::NextCheck(Some(chrono::Local::now() + chrono::Duration::seconds(secs as i64))));
+        let announce = |next: Instant| {
+            let left = next.saturating_duration_since(Instant::now());
+            emit(Event::NextCheck(Some(chrono::Local::now() + chrono::Duration::seconds(left.as_secs() as i64))));
+        };
+        announce(next);
         while rx.try_recv().is_ok() {} // ignore clicks that arrived mid-sync
         let mut ticks = 0u32;
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Cmd::CheckNow) => break,
+                Ok(Cmd::CheckOne(dst)) => {
+                    // Just this one; the schedule for the full check stays as it was
+                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst));
+                    while rx.try_recv().is_ok() {}
+                    announce(next);
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     ticks += 1;
                     // Pick up a changed interval without waiting for the old one to run out
@@ -597,8 +640,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                         if now_secs != secs {
                             secs = now_secs;
                             next = finished + Duration::from_secs(secs);
-                            let left = next.saturating_duration_since(Instant::now());
-                            emit(Event::NextCheck(Some(chrono::Local::now() + chrono::Duration::seconds(left.as_secs() as i64))));
+                            announce(next);
                         }
                     }
                     if Instant::now() >= next {
@@ -612,7 +654,9 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
     }
 }
 
-fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>) {
+/// Runs one round. `only` limits it to a single mirror. While it runs, "check this one" requests
+/// from the window jump to the front of the queue and run as soon as the current mirror is done.
+fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>, rx: &Receiver<Cmd>, only: Option<&str>) {
     CANCEL.store(false, Ordering::SeqCst);
     let token = token.lock().map(|t| t.clone()).unwrap_or_default();
     if token.is_empty() {
@@ -623,24 +667,47 @@ fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<S
     match store.list_mirrors() {
         Err(e) => logln!("Could not read the mirror list: {e:#}"),
         Ok(mirrors) => {
-            if !mirrors.iter().any(|m| m.enabled) {
-                logln!("No enabled mirrors. Add or enable one in the Mirrors tab.");
-            }
-            for m in &mirrors {
-                sync_one(client, dir, store, &token, m);
+            let mut forced: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut queue: std::collections::VecDeque<Mirror> = match only {
+                Some(d) => {
+                    forced.insert(d.to_string());
+                    mirrors.iter().filter(|m| m.dst == d).cloned().collect()
+                }
+                None => {
+                    if !mirrors.iter().any(|m| m.enabled) {
+                        logln!("No enabled mirrors. Add or enable one in the Mirrors tab.");
+                    }
+                    mirrors.iter().cloned().collect()
+                }
+            };
+            loop {
+                while let Ok(cmd) = rx.try_recv() {
+                    if let Cmd::CheckOne(d) = cmd {
+                        if let Some(m) = mirrors.iter().find(|m| m.dst == d) {
+                            logln!("Check requested for {d}: it runs next.");
+                            queue.retain(|q| q.dst != d);
+                            queue.push_front(m.clone());
+                            forced.insert(d);
+                        }
+                    }
+                }
+                let Some(m) = queue.pop_front() else { break };
+                sync_one(client, dir, store, &token, &m, forced.contains(&m.dst));
             }
         }
     }
+    emit(Event::Current(None));
     emit(Event::ProgressClear);
     emit(Event::Busy(false));
 }
 
-fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror) {
+fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror, force: bool) {
     let status = |text: String| emit(Event::Status { dst: m.dst.clone(), text });
-    if !m.enabled {
-        status("Disabled".into());
+    if !m.enabled && !force {
+        status("Off".into());
         return;
     }
+    emit(Event::Current(Some(m.dst.clone())));
     if cancelled() {
         status("Skipped (stopped)".into());
         return;

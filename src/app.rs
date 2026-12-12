@@ -4,10 +4,12 @@ use crate::store::{Export, Settings, Store};
 use crate::sync::{self, Cmd, Event};
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
+use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const MAX_LOG_LINES: usize = 5000;
 const TOKEN_PAGE: &str =
@@ -32,6 +34,8 @@ enum Note {
 }
 
 enum Change {
+    Move(String, i32),
+    CheckOne(String),
     Enabled(String, bool),
     KeepFiles(String, bool),
     Issues(String, bool),
@@ -60,6 +64,9 @@ pub struct App {
     status: HashMap<String, String>,
     log: Vec<String>,
     busy: bool,
+    current: Option<String>,
+    copied: Option<(String, Instant)>,
+    applied_amoled: Option<bool>,
     progress: Option<(String, Option<f32>)>,
     next_check: Option<chrono::DateTime<chrono::Local>>,
 
@@ -126,6 +133,9 @@ impl App {
             status: HashMap::new(),
             log: Vec::new(),
             busy: false,
+            current: None,
+            copied: None,
+            applied_amoled: None,
             progress: None,
             next_check: None,
             new_src: String::new(),
@@ -187,6 +197,7 @@ impl App {
                     }
                 }
                 Event::Busy(b) => self.busy = b,
+                Event::Current(c) => self.current = c,
                 Event::Progress { label, frac } => self.progress = Some((label, frac)),
                 Event::ProgressClear => self.progress = None,
                 Event::Status { dst, text } => {
@@ -261,7 +272,7 @@ impl App {
                     }
                     ui.separator();
                     if self.busy {
-                        if ui.button("Stop after this file").clicked() {
+                        if ui.button("Stop").on_hover_text("Stops the check. A half-finished upload is cleaned up next time.").clicked() {
                             sync::request_stop();
                         }
                         ui.spinner();
@@ -310,6 +321,7 @@ impl App {
 
     fn mirrors_tab(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.style_mut().interaction.selectable_labels = false; // the home screen is for clicking, not selecting text
             if !self.notice.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(AMBER, &self.notice);
@@ -353,49 +365,139 @@ impl App {
         });
     }
 
+    fn link_for(src: &str) -> String {
+        match parse_src(src) {
+            Ok((Some(host), path)) => format!("https://{host}/{path}"),
+            Ok((None, path)) => format!("https://github.com/{path}"),
+            Err(_) => src.to_string(),
+        }
+    }
+
+    /// A repo name that shrinks to fit its column, with a Copy button next to it.
+    fn repo_cell(&mut self, ui: &mut egui::Ui, key: &str, name: &str, link: String) {
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 56.0).max(24.0);
+            ui.scope(|ui| {
+                ui.set_max_width(w);
+                ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
+            });
+            let fresh = matches!(&self.copied, Some((k, t)) if k == key && t.elapsed() < Duration::from_millis(1500));
+            if ui.small_button(if fresh { "Copied" } else { "Copy" }).on_hover_text(format!("Copy {link}")).clicked() {
+                ui.ctx().copy_text(link);
+                self.copied = Some((key.to_string(), Instant::now()));
+            }
+        });
+    }
+
     fn mirror_table(&mut self, ui: &mut egui::Ui) {
         let mut change: Option<Change> = None;
         let mut remove: Option<PendingRemove> = None;
+        let mirrors = self.mirrors.clone();
+        let count = mirrors.len();
+        let token_ok = self.token_set();
+        let busy = self.busy;
+        let current = self.current.clone();
+
         egui::ScrollArea::horizontal().show(ui, |ui| {
-            egui::Grid::new("mirrors").striped(true).num_columns(7).spacing([16.0, 9.0]).show(ui, |ui| {
-                ui.strong("On");
-                ui.strong("Copy from");
-                ui.strong("Into");
-                ui.strong("Keep files").on_hover_text("Keep the downloaded release files on this PC after uploading them");
-                ui.strong("Issues & PRs").on_hover_text("Also copy issues and pull requests (GitHub sources only)");
-                ui.strong("Status");
-                ui.label("");
-                ui.end_row();
-                for m in &self.mirrors {
-                    let mut on = m.enabled;
-                    if ui.checkbox(&mut on, "").on_hover_text("Turn this mirror on or off").changed() {
-                        change = Some(Change::Enabled(m.dst.clone(), on));
-                    }
-                    ui.label(&m.src);
-                    ui.label(&m.dst);
-                    let mut keep = m.keep_files;
-                    if ui.checkbox(&mut keep, "").on_hover_text("Applies to releases copied from now on").changed() {
-                        change = Some(Change::KeepFiles(m.dst.clone(), keep));
-                    }
-                    let mut iss = m.issues;
-                    if ui.checkbox(&mut iss, "").on_hover_text("Slow: about one item per second").changed() {
-                        change = Some(Change::Issues(m.dst.clone(), iss));
-                    }
-                    let text = self.status.get(&m.dst).cloned().unwrap_or_else(|| {
-                        if m.enabled { "Waiting for the next check".into() } else { "Off".into() }
+            TableBuilder::new(ui)
+                .id_salt("mirror_table")
+                .striped(true)
+                .resizable(true)
+                .vscroll(false)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::initial(34.0).at_least(30.0).resizable(false))
+                .column(Column::initial(250.0).at_least(90.0).clip(true))
+                .column(Column::initial(250.0).at_least(90.0).clip(true))
+                .column(Column::initial(84.0).at_least(60.0).clip(true))
+                .column(Column::initial(104.0).at_least(70.0).clip(true))
+                .column(Column::initial(210.0).at_least(80.0).clip(true))
+                .column(Column::remainder().at_least(270.0))
+                .header(24.0, |mut h| {
+                    h.col(|ui| {
+                        ui.strong("On");
                     });
-                    let color = if text.starts_with("Failed") { Color32::LIGHT_RED } else { ui.visuals().text_color() };
-                    let shown: String = text.chars().take(50).collect();
-                    ui.label(RichText::new(shown).color(color)).on_hover_text(text);
-                    if ui.button("Remove").clicked() {
-                        remove = Some(PendingRemove { dst: m.dst.clone(), label: format!("{} into {}", m.src, m.dst), forget: false });
-                    }
-                    ui.end_row();
-                }
-            });
+                    h.col(|ui| {
+                        ui.strong("Copy from");
+                    });
+                    h.col(|ui| {
+                        ui.strong("Into");
+                    });
+                    h.col(|ui| {
+                        ui.strong("Keep files").on_hover_text("Keep the downloaded release files on this PC after uploading them");
+                    });
+                    h.col(|ui| {
+                        ui.strong("Issues & PRs").on_hover_text("Also copy issues and pull requests (GitHub sources only)");
+                    });
+                    h.col(|ui| {
+                        ui.strong("Status");
+                    });
+                    h.col(|ui| {
+                        ui.strong("Order and actions").on_hover_text("Mirrors are checked from top to bottom");
+                    });
+                })
+                .body(|body| {
+                    body.rows(30.0, count, |mut row| {
+                        let idx = row.index();
+                        let m = &mirrors[idx];
+                        row.col(|ui| {
+                            let mut on = m.enabled;
+                            if ui.checkbox(&mut on, "").on_hover_text("Turn this mirror on or off").changed() {
+                                change = Some(Change::Enabled(m.dst.clone(), on));
+                            }
+                        });
+                        row.col(|ui| self.repo_cell(ui, &format!("src:{}", m.dst), &m.src, Self::link_for(&m.src)));
+                        row.col(|ui| self.repo_cell(ui, &format!("dst:{}", m.dst), &m.dst, format!("https://github.com/{}", m.dst)));
+                        row.col(|ui| {
+                            let mut keep = m.keep_files;
+                            if ui.checkbox(&mut keep, "").on_hover_text("Applies to releases copied from now on").changed() {
+                                change = Some(Change::KeepFiles(m.dst.clone(), keep));
+                            }
+                        });
+                        row.col(|ui| {
+                            let mut iss = m.issues;
+                            if ui.checkbox(&mut iss, "").on_hover_text("Slow: about one item per second").changed() {
+                                change = Some(Change::Issues(m.dst.clone(), iss));
+                            }
+                        });
+                        row.col(|ui| {
+                            let text = self.status.get(&m.dst).cloned().unwrap_or_else(|| {
+                                if m.enabled { "Waiting for the next check".into() } else { "Off".into() }
+                            });
+                            let color = if text.starts_with("Failed") { Color32::LIGHT_RED } else { ui.visuals().text_color() };
+                            ui.add(egui::Label::new(RichText::new(&text).color(color)).truncate()).on_hover_text(text);
+                        });
+                        row.col(|ui| {
+                            if ui.add_enabled(idx > 0, egui::Button::new("Up").small()).on_hover_text("Check this earlier").clicked() {
+                                change = Some(Change::Move(m.dst.clone(), -1));
+                            }
+                            if ui.add_enabled(idx + 1 < count, egui::Button::new("Down").small()).on_hover_text("Check this later").clicked() {
+                                change = Some(Change::Move(m.dst.clone(), 1));
+                            }
+                            let running_this = current.as_deref() == Some(m.dst.as_str());
+                            let label = if running_this { "Running..." } else if busy { "Check next" } else { "Check now" };
+                            if ui
+                                .add_enabled(token_ok && !running_this, egui::Button::new(label).small())
+                                .on_hover_text(if busy { "Runs this one as soon as the current mirror is done" } else { "Check only this mirror now" })
+                                .clicked()
+                            {
+                                change = Some(Change::CheckOne(m.dst.clone()));
+                            }
+                            if ui.add(egui::Button::new("Remove").small()).clicked() {
+                                remove = Some(PendingRemove { dst: m.dst.clone(), label: format!("{} into {}", m.src, m.dst), forget: false });
+                            }
+                        });
+                    });
+                });
         });
+        ui.label(RichText::new("Drag the lines between column titles to change their width. Mirrors are checked from top to bottom.").small().weak());
+
         if let Some(c) = change {
             let r = match c {
+                Change::CheckOne(d) => {
+                    self.cmd_tx.send(Cmd::CheckOne(d)).ok();
+                    Ok(())
+                }
+                Change::Move(d, delta) => self.store.move_mirror(&d, delta),
                 Change::Enabled(d, v) => self.store.set_enabled(&d, v),
                 Change::KeepFiles(d, v) => self.store.set_keep_files(&d, v),
                 Change::Issues(d, v) => {
@@ -638,6 +740,13 @@ impl App {
                     changed |= ui.radio_value(&mut self.settings.theme, value.to_string(), label).changed();
                 }
             });
+            if ui
+                .checkbox(&mut self.settings.amoled, "Pure black background in dark mode (AMOLED)")
+                .on_hover_text("Saves battery on OLED screens. Only has an effect while dark mode is on.")
+                .changed()
+            {
+                changed = true;
+            }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Check for new releases every");
@@ -1004,6 +1113,23 @@ impl eframe::App for App {
                 _ => egui::ThemePreference::System,
             });
             self.applied_theme = Some(self.settings.theme.clone());
+        }
+
+        if self.applied_amoled != Some(self.settings.amoled) {
+            let amoled = self.settings.amoled;
+            ctx.style_mut_of(egui::Theme::Dark, |style| {
+                style.visuals = egui::Visuals::dark(); // start from the normal dark look
+                if amoled {
+                    let v = &mut style.visuals;
+                    v.panel_fill = Color32::BLACK;
+                    v.window_fill = Color32::from_gray(8);
+                    v.extreme_bg_color = Color32::BLACK;
+                    v.faint_bg_color = Color32::from_gray(14);
+                    v.widgets.noninteractive.bg_fill = Color32::BLACK;
+                    v.widgets.noninteractive.weak_bg_fill = Color32::BLACK;
+                }
+            });
+            self.applied_amoled = Some(amoled);
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.busy {
