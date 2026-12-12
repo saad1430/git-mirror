@@ -3,28 +3,48 @@
 
 mod app;
 mod config;
+mod store;
 #[macro_use]
 mod sync;
+mod issues;
+
+use std::path::{Path, PathBuf};
+
+/// Where the database, git cache and log live: %LOCALAPPDATA%\Git-Mirror by default. A database
+/// sitting next to the program means "portable mode" and wins.
+fn data_dir(exe_dir: &Path) -> PathBuf {
+    if exe_dir.join("git-mirror.db").exists() {
+        return exe_dir.to_path_buf();
+    }
+    dirs::data_local_dir().map(|d| d.join("Git-Mirror")).unwrap_or_else(|| exe_dir.to_path_buf())
+}
+
+/// The window icon, pre-rendered as raw RGBA (128 x 128) so no image decoder is needed.
+fn icon() -> eframe::egui::IconData {
+    eframe::egui::IconData { rgba: include_bytes!("../assets/icon_128.rgba").to_vec(), width: 128, height: 128 }
+}
 
 fn main() -> eframe::Result<()> {
-    let dir = std::env::current_exe()
+    let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let data = data_dir(&exe_dir);
     let options = eframe::NativeOptions {
-        viewport: egui_viewport(),
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Git-Mirror by Saad1430")
+            .with_app_id("git-mirror")
+            .with_icon(icon())
+            .with_inner_size([980.0, 660.0])
+            .with_min_inner_size([720.0, 460.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "git-mirror",
+        "Git-Mirror by Saad1430",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, dir)))),
+        Box::new(move |cc| match app::App::new(cc, exe_dir, data) {
+            Ok(app) => Ok(Box::new(app)),
+            Err(e) => Err(format!("{e:#}").into()),
+        }),
     )
-}
-
-fn egui_viewport() -> eframe::egui::ViewportBuilder {
-    eframe::egui::ViewportBuilder::default()
-        .with_title("git-mirror")
-        .with_inner_size([960.0, 620.0])
-        .with_min_inner_size([700.0, 420.0])
 }

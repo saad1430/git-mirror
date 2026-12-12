@@ -1,15 +1,18 @@
 //! The window.
-use crate::config::{
-    forget_token, initial_token, load_mirrors, parse_src, save_mirrors, save_token, validate_dst, Mirror,
-};
+use crate::config::{forget_token, initial_token, parse_src, save_token, validate_dst, Mirror};
+use crate::store::{Export, Settings, Store};
 use crate::sync::{self, Cmd, Event};
+use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 const MAX_LOG_LINES: usize = 5000;
+const TOKEN_PAGE: &str =
+    "https://github.com/settings/tokens/new?scopes=repo,workflow&description=git-mirror&default_expires_at=30";
+const AMBER: Color32 = Color32::from_rgb(214, 160, 40);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -18,14 +21,34 @@ enum Tab {
     Settings,
 }
 
-/// Results coming back from short background jobs (creating a repo, ...).
+/// Results coming back from background jobs (creating a repo, file dialogs, token check).
 enum Note {
     Msg(String),
     AddMirror(Mirror, String),
+    ImportReady { export: Export, skipped: usize },
+    Token(std::result::Result<String, String>),
+    Folder(PathBuf),
+    Moved(std::result::Result<String, String>),
+}
+
+enum Change {
+    Enabled(String, bool),
+    KeepFiles(String, bool),
+    Issues(String, bool),
+}
+
+struct PendingRemove {
+    dst: String,
+    label: String,
+    forget: bool,
 }
 
 pub struct App {
-    dir: PathBuf,
+    exe_dir: PathBuf,
+    data_dir: PathBuf,
+    store: Store,
+    settings: Settings,
+    applied_theme: Option<String>,
     token: Arc<Mutex<String>>,
     cmd_tx: Sender<Cmd>,
     ev_rx: Receiver<Event>,
@@ -43,32 +66,56 @@ pub struct App {
     new_src: String,
     new_dst: String,
     new_private: bool,
+    new_keep: bool,
+    new_issues: bool,
     creating: bool,
     notice: String,
-    pending_remove: Option<usize>,
+    pending_remove: Option<PendingRemove>,
+    pending_import: Option<(Export, usize)>,
 
     token_input: String,
     remember_token: bool,
+    token_msg: Option<std::result::Result<String, String>>,
 
+    pending_move: Option<bool>, // Some(true) = to the program folder, Some(false) = back to local app data
+    restart_needed: Option<String>,
     confirm_quit: bool,
     allow_close: bool,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, exe_dir: PathBuf, data_dir: PathBuf) -> Result<Self> {
+        let store = Store::open(data_dir.join("git-mirror.db")).context("could not open the database")?;
+        let settings = store.load_settings();
+        let mut notice = store.import_legacy(&exe_dir).unwrap_or_default();
+
         let token = Arc::new(Mutex::new(initial_token()));
         let (cmd_tx, cmd_rx) = channel();
         let (ev_tx, ev_rx) = channel();
         let (note_tx, note_rx) = channel();
         let egui_ctx = cc.egui_ctx.clone();
-        sync::spawn_worker(dir.clone(), token.clone(), cmd_rx, ev_tx, Box::new(move || egui_ctx.request_repaint()));
+        if settings.log_to_file {
+            sync::set_log_file(Some(data_dir.join("git-mirror.log")));
+        }
+        sync::spawn_worker(
+            data_dir.clone(),
+            store.clone(),
+            token.clone(),
+            cmd_rx,
+            ev_tx,
+            Box::new(move || egui_ctx.request_repaint()),
+        );
 
-        let (mirrors, notice) = match load_mirrors(&dir) {
-            Ok(m) => (m, String::new()),
-            Err(e) => (Vec::new(), format!("Could not read mirrors.json: {e:#}")),
-        };
-        Self {
-            dir,
+        let mirrors = store.list_mirrors().unwrap_or_else(|e| {
+            notice = format!("Could not read the mirror list: {e:#}");
+            Vec::new()
+        });
+        Ok(Self {
+            exe_dir,
+            data_dir,
+            store,
+            settings,
+            applied_theme: None,
             token,
             cmd_tx,
             ev_rx,
@@ -84,18 +131,49 @@ impl App {
             new_src: String::new(),
             new_dst: String::new(),
             new_private: false,
+            new_keep: false,
+            new_issues: false,
             creating: false,
             notice,
             pending_remove: None,
+            pending_import: None,
             token_input: String::new(),
-            remember_token: false,
+            remember_token: cfg!(windows),
+            token_msg: None,
+            pending_move: None,
+            restart_needed: None,
             confirm_quit: false,
             allow_close: false,
-        }
+        })
+    }
+
+    fn token_value(&self) -> String {
+        self.token.lock().map(|t| t.clone()).unwrap_or_default()
     }
 
     fn token_set(&self) -> bool {
-        self.token.lock().map(|t| !t.is_empty()).unwrap_or(false)
+        !self.token_value().is_empty()
+    }
+
+    fn reload(&mut self) {
+        match self.store.list_mirrors() {
+            Ok(m) => self.mirrors = m,
+            Err(e) => self.notice = format!("Could not read the mirror list: {e:#}"),
+        }
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(e) = self.store.save_settings(&self.settings) {
+            self.notice = format!("Could not save settings: {e:#}");
+        }
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.data_dir.join("git-mirror.log")
+    }
+
+    fn apply_settings_side_effects(&mut self) {
+        sync::set_log_file(self.settings.log_to_file.then(|| self.log_path()));
     }
 
     fn drain_events(&mut self) {
@@ -125,42 +203,63 @@ impl App {
                 }
                 Note::AddMirror(m, msg) => {
                     self.creating = false;
-                    self.notice = msg;
-                    self.mirrors.push(m);
-                    self.persist();
-                    self.new_src.clear();
-                    self.new_dst.clear();
+                    match self.store.add_mirror(&m) {
+                        Ok(()) => {
+                            self.notice = msg;
+                            self.new_src.clear();
+                            self.new_dst.clear();
+                        }
+                        Err(e) => self.notice = format!("{e:#}"),
+                    }
+                    self.reload();
                 }
+                Note::ImportReady { export, skipped } => self.pending_import = Some((export, skipped)),
+                Note::Token(r) => self.token_msg = Some(r),
+                Note::Folder(p) => {
+                    self.settings.downloads_dir = p.display().to_string();
+                    self.save_settings();
+                }
+                Note::Moved(r) => match r {
+                    Ok(msg) => self.restart_needed = Some(msg),
+                    Err(e) => self.notice = format!("Could not move the data: {e}"),
+                },
             }
         }
     }
 
-    fn persist(&mut self) {
-        if let Err(e) = save_mirrors(&self.dir, &self.mirrors) {
-            self.notice = format!("Could not save mirrors.json: {e:#}");
-        }
-    }
-
-    /// Checks the add form. Returns the cleaned mirror.
-    fn validated_new(&self) -> Result<Mirror, String> {
+    fn validated_new(&self) -> std::result::Result<Mirror, String> {
         let src = self.new_src.trim().to_string();
         let dst = self.new_dst.trim().to_string();
+        if src.is_empty() || dst.is_empty() {
+            return Err("Fill in both boxes: where to copy from, and which repo to copy into.".into());
+        }
         parse_src(&src).map_err(|e| format!("{e:#}"))?;
         validate_dst(&dst).map_err(|e| format!("{e:#}"))?;
         if self.mirrors.iter().any(|m| m.dst.eq_ignore_ascii_case(&dst)) {
             return Err(format!("{dst} is already the destination of another mirror. Each mirror needs its own repo."));
         }
-        Ok(Mirror { src, dst, enabled: true })
+        Ok(Mirror { src, dst, enabled: true, keep_files: self.new_keep, issues: self.new_issues })
     }
+
+    // ---------- top bar ----------
 
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                ui.label(RichText::new("Git-Mirror").strong().size(17.0));
+                ui.label(RichText::new("by Saad1430").weak());
+                ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Mirrors, "Mirrors");
-                ui.selectable_value(&mut self.tab, Tab::Log, "Log");
+                ui.selectable_value(&mut self.tab, Tab::Log, "Activity");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let dark = ui.visuals().dark_mode;
+                    if ui.button(if dark { "Light mode" } else { "Dark mode" }).clicked() {
+                        self.settings.theme = if dark { "light" } else { "dark" }.into();
+                        self.save_settings();
+                    }
+                    ui.separator();
                     if self.busy {
                         if ui.button("Stop after this file").clicked() {
                             sync::request_stop();
@@ -168,11 +267,16 @@ impl App {
                         ui.spinner();
                         ui.label("Syncing...");
                     } else {
-                        if ui.add_enabled(self.token_set(), egui::Button::new("Check now")).clicked() {
+                        let ready = self.token_set() && !self.mirrors.is_empty();
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Check now"))
+                            .on_disabled_hover_text("Needs a token and at least one mirror")
+                            .clicked()
+                        {
                             self.cmd_tx.send(Cmd::CheckNow).ok();
                         }
                         match (&self.next_check, self.token_set()) {
-                            (_, false) => ui.label("No token set"),
+                            (_, false) => ui.label("Not connected to GitHub"),
                             (Some(t), _) => ui.label(format!("Next check at {}", t.format("%H:%M"))),
                             (None, _) => ui.label("Idle"),
                         };
@@ -202,91 +306,147 @@ impl App {
         });
     }
 
-    fn mirrors_tab(&mut self, ui: &mut egui::Ui) {
-        if !self.notice.is_empty() {
-            ui.horizontal(|ui| {
-                ui.colored_label(Color32::from_rgb(230, 190, 90), &self.notice);
-                if ui.small_button("dismiss").clicked() {
-                    self.notice.clear();
-                }
-            });
-            ui.separator();
-        }
+    // ---------- mirrors tab ----------
 
-        if self.mirrors.is_empty() {
-            ui.label("No mirrors yet. Add one below.");
-        }
-        let mut changed = false;
-        let mut remove = None;
-        egui::ScrollArea::vertical().max_height(ui.available_height() - 190.0).show(ui, |ui| {
-            egui::Grid::new("mirrors").striped(true).num_columns(5).spacing([14.0, 8.0]).show(ui, |ui| {
+    fn mirrors_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if !self.notice.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(AMBER, &self.notice);
+                    if ui.small_button("dismiss").clicked() {
+                        self.notice.clear();
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            if !self.token_set() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.strong("Step 1: connect your GitHub account");
+                    ui.label("git-mirror needs an access token to copy things into your repositories. It takes about a minute.");
+                    if ui.button("Set up my token").clicked() {
+                        self.tab = Tab::Settings;
+                    }
+                });
+                ui.add_space(8.0);
+            }
+
+            ui.heading("Your mirrors");
+            ui.label(
+                RichText::new("A mirror copies every release of a repository (files, notes, tags and code) into a repo of yours, and keeps it up to date.")
+                    .weak(),
+            );
+            ui.add_space(6.0);
+
+            if self.mirrors.is_empty() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label("Nothing is being mirrored yet. Add your first mirror below.");
+                });
+            } else {
+                self.mirror_table(ui);
+            }
+
+            ui.add_space(14.0);
+            self.add_form(ui);
+        });
+    }
+
+    fn mirror_table(&mut self, ui: &mut egui::Ui) {
+        let mut change: Option<Change> = None;
+        let mut remove: Option<PendingRemove> = None;
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            egui::Grid::new("mirrors").striped(true).num_columns(7).spacing([16.0, 9.0]).show(ui, |ui| {
                 ui.strong("On");
-                ui.strong("Source");
-                ui.strong("Destination");
+                ui.strong("Copy from");
+                ui.strong("Into");
+                ui.strong("Keep files").on_hover_text("Keep the downloaded release files on this PC after uploading them");
+                ui.strong("Issues & PRs").on_hover_text("Also copy issues and pull requests (GitHub sources only)");
                 ui.strong("Status");
                 ui.label("");
                 ui.end_row();
-                for (i, m) in self.mirrors.iter_mut().enumerate() {
-                    changed |= ui.checkbox(&mut m.enabled, "").changed();
+                for m in &self.mirrors {
+                    let mut on = m.enabled;
+                    if ui.checkbox(&mut on, "").on_hover_text("Turn this mirror on or off").changed() {
+                        change = Some(Change::Enabled(m.dst.clone(), on));
+                    }
                     ui.label(&m.src);
                     ui.label(&m.dst);
+                    let mut keep = m.keep_files;
+                    if ui.checkbox(&mut keep, "").on_hover_text("Applies to releases copied from now on").changed() {
+                        change = Some(Change::KeepFiles(m.dst.clone(), keep));
+                    }
+                    let mut iss = m.issues;
+                    if ui.checkbox(&mut iss, "").on_hover_text("Slow: about one item per second").changed() {
+                        change = Some(Change::Issues(m.dst.clone(), iss));
+                    }
                     let text = self.status.get(&m.dst).cloned().unwrap_or_else(|| {
-                        if m.enabled { "Waiting for next check".into() } else { "Disabled".into() }
+                        if m.enabled { "Waiting for the next check".into() } else { "Off".into() }
                     });
                     let color = if text.starts_with("Failed") { Color32::LIGHT_RED } else { ui.visuals().text_color() };
-                    let shown: String = text.chars().take(70).collect();
+                    let shown: String = text.chars().take(50).collect();
                     ui.label(RichText::new(shown).color(color)).on_hover_text(text);
                     if ui.button("Remove").clicked() {
-                        remove = Some(i);
+                        remove = Some(PendingRemove { dst: m.dst.clone(), label: format!("{} into {}", m.src, m.dst), forget: false });
                     }
                     ui.end_row();
                 }
             });
         });
-        if changed {
-            self.persist();
+        if let Some(c) = change {
+            let r = match c {
+                Change::Enabled(d, v) => self.store.set_enabled(&d, v),
+                Change::KeepFiles(d, v) => self.store.set_keep_files(&d, v),
+                Change::Issues(d, v) => {
+                    if v {
+                        self.notice = "Issues and pull requests are copied slowly, about one per second, because GitHub limits how fast new content can be created. Big repos can take hours. You can stop and carry on later.".into();
+                    }
+                    self.store.set_issues(&d, v)
+                }
+            };
+            if let Err(e) = r {
+                self.notice = format!("{e:#}");
+            }
+            self.reload();
         }
-        if let Some(i) = remove {
-            self.pending_remove = Some(i);
+        if remove.is_some() {
+            self.pending_remove = remove;
         }
+    }
 
-        ui.add_space(10.0);
+    fn add_form(&mut self, ui: &mut egui::Ui) {
         ui.separator();
-        ui.strong("Add a mirror");
-        ui.horizontal(|ui| {
-            ui.label("Source");
+        ui.add_space(4.0);
+        ui.heading("Add a mirror");
+        egui::Grid::new("add").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Copy from");
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_src)
-                    .hint_text("owner/name  or  https://codeberg.org/owner/name")
-                    .desired_width(380.0),
+                    .hint_text("owner/repo, or a full link like https://codeberg.org/owner/repo")
+                    .desired_width(430.0),
             );
+            ui.end_row();
+            ui.label("Into");
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_dst).hint_text("your-account/new-repo-name").desired_width(280.0));
+                ui.checkbox(&mut self.new_private, "make it private").on_hover_text("Only used when the repo is created for you");
+            });
+            ui.end_row();
+            ui.label("Options");
+            ui.vertical(|ui| {
+                ui.checkbox(&mut self.new_keep, "Keep the downloaded files on this PC");
+                ui.checkbox(&mut self.new_issues, "Also copy issues and pull requests (slow, GitHub sources only)");
+            });
+            ui.end_row();
         });
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label("Destination");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_dst)
-                    .hint_text("your-account/new-mirror-name")
-                    .desired_width(380.0),
-            );
-            ui.checkbox(&mut self.new_private, "private repo");
-        });
-        ui.horizontal(|ui| {
-            if ui.button("Add (destination already exists)").clicked() {
-                match self.validated_new() {
-                    Ok(m) => {
-                        self.mirrors.push(m);
-                        self.persist();
-                        self.new_src.clear();
-                        self.new_dst.clear();
-                        self.notice.clear();
-                    }
-                    Err(e) => self.notice = e,
-                }
-            }
             let can_create = self.token_set() && !self.creating;
             if ui
-                .add_enabled(can_create, egui::Button::new("Create destination on GitHub and add"))
-                .on_disabled_hover_text("Needs a token (Settings tab)")
+                .add_enabled(can_create, egui::Button::new("Create the repo and add"))
+                .on_hover_text("Creates an empty repo under that name on GitHub, then starts mirroring into it")
+                .on_disabled_hover_text("Connect your GitHub token first (Settings)")
                 .clicked()
             {
                 match self.validated_new() {
@@ -294,40 +454,52 @@ impl App {
                     Ok(m) => self.start_create(m),
                 }
             }
+            if ui.button("Add (repo already exists)").clicked() {
+                match self.validated_new() {
+                    Ok(m) => match self.store.add_mirror(&m) {
+                        Ok(()) => {
+                            self.new_src.clear();
+                            self.new_dst.clear();
+                            self.notice.clear();
+                            self.reload();
+                        }
+                        Err(e) => self.notice = format!("{e:#}"),
+                    },
+                    Err(e) => self.notice = e,
+                }
+            }
             if self.creating {
                 ui.spinner();
             }
         });
-        ui.label(
-            RichText::new("Changes are saved immediately and picked up on the next check. Removing a mirror never deletes anything on GitHub.")
-                .small()
-                .weak(),
-        );
+        ui.label(RichText::new("Changes are saved right away. Removing a mirror never deletes anything on GitHub.").small().weak());
     }
 
     fn start_create(&mut self, m: Mirror) {
-        let token = self.token.lock().map(|t| t.clone()).unwrap_or_default();
+        let token = self.token_value();
         let private = self.new_private;
         let tx = self.note_tx.clone();
         self.creating = true;
         self.notice = format!("Creating {}...", m.dst);
         std::thread::spawn(move || {
             let note = match sync::repo_exists(&token, &m.dst) {
-                Ok(true) => Note::AddMirror(m.clone(), format!("{} already exists, mirror added.", m.dst)),
+                Ok(true) => Note::AddMirror(m.clone(), format!("{} already exists, so the mirror was added.", m.dst)),
                 Ok(false) => match sync::create_repo(&token, &m.dst, private) {
                     Ok(url) => Note::AddMirror(m.clone(), format!("Created {url} and added the mirror.")),
                     Err(e) => Note::Msg(format!(
-                        "Could not create {}: {e:#}. The token needs permission to create repositories.",
+                        "Could not create {}: {e:#}. Your token needs permission to create repositories.",
                         m.dst
                     )),
                 },
                 Err(e) => Note::Msg(format!("Could not check {}: {e:#}", m.dst)),
             };
-            let (Note::AddMirror(_, msg) | Note::Msg(msg)) = &note;
+            let (Note::AddMirror(_, msg) | Note::Msg(msg)) = &note else { unreachable!() };
             sync::log(msg.clone());
             tx.send(note).ok();
         });
     }
+
+    // ---------- activity tab ----------
 
     fn log_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
@@ -340,6 +512,9 @@ impl App {
             ui.label(format!("{} lines", self.log.len()));
         });
         ui.separator();
+        if self.log.is_empty() {
+            ui.label(RichText::new("Nothing has happened yet. Activity shows up here while mirrors sync.").weak());
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             for line in &self.log {
                 ui.label(RichText::new(line).monospace());
@@ -347,53 +522,489 @@ impl App {
         });
     }
 
+    // ---------- settings tab ----------
+
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("GitHub token");
-        ui.label(if self.token_set() { "A token is loaded." } else { "No token loaded." });
-        ui.label("It needs the 'repo' and 'workflow' scopes (classic), or Contents + Workflows read/write on the mirror repos (fine-grained).");
-        ui.label("To create repos from this app it also needs permission to create repositories.");
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).hint_text("paste token").desired_width(380.0));
-            if ui.add_enabled(!self.token_input.trim().is_empty(), egui::Button::new("Use this token")).clicked() {
-                let t = self.token_input.trim().to_string();
-                if let Ok(mut g) = self.token.lock() {
-                    *g = t.clone();
-                }
-                self.token_input.clear();
-                self.notice = if self.remember_token {
-                    match save_token(&t) {
-                        Ok(()) => "Token saved to Windows Credential Manager.".into(),
-                        Err(e) => format!("Token is in use, but could not be saved: {e}"),
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if !self.notice.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(AMBER, &self.notice);
+                    if ui.small_button("dismiss").clicked() {
+                        self.notice.clear();
                     }
-                } else {
-                    "Token is in use until you close the app.".into()
+                });
+                ui.add_space(6.0);
+            }
+            self.token_section(ui);
+            ui.add_space(10.0);
+            self.general_section(ui);
+            ui.add_space(10.0);
+            self.files_section(ui);
+            ui.add_space(10.0);
+            self.backup_section(ui);
+            ui.add_space(10.0);
+            self.troubleshooting_section(ui);
+            ui.add_space(16.0);
+        });
+    }
+
+    fn token_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Connect GitHub");
+            ui.label(if self.token_set() { "A token is loaded. You can replace it at any time." } else { "No token yet. Follow these steps:" });
+            ui.add_space(4.0);
+            ui.label("1.  Press the button below. GitHub opens in your browser (log in if it asks).");
+            ui.label("2.  The form is already filled in, with the \"repo\" and \"workflow\" boxes ticked. Leave them.");
+            ui.label("3.  Pick how long the token should last (30 days is a good start), then press the green \"Generate token\" button at the bottom.");
+            ui.label("4.  Copy the token that appears (it starts with ghp_). GitHub only shows it once.");
+            ui.label("5.  Paste it into the box here and press \"Use this token\".");
+            ui.add_space(6.0);
+            if ui.button("Open GitHub to create my token").clicked() {
+                if open::that(TOKEN_PAGE).is_err() {
+                    self.notice = format!("Could not open your browser. Open this link yourself: {TOKEN_PAGE}");
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).hint_text("paste your token here").desired_width(360.0));
+                if ui.add_enabled(!self.token_input.trim().is_empty(), egui::Button::new("Use this token")).clicked() {
+                    self.use_token();
+                }
+            });
+            if cfg!(windows) {
+                ui.checkbox(&mut self.remember_token, "Remember it on this PC (Windows Credential Manager)");
+            }
+            match &self.token_msg {
+                Some(Ok(m)) => {
+                    ui.colored_label(Color32::from_rgb(90, 190, 110), m);
+                }
+                Some(Err(m)) => {
+                    ui.colored_label(Color32::LIGHT_RED, m);
+                }
+                None => {}
+            }
+            if cfg!(windows) && ui.small_button("Forget the saved token").clicked() {
+                self.notice = match forget_token() {
+                    Ok(()) => "Saved token removed. The one in use stays until you close the app.".into(),
+                    Err(e) => format!("Could not remove it: {e}"),
                 };
-                sync::log(self.notice.clone());
-                self.cmd_tx.send(Cmd::CheckNow).ok();
+            }
+            ui.label(RichText::new("The token is never written to the database, the log or backups.").small().weak());
+        });
+    }
+
+    fn use_token(&mut self) {
+        let t = self.token_input.trim().to_string();
+        if let Ok(mut g) = self.token.lock() {
+            *g = t.clone();
+        }
+        self.token_input.clear();
+        if self.remember_token && cfg!(windows) {
+            if let Err(e) = save_token(&t) {
+                self.notice = format!("The token works for now but could not be saved: {e}");
+            }
+        }
+        self.token_msg = None;
+        let tx = self.note_tx.clone();
+        std::thread::spawn(move || {
+            let r = match sync::check_token(&t) {
+                Err(e) => Err(format!("GitHub did not accept this token: {e:#}")),
+                Ok(info) => match info.scopes {
+                    None => Ok(format!("Signed in as {}. (Fine-grained token: make sure it can read and write Contents and Workflows on your mirror repos.)", info.login)),
+                    Some(s) => {
+                        let missing: Vec<&str> = ["repo", "workflow"].into_iter().filter(|w| !s.iter().any(|x| x == w)).collect();
+                        if missing.is_empty() {
+                            Ok(format!("Signed in as {}. The token has the permissions it needs.", info.login))
+                        } else {
+                            Err(format!("Signed in as {}, but the token is missing: {}. Create a new one with the button above.", info.login, missing.join(", ")))
+                        }
+                    }
+                },
+            };
+            tx.send(Note::Token(r)).ok();
+        });
+        self.cmd_tx.send(Cmd::CheckNow).ok();
+    }
+
+    fn general_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("General");
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label("Appearance");
+                for (value, label) in [("system", "Match my computer"), ("light", "Light"), ("dark", "Dark")] {
+                    changed |= ui.radio_value(&mut self.settings.theme, value.to_string(), label).changed();
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Check for new releases every");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.settings.check_minutes).range(1..=1440).suffix(" min"))
+                    .on_hover_text("Drag, or double-click and type a number from 1 to 1440 minutes (24 hours)")
+                    .changed();
+                ui.label(RichText::new(format!("= {}", fmt_minutes(self.settings.check_minutes))).weak());
+            });
+            ui.horizontal(|ui| {
+                ui.label("Quick pick:");
+                for (label, mins) in [("1 min", 1), ("5 min", 5), ("30 min", 30), ("1 hour", 60), ("6 hours", 360), ("24 hours", 1440)] {
+                    if ui.selectable_label(self.settings.check_minutes == mins, label).clicked() {
+                        self.settings.check_minutes = mins;
+                        changed = true;
+                    }
+                }
+            });
+            if changed {
+                self.save_settings();
             }
         });
-        ui.checkbox(&mut self.remember_token, "Remember it in Windows Credential Manager");
-        if ui.button("Forget saved token").clicked() {
-            self.notice = match forget_token() {
-                Ok(()) => "Saved token removed. The token in use stays until you close the app.".into(),
-                Err(e) => format!("Could not remove it: {e}"),
-            };
-        }
-        if !self.notice.is_empty() {
-            ui.colored_label(Color32::from_rgb(230, 190, 90), &self.notice);
-        }
-        ui.add_space(14.0);
-        ui.separator();
-        ui.heading("Files");
-        ui.label(format!("Everything lives in: {}", self.dir.display()));
-        ui.label("mirrors.json, state/ (what's already synced), cache/ (local git clones)");
     }
+
+    fn files_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Kept files and data");
+            ui.label("Downloaded release files are deleted after they are uploaded, unless you tick \"Keep files\" for a mirror.");
+            ui.add_space(4.0);
+            let default_dir = sync::downloads_root(&self.data_dir, &Settings::default());
+            ui.horizontal(|ui| {
+                ui.label("Folder for kept files");
+                let hint = default_dir.display().to_string();
+                if ui.add(egui::TextEdit::singleline(&mut self.settings.downloads_dir).hint_text(hint).desired_width(340.0)).lost_focus() {
+                    self.save_settings();
+                }
+                if cfg!(windows) && ui.button("Browse...").clicked() {
+                    let tx = self.note_tx.clone();
+                    std::thread::spawn(move || {
+                        if let Some(p) = pick_folder() {
+                            tx.send(Note::Folder(p)).ok();
+                        }
+                    });
+                }
+                if ui.button("Open").clicked() {
+                    let dir = sync::downloads_root(&self.data_dir, &self.settings);
+                    std::fs::create_dir_all(&dir).ok();
+                    open::that(dir).ok();
+                }
+            });
+            ui.label(RichText::new("Leave it empty to use the default shown in grey. Files are sorted into one folder per mirror and release.").small().weak());
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            let portable = self.data_dir == self.exe_dir;
+            ui.label(format!(
+                "Git-Mirror keeps its database here ({}): {}",
+                if portable { "next to the program" } else { "in your local app data" },
+                self.data_dir.display()
+            ));
+            ui.horizontal(|ui| {
+                let idle = !self.busy;
+                if portable {
+                    if ui.add_enabled(idle, egui::Button::new("Move data back to local app data")).clicked() {
+                        self.pending_move = Some(false);
+                    }
+                } else if ui.add_enabled(idle, egui::Button::new("Keep data next to the program instead")).clicked() {
+                    self.pending_move = Some(true);
+                }
+            });
+            ui.label(RichText::new("Next to the program is handy for a USB stick or a portable setup. You will need to restart once after moving.").small().weak());
+        });
+    }
+
+    fn backup_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Backup and move to another PC");
+            ui.label("Save all your mirrors and settings to one file, or load them from one. Your token is not included.");
+            ui.horizontal(|ui| {
+                if ui.button("Export to file...").clicked() {
+                    self.export_backup();
+                }
+                if ui.button("Import from file...").clicked() {
+                    self.import_backup();
+                }
+            });
+        });
+    }
+
+    fn troubleshooting_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Troubleshooting");
+            if ui.checkbox(&mut self.settings.log_to_file, "Keep a log file for debugging").changed() {
+                self.save_settings();
+                self.apply_settings_side_effects();
+                if self.settings.log_to_file {
+                    sync::log(format!("Logging to {} is on.", self.log_path().display()));
+                }
+            }
+            ui.label(RichText::new("Off by default. The log lists repo names and errors, never your token.").small().weak());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Open the data folder").clicked() {
+                    open::that(&self.data_dir).ok();
+                }
+                if self.settings.log_to_file && self.log_path().exists() && ui.button("Open the log file").clicked() {
+                    open::that(self.log_path()).ok();
+                }
+            });
+            ui.label(RichText::new(format!("Data folder: {}", self.data_dir.display())).small().weak());
+        });
+    }
+
+    // ---------- backup ----------
+
+    fn export_backup(&mut self) {
+        let json = match self.store.export().and_then(|e| Ok(serde_json::to_string_pretty(&e)?)) {
+            Ok(j) => j,
+            Err(e) => {
+                self.notice = format!("Could not prepare the backup: {e:#}");
+                return;
+            }
+        };
+        let (tx, dir) = (self.note_tx.clone(), self.data_dir.clone());
+        std::thread::spawn(move || {
+            let msg = match pick_save(&dir) {
+                None => return,
+                Some(path) => match std::fs::write(&path, json) {
+                    Ok(()) => format!("Saved your mirrors and settings to {}", path.display()),
+                    Err(e) => format!("Could not save the backup: {e}"),
+                },
+            };
+            tx.send(Note::Msg(msg)).ok();
+        });
+    }
+
+    fn import_backup(&mut self) {
+        let (tx, dir) = (self.note_tx.clone(), self.data_dir.clone());
+        std::thread::spawn(move || {
+            let Some(path) = pick_open(&dir) else { return };
+            let note = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| {
+                serde_json::from_str::<Export>(&t).map_err(|_| "That file is not a git-mirror backup.".to_string())
+            }) {
+                Err(e) => Note::Msg(format!("Could not import: {e}")),
+                Ok(mut export) => {
+                    let before = export.mirrors.len();
+                    export.mirrors.retain(|m| parse_src(&m.src).is_ok() && validate_dst(&m.dst).is_ok());
+                    let skipped = before - export.mirrors.len();
+                    Note::ImportReady { export, skipped }
+                }
+            };
+            tx.send(note).ok();
+        });
+    }
+
+    fn apply_import(&mut self, export: Export, replace: bool) {
+        let result = if replace {
+            self.store.replace_mirrors(&export.mirrors).map(|()| export.mirrors.len())
+        } else {
+            self.store.merge_mirrors(&export.mirrors)
+        };
+        self.settings = export.settings;
+        self.save_settings();
+        self.apply_settings_side_effects();
+        self.notice = match result {
+            Ok(n) if replace => format!("Imported: your list now has {n} mirrors."),
+            Ok(n) => format!("Imported: {n} new mirrors added."),
+            Err(e) => format!("Import failed: {e:#}"),
+        };
+        self.reload();
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(p) = &mut self.pending_remove {
+            let mut action = None;
+            egui::Window::new("Remove this mirror?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(&p.label);
+                ui.label("It is only taken off this list. The repo and its releases stay on GitHub.");
+                ui.checkbox(&mut p.forget, "Also forget what was already copied (everything is checked again if you add it back)");
+                ui.horizontal(|ui| {
+                    if ui.button("Remove").clicked() {
+                        action = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        action = Some(false);
+                    }
+                });
+            });
+            if let Some(go) = action {
+                let (dst, forget) = (p.dst.clone(), p.forget);
+                self.pending_remove = None;
+                if go {
+                    if let Err(e) = self.store.remove_mirror(&dst, forget) {
+                        self.notice = format!("{e:#}");
+                    }
+                    self.status.remove(&dst);
+                    self.reload();
+                }
+            }
+        }
+
+        if let Some((export, skipped)) = &self.pending_import {
+            let mut choice: Option<Option<bool>> = None;
+            egui::Window::new("Import backup").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(format!("{} mirrors found, plus settings (theme: {}, check every {} min).", export.mirrors.len(), export.settings.theme, export.settings.check_minutes));
+                if *skipped > 0 {
+                    ui.colored_label(AMBER, format!("{skipped} entries were skipped because they were not valid."));
+                }
+                ui.label("Merge keeps what you have and adds the new ones. Replace swaps your whole list for the backup.");
+                ui.horizontal(|ui| {
+                    if ui.button("Merge").clicked() {
+                        choice = Some(Some(false));
+                    }
+                    if ui.button("Replace everything").clicked() {
+                        choice = Some(Some(true));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(None);
+                    }
+                });
+            });
+            if let Some(c) = choice {
+                if let Some((export, _)) = self.pending_import.take() {
+                    if let Some(replace) = c {
+                        self.apply_import(export, replace);
+                    }
+                }
+            }
+        }
+
+        if let Some(to_portable) = self.pending_move {
+            let (from, to) = if to_portable {
+                (self.data_dir.clone(), self.exe_dir.clone())
+            } else {
+                (self.data_dir.clone(), local_data_dir())
+            };
+            let mut go = None;
+            egui::Window::new("Move your data?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(format!("From: {}", from.display()));
+                ui.label(format!("To:   {}", to.display()));
+                ui.label("Your mirrors, settings and sync history are copied. Anything already stored at the destination is replaced. Git copies are rebuilt on the next sync, and kept files stay where they are.");
+                ui.horizontal(|ui| {
+                    if ui.button("Move").clicked() {
+                        go = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        go = Some(false);
+                    }
+                });
+            });
+            if let Some(yes) = go {
+                self.pending_move = None;
+                if yes {
+                    let (store, tx) = (self.store.clone(), self.note_tx.clone());
+                    let dest = to.clone();
+                    std::thread::spawn(move || {
+                        let r = move_data(&store, &from, &to, !to_portable).map(|()| format!("Your data is now in {}", dest.display()));
+                        tx.send(Note::Moved(r.map_err(|e| format!("{e:#}")))).ok();
+                    });
+                }
+            }
+        }
+
+        if let Some(msg) = self.restart_needed.clone() {
+            egui::Window::new("Restart needed").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(msg);
+                ui.label("Close Git-Mirror and open it again to use the new location.");
+                if ui.button("Close Git-Mirror").clicked() {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        }
+
+        if self.confirm_quit {
+            egui::Window::new("A transfer is in progress").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label("Quit now? A half-finished upload is detected and redone next time.");
+                ui.horizontal(|ui| {
+                    if ui.button("Quit anyway").clicked() {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Keep running").clicked() {
+                        self.confirm_quit = false;
+                    }
+                });
+            });
+        }
+    }
+}
+
+fn fmt_minutes(m: u32) -> String {
+    match (m / 60, m % 60) {
+        (0, mm) => format!("{mm} min"),
+        (h, 0) => format!("{h} h"),
+        (h, mm) => format!("{h} h {mm} min"),
+    }
+}
+
+pub fn local_data_dir() -> PathBuf {
+    dirs::data_local_dir().map(|d| d.join("Git-Mirror")).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Copies the database (and log) to the new folder. When moving out of the program folder the
+/// old database is renamed, so it is not picked up again.
+fn move_data(store: &Store, from: &Path, to: &Path, retire_source: bool) -> Result<()> {
+    use std::fs;
+    store.checkpoint()?;
+    fs::create_dir_all(to)?;
+    for ext in ["-wal", "-shm"] {
+        fs::remove_file(to.join(format!("git-mirror.db{ext}"))).ok(); // stale leftovers would corrupt the copy
+    }
+    fs::copy(from.join("git-mirror.db"), to.join("git-mirror.db")).context("copying the database")?;
+    if from.join("git-mirror.log").exists() {
+        fs::copy(from.join("git-mirror.log"), to.join("git-mirror.log")).ok();
+    }
+    if retire_source {
+        fs::rename(from.join("git-mirror.db"), from.join("git-mirror.db.moved")).context("retiring the old database")?;
+        for ext in ["-wal", "-shm"] {
+            fs::remove_file(from.join(format!("git-mirror.db{ext}"))).ok();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pick_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new().pick_folder()
+}
+#[cfg(not(windows))]
+fn pick_folder() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn pick_save(_dir: &Path) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_file_name("git-mirror-backup.json").add_filter("git-mirror backup", &["json"]).save_file()
+}
+#[cfg(windows)]
+fn pick_open(_dir: &Path) -> Option<PathBuf> {
+    rfd::FileDialog::new().add_filter("git-mirror backup", &["json"]).pick_file()
+}
+// No native dialog on other systems: use a fixed file in the data folder.
+#[cfg(not(windows))]
+fn pick_save(dir: &Path) -> Option<PathBuf> {
+    Some(dir.join("git-mirror-backup.json"))
+}
+#[cfg(not(windows))]
+fn pick_open(dir: &Path) -> Option<PathBuf> {
+    Some(dir.join("git-mirror-backup.json"))
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+
+        if self.applied_theme.as_deref() != Some(self.settings.theme.as_str()) {
+            ctx.set_theme(match self.settings.theme.as_str() {
+                "dark" => egui::ThemePreference::Dark,
+                "light" => egui::ThemePreference::Light,
+                _ => egui::ThemePreference::System,
+            });
+            self.applied_theme = Some(self.settings.theme.clone());
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.busy {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -407,41 +1018,7 @@ impl eframe::App for App {
             Tab::Log => self.log_tab(ui),
             Tab::Settings => self.settings_tab(ui),
         });
-
-        if let Some(i) = self.pending_remove {
-            let name = self.mirrors.get(i).map(|m| format!("{} -> {}", m.src, m.dst)).unwrap_or_default();
-            egui::Window::new("Remove mirror?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(name);
-                ui.label("It is only removed from the list. The destination repo and its releases stay on GitHub.");
-                ui.horizontal(|ui| {
-                    if ui.button("Remove").clicked() {
-                        if i < self.mirrors.len() {
-                            self.mirrors.remove(i);
-                            self.persist();
-                        }
-                        self.pending_remove = None;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.pending_remove = None;
-                    }
-                });
-            });
-        }
-
-        if self.confirm_quit {
-            egui::Window::new("A transfer is in progress").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label("Quit now? A half-finished upload is detected and redone on the next run.");
-                ui.horizontal(|ui| {
-                    if ui.button("Quit anyway").clicked() {
-                        self.allow_close = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if ui.button("Keep running").clicked() {
-                        self.confirm_quit = false;
-                    }
-                });
-            });
-        }
+        self.dialogs(ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }

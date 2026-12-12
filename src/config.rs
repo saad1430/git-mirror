@@ -1,19 +1,23 @@
 //! mirrors.json and token storage.
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
 
 fn yes() -> bool {
     true
 }
 
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Mirror {
     pub src: String,
     pub dst: String,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Keep the downloaded release files on this PC after they were uploaded.
+    #[serde(default)]
+    pub keep_files: bool,
+    /// Also copy issues and pull requests.
+    #[serde(default)]
+    pub issues: bool,
 }
 
 /// Accepts "owner/name" (GitHub) or a full URL like "https://codeberg.org/owner/name" (Forgejo/Gitea).
@@ -43,28 +47,6 @@ pub fn validate_dst(dst: &str) -> Result<()> {
     if !ok {
         bail!("destination must look like \"owner/name\" (letters, digits, - _ .): {dst}");
     }
-    Ok(())
-}
-
-/// mirrors.json lives next to the executable. A missing file means an empty list.
-pub fn load_mirrors(dir: &Path) -> Result<Vec<Mirror>> {
-    let path = dir.join("mirrors.json");
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let list: Vec<Mirror> = serde_json::from_str(&fs::read_to_string(&path)?)?;
-    for m in &list {
-        parse_src(&m.src)?;
-        validate_dst(&m.dst)?;
-    }
-    Ok(list)
-}
-
-pub fn save_mirrors(dir: &Path, list: &[Mirror]) -> Result<()> {
-    let path = dir.join("mirrors.json");
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(list)?)?;
-    fs::rename(&tmp, &path)?; // the sync thread never sees a half-written file
     Ok(())
 }
 
@@ -132,7 +114,7 @@ mod tests {
 
     #[test]
     fn validates_destination() {
-        assert!(validate_dst("xbox-series/larp-mirror").is_ok());
+        assert!(validate_dst("your-account/some-mirror").is_ok());
         assert!(validate_dst("nope").is_err());
         assert!(validate_dst("a/b c").is_err());
     }

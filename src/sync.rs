@@ -1,8 +1,9 @@
 //! The sync engine. Runs on a background thread and talks to the window through events.
-use crate::config::{load_mirrors, parse_src, Mirror};
+use crate::config::{parse_src, Mirror};
+use crate::store::{Signature, Store};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -14,8 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const API: &str = "https://api.github.com";
-pub const CHECK_INTERVAL: u64 = 30 * 60; // seconds between checks
+pub(crate) const API: &str = "https://api.github.com";
 
 // ---------- talking to the window ----------
 
@@ -34,6 +34,7 @@ pub enum Cmd {
 
 static UI: OnceLock<(Sender<Event>, Box<dyn Fn() + Send + Sync>)> = OnceLock::new();
 static CANCEL: AtomicBool = AtomicBool::new(false);
+static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn emit(e: Event) {
     if let Some((tx, wake)) = UI.get() {
@@ -43,7 +44,29 @@ pub fn emit(e: Event) {
 }
 
 pub fn log(s: String) {
+    if let Some(path) = LOG_FILE.lock().ok().and_then(|g| g.clone()) {
+        append_log(&path, &s);
+    }
     emit(Event::Log(s));
+}
+
+/// Some(path) turns logging to a file on, None turns it off.
+pub fn set_log_file(path: Option<PathBuf>) {
+    if let Ok(mut g) = LOG_FILE.lock() {
+        *g = path;
+    }
+}
+
+fn append_log(path: &Path, text: &str) {
+    if fs::metadata(path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+        fs::rename(path, path.with_extension("old.log")).ok(); // keeps one previous file at most
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        for line in text.split('\n').filter(|l| !l.trim().is_empty()) {
+            writeln!(f, "[{stamp}] {line}").ok();
+        }
+    }
 }
 
 macro_rules! logln {
@@ -55,7 +78,7 @@ pub fn request_stop() {
     CANCEL.store(true, Ordering::SeqCst);
 }
 
-fn cancelled() -> bool {
+pub(crate) fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
 }
 
@@ -96,34 +119,30 @@ struct Release {
     assets: Vec<Asset>,
 }
 
-type Signature = BTreeMap<String, u64>;
-
 fn signature(rel: &Release) -> Signature {
     rel.assets.iter().map(|a| (a.name.clone(), a.size)).collect()
 }
 
-// Same JSON layout as the Python version's larp-state.json, so the file carries over.
-#[derive(Serialize, Deserialize, Default)]
 struct State {
-    #[serde(default)]
     done: BTreeMap<String, Signature>,
 }
 
-struct Ctx {
-    client: ureq::Agent,
-    token: String,
-    dir: PathBuf, // folder next to the executable: cache, state, temp files
-    src: String,  // source repo path, e.g. "owner/name"
-    src_host: Option<String>, // None = GitHub, Some("codeberg.org") = a Forgejo/Gitea server
-    dst: String,  // destination repo, must already exist (empty is best)
+pub(crate) struct Ctx {
+    pub(crate) client: ureq::Agent,
+    pub(crate) token: String,
+    pub(crate) dir: PathBuf, // folder next to the executable: cache, state, temp files
+    pub(crate) src: String,  // source repo path, e.g. "owner/name"
+    pub(crate) src_host: Option<String>, // None = GitHub, Some("codeberg.org") = a Forgejo/Gitea server
+    pub(crate) dst: String,  // destination repo, must already exist (empty is best)
+    pub(crate) store: Store,
+    pub(crate) keep_files: bool,
+    pub(crate) issues: bool,
+    pub(crate) downloads_root: PathBuf,
 }
 
 impl Ctx {
     fn slug(repo: &str) -> String {
         repo.replace('/', "__")
-    }
-    fn state_file(&self) -> PathBuf {
-        self.dir.join("state").join(format!("{}.json", Self::slug(&self.dst)))
     }
     fn cache(&self) -> PathBuf {
         let name = match &self.src_host {
@@ -146,9 +165,9 @@ impl Ctx {
         }
     }
     fn workdir(&self) -> PathBuf {
-        self.dir.join("git-mirror-tmp")
+        self.dir.join("tmp")
     }
-    fn req(&self, method: &str, url: &str) -> ureq::Request {
+    pub(crate) fn req(&self, method: &str, url: &str) -> ureq::Request {
         self.client
             .request(method, url)
             .set("Authorization", &format!("Bearer {}", self.token))
@@ -156,21 +175,11 @@ impl Ctx {
     }
 }
 
-fn load_state(path: &Path) -> State {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn save_state(path: &Path, state: &State) -> Result<()> {
-    if let Some(p) = path.parent() {
-        fs::create_dir_all(p)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(state)?)?;
-    fs::rename(&tmp, path)?; // replaces the old file in one step
-    Ok(())
+/// Makes a release tag or asset name safe to use as a file or folder name.
+fn safe_name(s: &str) -> String {
+    let cleaned: String = s.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() { "_".into() } else { cleaned }
 }
 
 fn fmt_size(n: u64) -> String {
@@ -187,7 +196,7 @@ fn fmt_size(n: u64) -> String {
 // ---------- retry ----------
 
 /// Retries network-level failures (not HTTP error statuses) up to 5 times.
-fn with_retry<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+pub(crate) fn with_retry<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     const TRIES: u64 = 5;
     for i in 1..=TRIES {
         match f() {
@@ -461,15 +470,37 @@ fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path) -> Result<()> {
 
     let upload_url = new.upload_url.split('{').next().unwrap_or("").to_string();
 
+    // With "keep files" on, downloads go to <downloads>/<repo>/<tag>/ and stay there.
+    let keep_dir = if ctx.keep_files {
+        let d = ctx.downloads_root.join(safe_name(&ctx.dst.replace('/', "__"))).join(safe_name(tag));
+        fs::create_dir_all(&d).with_context(|| format!("could not create {}", d.display()))?;
+        if let Some(body) = rel.body.as_deref().filter(|b| !b.trim().is_empty()) {
+            fs::write(d.join("release-notes.md"), body).ok();
+        }
+        Some(d)
+    } else {
+        None
+    };
+
     for a in &rel.assets {
         if new.assets.iter().any(|h| h.name == a.name && h.state == "uploaded") {
             logln!("  skip {} (already uploaded)", a.name);
             continue;
         }
-        let path = workdir.join(&a.name);
-        with_retry(|| download(ctx, a, &path))?;
+        let path = match &keep_dir {
+            Some(d) => d.join(safe_name(&a.name)),
+            None => workdir.join(safe_name(&a.name)),
+        };
+        let on_disk = fs::metadata(&path).map(|m| m.len() == a.size && a.size > 0).unwrap_or(false);
+        if keep_dir.is_some() && on_disk {
+            logln!("  using the copy already on this PC: {}", a.name);
+        } else {
+            with_retry(|| download(ctx, a, &path))?;
+        }
         with_retry(|| upload(ctx, new.id, &upload_url, a, &path))?;
-        fs::remove_file(&path).ok();
+        if keep_dir.is_none() {
+            fs::remove_file(&path).ok();
+        }
         logln!("  uploaded {}", a.name);
     }
     logln!("done {tag} ({kind})");
@@ -505,15 +536,24 @@ fn run_cycle(ctx: &Ctx, state: &mut State) -> Result<()> {
         logln!("\n--- {}/{} ---", i + 1, pending.len());
         copy_release(ctx, rel, &workdir)?;
         state.done.insert(rel.tag_name.clone(), signature(rel));
-        save_state(&ctx.state_file(), state)?; // recorded only after the release fully finishes
+        ctx.store.mark_done(&ctx.dst, &rel.tag_name, &signature(rel))?; // remembered only after the release fully finished
     }
     fs::remove_dir_all(&workdir).ok();
+    if ctx.issues {
+        crate::issues::sync_issues(ctx)?;
+    }
     Ok(())
 }
 
 
 
 // ---------- background worker ----------
+
+/// The folder kept files go to: the user's choice, or "downloads" inside the data folder.
+pub fn downloads_root(data_dir: &Path, settings: &crate::store::Settings) -> PathBuf {
+    let custom = settings.downloads_dir.trim();
+    if custom.is_empty() { data_dir.join("downloads") } else { PathBuf::from(custom) }
+}
 
 fn make_client() -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -526,27 +566,45 @@ fn make_client() -> ureq::Agent {
 
 pub fn spawn_worker(
     dir: PathBuf,
+    store: Store,
     token: Arc<Mutex<String>>,
     rx: Receiver<Cmd>,
     tx: Sender<Event>,
     wake: Box<dyn Fn() + Send + Sync>,
 ) {
     UI.set((tx, wake)).ok();
-    thread::spawn(move || worker_loop(dir, token, rx));
+    thread::spawn(move || worker_loop(dir, store, token, rx));
 }
 
-fn worker_loop(dir: PathBuf, token: Arc<Mutex<String>>, rx: Receiver<Cmd>) {
+fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiver<Cmd>) {
     let client = make_client();
     loop {
-        sync_all(&client, &dir, &token);
-        let next = Instant::now() + Duration::from_secs(CHECK_INTERVAL);
-        emit(Event::NextCheck(Some(chrono::Local::now() + chrono::Duration::seconds(CHECK_INTERVAL as i64))));
+        sync_all(&client, &dir, &store, &token);
+        let finished = Instant::now();
+        let mut secs = store.load_settings().check_minutes as u64 * 60;
+        let mut next = finished + Duration::from_secs(secs);
+        emit(Event::NextCheck(Some(chrono::Local::now() + chrono::Duration::seconds(secs as i64))));
         while rx.try_recv().is_ok() {} // ignore clicks that arrived mid-sync
+        let mut ticks = 0u32;
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Cmd::CheckNow) => break,
-                Err(RecvTimeoutError::Timeout) if Instant::now() >= next => break,
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    ticks += 1;
+                    // Pick up a changed interval without waiting for the old one to run out
+                    if ticks % 4 == 0 {
+                        let now_secs = store.load_settings().check_minutes as u64 * 60;
+                        if now_secs != secs {
+                            secs = now_secs;
+                            next = finished + Duration::from_secs(secs);
+                            let left = next.saturating_duration_since(Instant::now());
+                            emit(Event::NextCheck(Some(chrono::Local::now() + chrono::Duration::seconds(left.as_secs() as i64))));
+                        }
+                    }
+                    if Instant::now() >= next {
+                        break;
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
@@ -554,7 +612,7 @@ fn worker_loop(dir: PathBuf, token: Arc<Mutex<String>>, rx: Receiver<Cmd>) {
     }
 }
 
-fn sync_all(client: &ureq::Agent, dir: &Path, token: &Arc<Mutex<String>>) {
+fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>) {
     CANCEL.store(false, Ordering::SeqCst);
     let token = token.lock().map(|t| t.clone()).unwrap_or_default();
     if token.is_empty() {
@@ -562,14 +620,14 @@ fn sync_all(client: &ureq::Agent, dir: &Path, token: &Arc<Mutex<String>>) {
         return;
     }
     emit(Event::Busy(true));
-    match load_mirrors(dir) {
-        Err(e) => logln!("Could not read mirrors.json: {e:#}"),
+    match store.list_mirrors() {
+        Err(e) => logln!("Could not read the mirror list: {e:#}"),
         Ok(mirrors) => {
             if !mirrors.iter().any(|m| m.enabled) {
                 logln!("No enabled mirrors. Add or enable one in the Mirrors tab.");
             }
             for m in &mirrors {
-                sync_one(client, dir, &token, m);
+                sync_one(client, dir, store, &token, m);
             }
         }
     }
@@ -577,7 +635,7 @@ fn sync_all(client: &ureq::Agent, dir: &Path, token: &Arc<Mutex<String>>) {
     emit(Event::Busy(false));
 }
 
-fn sync_one(client: &ureq::Agent, dir: &Path, token: &str, m: &Mirror) {
+fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror) {
     let status = |text: String| emit(Event::Status { dst: m.dst.clone(), text });
     if !m.enabled {
         status("Disabled".into());
@@ -597,6 +655,7 @@ fn sync_one(client: &ureq::Agent, dir: &Path, token: &str, m: &Mirror) {
             return;
         }
     };
+    let settings = store.load_settings();
     let ctx = Ctx {
         client: client.clone(),
         token: token.to_string(),
@@ -604,8 +663,19 @@ fn sync_one(client: &ureq::Agent, dir: &Path, token: &str, m: &Mirror) {
         src,
         src_host,
         dst: m.dst.clone(),
+        store: store.clone(),
+        keep_files: m.keep_files,
+        issues: m.issues,
+        downloads_root: downloads_root(dir, &settings),
     };
-    let mut state = load_state(&ctx.state_file());
+    let mut state = match store.load_done(&ctx.dst) {
+        Ok(done) => State { done },
+        Err(e) => {
+            logln!("Could not read sync history: {e:#}");
+            status(format!("Failed: {e}"));
+            return;
+        }
+    };
     match run_cycle(&ctx, &mut state) {
         Ok(()) => status(format!("Up to date (checked {})", chrono::Local::now().format("%H:%M"))),
         Err(e) if cancelled() => {
@@ -622,7 +692,7 @@ fn sync_one(client: &ureq::Agent, dir: &Path, token: &str, m: &Mirror) {
 
 // ---------- GitHub repo helpers used by the window ----------
 
-fn api_err(e: ureq::Error) -> anyhow::Error {
+pub(crate) fn api_err(e: ureq::Error) -> anyhow::Error {
     match e {
         ureq::Error::Status(code, resp) => {
             let body = resp.into_string().unwrap_or_default();
@@ -642,6 +712,25 @@ fn gh(client: &ureq::Agent, token: &str, method: &str, url: &str) -> ureq::Reque
         .set("Authorization", &format!("Bearer {token}"))
         .set("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(60))
+}
+
+pub struct TokenInfo {
+    pub login: String,
+    /// None for fine-grained tokens, which don't report scopes.
+    pub scopes: Option<Vec<String>>,
+}
+
+pub fn check_token(token: &str) -> Result<TokenInfo> {
+    #[derive(Deserialize)]
+    struct User {
+        login: String,
+    }
+    let resp = gh(&make_client(), token, "GET", &format!("{API}/user")).call().map_err(api_err)?;
+    let scopes = resp
+        .header("x-oauth-scopes")
+        .map(|h| h.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
+    let user: User = resp.into_json()?;
+    Ok(TokenInfo { login: user.login, scopes })
 }
 
 pub fn repo_exists(token: &str, full: &str) -> Result<bool> {
