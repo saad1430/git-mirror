@@ -8,6 +8,43 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// One finished check, as stored and written to stats/runs.csv.
+#[derive(Clone, Debug, Default)]
+pub struct Run {
+    pub started: String,
+    pub kind: String,
+    pub seconds: i64,
+    pub mirrors: i64,
+    pub releases: i64,
+    pub assets: i64,
+    pub issues: i64,
+    pub down: i64,
+    pub up: i64,
+    pub errors: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Totals {
+    pub runs: i64,
+    pub skipped: i64,
+    pub releases: i64,
+    pub assets: i64,
+    pub issues: i64,
+    pub down: i64,
+    pub up: i64,
+    pub errors: i64,
+    pub first: Option<String>,
+    pub last: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Usage {
+    pub releases: i64,
+    pub down: i64,
+    pub up: i64,
+    pub last_ok: Option<String>,
+}
+
 pub type Signature = BTreeMap<String, u64>;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -18,6 +55,10 @@ pub struct Settings {
     pub check_minutes: u32,
     /// Pure black background when the dark theme is on.
     pub amoled: bool,
+    /// Skip scheduled checks while the connection is metered.
+    pub skip_metered: bool,
+    /// The window's close button hides it to the tray instead of quitting.
+    pub close_to_tray: bool,
     /// Where kept files go. Empty means the "downloads" folder inside the data folder.
     #[serde(skip_serializing)]
     pub downloads_dir: String,
@@ -25,7 +66,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: "system".into(), log_to_file: false, check_minutes: 30, amoled: false, downloads_dir: String::new() }
+        Self { theme: "system".into(), log_to_file: false, check_minutes: 30, amoled: false, skip_metered: false, close_to_tray: false, downloads_dir: String::new() }
     }
 }
 
@@ -75,6 +116,15 @@ impl Store {
                 dst TEXT NOT NULL COLLATE NOCASE,
                 src_comment INTEGER NOT NULL,
                 PRIMARY KEY(dst, src_comment));
+             CREATE TABLE IF NOT EXISTS runs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started TEXT NOT NULL, kind TEXT NOT NULL, seconds INTEGER NOT NULL,
+                mirrors INTEGER NOT NULL, releases INTEGER NOT NULL, assets INTEGER NOT NULL,
+                issues INTEGER NOT NULL, down INTEGER NOT NULL, up INTEGER NOT NULL, errors INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS mirror_usage(
+                dst TEXT PRIMARY KEY COLLATE NOCASE,
+                releases INTEGER NOT NULL DEFAULT 0, down INTEGER NOT NULL DEFAULT 0,
+                up INTEGER NOT NULL DEFAULT 0, last_ok TEXT);
              CREATE TABLE IF NOT EXISTS issue_sync(dst TEXT PRIMARY KEY COLLATE NOCASE, since TEXT NOT NULL);",
         )?;
         // Databases from earlier versions don't have the newer columns yet; "duplicate column" is fine.
@@ -211,6 +261,8 @@ impl Store {
             theme: self.get("theme").filter(|t| matches!(t.as_str(), "system" | "dark" | "light")).unwrap_or(d.theme),
             log_to_file: self.get("log_to_file").map(|v| v == "1").unwrap_or(d.log_to_file),
             check_minutes: self.get("check_minutes").and_then(|v| v.parse().ok()).unwrap_or(d.check_minutes).clamp(1, 1440),
+            skip_metered: self.get("skip_metered").map(|v| v == "1").unwrap_or(d.skip_metered),
+            close_to_tray: self.get("close_to_tray").map(|v| v == "1").unwrap_or(d.close_to_tray),
             amoled: self.get("amoled").map(|v| v == "1").unwrap_or(d.amoled),
             downloads_dir: self.get("downloads_dir").unwrap_or(d.downloads_dir),
         }
@@ -221,6 +273,8 @@ impl Store {
         self.set("log_to_file", if s.log_to_file { "1" } else { "0" })?;
         self.set("check_minutes", &s.check_minutes.clamp(1, 1440).to_string())?;
         self.set("amoled", if s.amoled { "1" } else { "0" })?;
+        self.set("skip_metered", if s.skip_metered { "1" } else { "0" })?;
+        self.set("close_to_tray", if s.close_to_tray { "1" } else { "0" })?;
         self.set("downloads_dir", s.downloads_dir.trim())?;
         Ok(())
     }
@@ -290,6 +344,100 @@ impl Store {
 
     pub fn add_comment(&self, dst: &str, id: i64) -> Result<()> {
         self.conn()?.execute("INSERT OR IGNORE INTO comment_map(dst, src_comment) VALUES (?1, ?2)", params![dst, id])?;
+        Ok(())
+    }
+
+    // ---- statistics ----
+
+    pub fn add_run(&self, r: &Run) -> Result<()> {
+        self.conn()?.execute(
+            "INSERT INTO runs(started, kind, seconds, mirrors, releases, assets, issues, down, up, errors)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![r.started, r.kind, r.seconds, r.mirrors, r.releases, r.assets, r.issues, r.down, r.up, r.errors],
+        )?;
+        Ok(())
+    }
+
+    pub fn totals(&self) -> Result<Totals> {
+        let c = self.conn()?;
+        let t = c.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN kind LIKE 'skipped%' THEN 0 ELSE 1 END), 0),
+                COALESCE(SUM(CASE WHEN kind LIKE 'skipped%' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(releases), 0), COALESCE(SUM(assets), 0), COALESCE(SUM(issues), 0),
+                COALESCE(SUM(down), 0), COALESCE(SUM(up), 0), COALESCE(SUM(errors), 0),
+                MIN(started), MAX(started)
+             FROM runs",
+            [],
+            |r| {
+                Ok(Totals {
+                    runs: r.get(0)?,
+                    skipped: r.get(1)?,
+                    releases: r.get(2)?,
+                    assets: r.get(3)?,
+                    issues: r.get(4)?,
+                    down: r.get(5)?,
+                    up: r.get(6)?,
+                    errors: r.get(7)?,
+                    first: r.get(8)?,
+                    last: r.get(9)?,
+                })
+            },
+        )?;
+        Ok(t)
+    }
+
+    /// The most recent check that actually ran (not a skipped one).
+    pub fn last_run(&self) -> Option<Run> {
+        self.conn()
+            .ok()?
+            .query_row(
+                "SELECT started, kind, seconds, mirrors, releases, assets, issues, down, up, errors
+                 FROM runs WHERE kind NOT LIKE 'skipped%' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| {
+                    Ok(Run {
+                        started: r.get(0)?,
+                        kind: r.get(1)?,
+                        seconds: r.get(2)?,
+                        mirrors: r.get(3)?,
+                        releases: r.get(4)?,
+                        assets: r.get(5)?,
+                        issues: r.get(6)?,
+                        down: r.get(7)?,
+                        up: r.get(8)?,
+                        errors: r.get(9)?,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    pub fn add_mirror_usage(&self, dst: &str, releases: i64, down: i64, up: i64, ok: bool) -> Result<()> {
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        self.conn()?.execute(
+            "INSERT INTO mirror_usage(dst, releases, down, up, last_ok) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(dst) DO UPDATE SET releases=releases+excluded.releases, down=down+excluded.down,
+                up=up+excluded.up, last_ok=COALESCE(excluded.last_ok, last_ok)",
+            params![dst, releases, down, up, if ok { Some(now) } else { None }],
+        )?;
+        Ok(())
+    }
+
+    /// Keys are lower-cased destinations.
+    pub fn mirror_usage(&self) -> Result<HashMap<String, Usage>> {
+        let c = self.conn()?;
+        let mut st = c.prepare("SELECT dst, releases, down, up, last_ok FROM mirror_usage")?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?.to_lowercase(), Usage { releases: r.get(1)?, down: r.get(2)?, up: r.get(3)?, last_ok: r.get(4)? }))
+        })?;
+        Ok(rows.collect::<std::result::Result<HashMap<_, _>, _>>()?)
+    }
+
+    pub fn reset_stats(&self) -> Result<()> {
+        let c = self.conn()?;
+        c.execute("DELETE FROM runs", [])?;
+        c.execute("DELETE FROM mirror_usage", [])?;
         Ok(())
     }
 
@@ -377,7 +525,7 @@ mod tests {
     #[test]
     fn settings_and_history_persist() {
         let s = temp_store("persist");
-        let st = Settings { theme: "dark".into(), log_to_file: true, check_minutes: 90, amoled: true, downloads_dir: String::new() };
+        let st = Settings { theme: "dark".into(), log_to_file: true, check_minutes: 90, amoled: true, skip_metered: true, close_to_tray: true, downloads_dir: String::new() };
         s.save_settings(&st).unwrap();
         assert_eq!(s.load_settings(), st);
         let sig: Signature = [("f.zip".to_string(), 5u64)].into();
@@ -420,6 +568,26 @@ mod tests {
         assert_eq!(names(&s), ["me/one", "me/three", "me/two"]);
         s.add_mirror(&m("a/4", "me/four")).unwrap();
         assert_eq!(names(&s).last().unwrap(), "me/four");
+    }
+
+    #[test]
+    fn statistics_add_up() {
+        let s = temp_store("stats");
+        assert_eq!(s.totals().unwrap().runs, 0);
+        let run = |kind: &str, down: i64| Run { started: "2026-01-01 10:00:00".into(), kind: kind.into(), mirrors: 2, releases: 1, down, up: down / 2, ..Default::default() };
+        s.add_run(&run("manual", 1000)).unwrap();
+        s.add_run(&run("scheduled", 3000)).unwrap();
+        s.add_run(&run("skipped (metered)", 0)).unwrap();
+        let t = s.totals().unwrap();
+        assert_eq!((t.runs, t.skipped, t.down, t.up, t.releases), (2, 1, 4000, 2000, 3));
+        assert_eq!(s.last_run().unwrap().kind, "scheduled");
+        s.add_mirror_usage("Me/X", 2, 100, 50, true).unwrap();
+        s.add_mirror_usage("me/x", 1, 10, 5, false).unwrap();
+        let u = &s.mirror_usage().unwrap()["me/x"];
+        assert_eq!((u.releases, u.down, u.up), (3, 110, 55));
+        assert!(u.last_ok.is_some());
+        s.reset_stats().unwrap();
+        assert_eq!(s.totals().unwrap().runs, 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "git-mirror"
-version = "0.4.1"
+version = "0.5.0"
 description = "Git-Mirror by Saad1430"
 edition = "2021"
 
@@ -20,6 +20,9 @@ ureq = { version = "2.12", features = ["json"] }
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 rfd = "0.15"
+tray-icon = { version = "0.21", default-features = false }
+raw-window-handle = "0.6"
+windows = { version = "0.61", features = ["Networking_Connectivity", "Win32_Foundation", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 winresource = "0.1"

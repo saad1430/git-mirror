@@ -4,7 +4,8 @@
 //! become issues titled "[PR #n] ...". Authors can't be impersonated, so each item and comment
 //! starts with a short "originally by" line. Everything is written slowly, because GitHub
 //! throttles bursts of new content.
-use crate::sync::{api_err, cancelled, emit, with_retry, Ctx, Event, API};
+use crate::stats;
+use crate::sync::{api_err, cancelled, emit, with_retry, Counted, Ctx, Event, API};
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -145,7 +146,8 @@ fn write(ctx: &Ctx, method: &str, url: &str, body: &Value) -> Result<Value> {
         }
         match ctx.req(method, url).timeout(Duration::from_secs(60)).send_json(body.clone()) {
             Ok(r) => {
-                let v = r.into_json().unwrap_or(Value::Null);
+                stats::add_up(body.to_string().len() as u64 + 400);
+                let v = r.json_counted().unwrap_or(Value::Null);
                 thread::sleep(THROTTLE);
                 return Ok(v);
             }
@@ -186,7 +188,7 @@ fn list_items(ctx: &Ctx, since: Option<&str>) -> Result<Vec<Item>> {
             if let Some(s) = since {
                 r = r.query("since", s);
             }
-            Ok(r.timeout(Duration::from_secs(60)).call().map_err(api_err)?.into_json()?)
+            Ok(r.timeout(Duration::from_secs(60)).call().map_err(api_err)?.json_counted()?)
         })?;
         let n = batch.len();
         all.extend(batch);
@@ -207,7 +209,7 @@ fn list_comments(ctx: &Ctx, number: i64, since: Option<&str>) -> Result<Vec<Comm
             if let Some(s) = since {
                 r = r.query("since", s);
             }
-            Ok(r.timeout(Duration::from_secs(60)).call().map_err(api_err)?.into_json()?)
+            Ok(r.timeout(Duration::from_secs(60)).call().map_err(api_err)?.json_counted()?)
         })?;
         let n = batch.len();
         all.extend(batch);
@@ -221,7 +223,7 @@ fn list_comments(ctx: &Ctx, number: i64, since: Option<&str>) -> Result<Vec<Comm
 fn dst_has_issues(ctx: &Ctx) -> Result<bool> {
     let url = format!("{API}/repos/{}/issues", ctx.dst);
     let r: Vec<Value> = with_retry(|| {
-        Ok(ctx.req("GET", &url).query("state", "all").query("per_page", "1").timeout(Duration::from_secs(60)).call().map_err(api_err)?.into_json()?)
+        Ok(ctx.req("GET", &url).query("state", "all").query("per_page", "1").timeout(Duration::from_secs(60)).call().map_err(api_err)?.json_counted()?)
     })?;
     Ok(!r.is_empty())
 }
@@ -234,6 +236,7 @@ fn create(ctx: &Ctx, title: &str, body: &str, labels: &[String]) -> Result<i64> 
         Err(_) if !labels.is_empty() => write(ctx, "POST", &url, &json!({ "title": title, "body": body }))?,
         Err(e) => return Err(e),
     };
+    stats::ISSUES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(serde_json::from_value::<Created>(v)?.number)
 }
 

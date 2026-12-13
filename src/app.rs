@@ -1,7 +1,9 @@
 //! The window.
 use crate::config::{forget_token, initial_token, parse_src, save_token, validate_dst, Mirror};
-use crate::store::{Export, Settings, Store};
+use crate::stats::{self, fmt_bytes, Snapshot};
+use crate::store::{Export, Run, Settings, Store, Totals, Usage};
 use crate::sync::{self, Cmd, Event};
+use crate::{metered, tray};
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -15,11 +17,13 @@ const MAX_LOG_LINES: usize = 5000;
 const TOKEN_PAGE: &str =
     "https://github.com/settings/tokens/new?scopes=repo,workflow&description=git-mirror&default_expires_at=30";
 const AMBER: Color32 = Color32::from_rgb(214, 160, 40);
+const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Mirrors,
     Log,
+    Stats,
     Settings,
 }
 
@@ -28,9 +32,10 @@ enum Note {
     Msg(String),
     AddMirror(Mirror, String),
     ImportReady { export: Export, skipped: usize },
-    Token(std::result::Result<String, String>),
+    Token(std::result::Result<(String, String), String>), // Ok((login, message))
     Folder(PathBuf),
     Moved(std::result::Result<String, String>),
+    Metered(bool),
 }
 
 enum Change {
@@ -75,6 +80,20 @@ pub struct App {
     new_private: bool,
     new_keep: bool,
     new_issues: bool,
+    show_add: bool,
+    reorder: bool,
+    metered: bool,
+    pending_metered: Option<Cmd>,
+    totals: Totals,
+    base: Snapshot,
+    usage: HashMap<String, Usage>,
+    last_run: Option<Run>,
+    confirm_reset: bool,
+    gh_ok: Option<bool>,
+    gh_login: Option<String>,
+    gh_collapse: Option<bool>,
+    settings_active: usize,
+    settings_jump: Option<usize>,
     creating: bool,
     notice: String,
     pending_remove: Option<PendingRemove>,
@@ -102,7 +121,7 @@ impl App {
         let (note_tx, note_rx) = channel();
         let egui_ctx = cc.egui_ctx.clone();
         if settings.log_to_file {
-            sync::set_log_file(Some(data_dir.join("git-mirror.log")));
+            sync::set_log_file(Some(data_dir.join("logs").join("git-mirror.log")));
         }
         sync::spawn_worker(
             data_dir.clone(),
@@ -117,7 +136,7 @@ impl App {
             notice = format!("Could not read the mirror list: {e:#}");
             Vec::new()
         });
-        Ok(Self {
+        let mut app = Self {
             exe_dir,
             data_dir,
             store,
@@ -143,6 +162,20 @@ impl App {
             new_private: false,
             new_keep: false,
             new_issues: false,
+            show_add: false,
+            reorder: false,
+            metered: false,
+            pending_metered: None,
+            totals: Totals::default(),
+            base: Snapshot::default(),
+            usage: HashMap::new(),
+            last_run: None,
+            confirm_reset: false,
+            gh_ok: None,
+            gh_login: None,
+            gh_collapse: None,
+            settings_active: 0,
+            settings_jump: None,
             creating: false,
             notice,
             pending_remove: None,
@@ -154,7 +187,45 @@ impl App {
             restart_needed: None,
             confirm_quit: false,
             allow_close: false,
-        })
+        };
+        app.refresh_stats();
+        let t = app.token_value();
+        if !t.is_empty() {
+            app.spawn_token_check(t); // so the connection badge reflects reality from the start
+        }
+        tray::init(tray::hwnd_of(cc), app.cmd_tx.clone(), cc.egui_ctx.clone());
+        // Watch for the connection becoming metered or not
+        let (tx, ctx) = (app.note_tx.clone(), cc.egui_ctx.clone());
+        std::thread::spawn(move || {
+            let mut last = None;
+            loop {
+                let m = metered::is_metered();
+                if last != Some(m) {
+                    tx.send(Note::Metered(m)).ok();
+                    ctx.request_repaint();
+                    last = Some(m);
+                }
+                std::thread::sleep(Duration::from_secs(20));
+            }
+        });
+        Ok(app)
+    }
+
+    fn refresh_stats(&mut self) {
+        self.totals = self.store.totals().unwrap_or_default();
+        self.base = stats::snapshot();
+        self.usage = self.store.mirror_usage().unwrap_or_default();
+        self.last_run = self.store.last_run();
+    }
+
+    /// Sends a check request, asking first when the connection is metered and the user asked to avoid that.
+    fn request_check(&mut self, cmd: Cmd) {
+        if self.settings.skip_metered && metered::is_metered() {
+            self.metered = true;
+            self.pending_metered = Some(cmd);
+        } else {
+            self.cmd_tx.send(cmd).ok();
+        }
     }
 
     fn token_value(&self) -> String {
@@ -178,8 +249,23 @@ impl App {
         }
     }
 
+    fn logs_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
     fn log_path(&self) -> PathBuf {
-        self.data_dir.join("git-mirror.log")
+        self.logs_dir().join("git-mirror.log")
+    }
+
+    /// Called when "Keep logs" is switched, from either the Console or the Settings page.
+    fn log_toggled(&mut self) {
+        self.save_settings();
+        self.apply_settings_side_effects();
+        if self.settings.log_to_file {
+            sync::log(format!("Keeping logs in {}", self.log_path().display()));
+        } else {
+            sync::log("Stopped keeping logs.".into());
+        }
     }
 
     fn apply_settings_side_effects(&mut self) {
@@ -198,6 +284,7 @@ impl App {
                 }
                 Event::Busy(b) => self.busy = b,
                 Event::Current(c) => self.current = c,
+                Event::RunFinished => self.refresh_stats(),
                 Event::Progress { label, frac } => self.progress = Some((label, frac)),
                 Event::ProgressClear => self.progress = None,
                 Event::Status { dst, text } => {
@@ -219,13 +306,28 @@ impl App {
                             self.notice = msg;
                             self.new_src.clear();
                             self.new_dst.clear();
+                            self.show_add = false;
                         }
                         Err(e) => self.notice = format!("{e:#}"),
                     }
                     self.reload();
                 }
                 Note::ImportReady { export, skipped } => self.pending_import = Some((export, skipped)),
-                Note::Token(r) => self.token_msg = Some(r),
+                Note::Token(r) => {
+                    match &r {
+                        Ok((login, _)) => {
+                            self.gh_ok = Some(true);
+                            self.gh_login = Some(login.clone());
+                            self.gh_collapse = Some(false); // all good: fold the section away
+                        }
+                        Err(_) => {
+                            self.gh_ok = Some(false);
+                            self.gh_collapse = Some(true);
+                        }
+                    }
+                    self.token_msg = Some(r.map(|(_, m)| m));
+                }
+                Note::Metered(m) => self.metered = m,
                 Note::Folder(p) => {
                     self.settings.downloads_dir = p.display().to_string();
                     self.save_settings();
@@ -255,6 +357,7 @@ impl App {
     // ---------- top bar ----------
 
     fn top_bar(&mut self, ctx: &egui::Context) {
+        let mut ask: Option<Cmd> = None;
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -262,13 +365,12 @@ impl App {
                 ui.label(RichText::new("by Saad1430").weak());
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Mirrors, "Mirrors");
-                ui.selectable_value(&mut self.tab, Tab::Log, "Activity");
+                ui.selectable_value(&mut self.tab, Tab::Log, "Console");
+                ui.selectable_value(&mut self.tab, Tab::Stats, "Stats");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let dark = ui.visuals().dark_mode;
-                    if ui.button(if dark { "Light mode" } else { "Dark mode" }).clicked() {
-                        self.settings.theme = if dark { "light" } else { "dark" }.into();
-                        self.save_settings();
+                    if ui.button("Hide to tray").on_hover_text("Keeps Git-Mirror running in the system tray. Right-click the tray icon for the menu.").clicked() {
+                        tray::hide_window(ui.ctx());
                     }
                     ui.separator();
                     if self.busy {
@@ -284,18 +386,24 @@ impl App {
                             .on_disabled_hover_text("Needs a token and at least one mirror")
                             .clicked()
                         {
-                            self.cmd_tx.send(Cmd::CheckNow).ok();
+                            ask = Some(Cmd::CheckNow);
                         }
                         match (&self.next_check, self.token_set()) {
-                            (_, false) => ui.label("Not connected to GitHub"),
-                            (Some(t), _) => ui.label(format!("Next check at {}", t.format("%H:%M"))),
+                            (_, false) => ui.label("Not connected"),
+                            (Some(t), _) => ui.label(format!("Next check {}", t.format("%H:%M"))),
                             (None, _) => ui.label("Idle"),
                         };
+                    }
+                    if self.metered {
+                        ui.colored_label(AMBER, "Metered").on_hover_text("Windows says this connection has a data limit or cost");
                     }
                 });
             });
             ui.add_space(4.0);
         });
+        if let Some(c) = ask {
+            self.request_check(c);
+        }
     }
 
     fn progress_bar(&mut self, ctx: &egui::Context) {
@@ -336,7 +444,7 @@ impl App {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.strong("Step 1: connect your GitHub account");
-                    ui.label("git-mirror needs an access token to copy things into your repositories. It takes about a minute.");
+                    ui.label("Git-Mirror needs an access token to copy things into your repositories. It takes about a minute.");
                     if ui.button("Set up my token").clicked() {
                         self.tab = Tab::Settings;
                     }
@@ -344,7 +452,17 @@ impl App {
                 ui.add_space(8.0);
             }
 
-            ui.heading("Your mirrors");
+            ui.horizontal(|ui| {
+                ui.heading("Your mirrors");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.mirrors.len() > 1 {
+                        let label = if self.reorder { "Done" } else { "Change order" };
+                        if ui.button(label).on_hover_text("Mirrors are checked from top to bottom. Turn this on to move them.").clicked() {
+                            self.reorder = !self.reorder;
+                        }
+                    }
+                });
+            });
             ui.label(
                 RichText::new("A mirror copies every release of a repository (files, notes, tags and code) into a repo of yours, and keeps it up to date.")
                     .weak(),
@@ -354,14 +472,15 @@ impl App {
             if self.mirrors.is_empty() {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label("Nothing is being mirrored yet. Add your first mirror below.");
+                    ui.label("Nothing is being mirrored yet. Press \"Add a mirror\" below to start.");
                 });
             } else {
                 self.mirror_table(ui);
             }
 
             ui.add_space(14.0);
-            self.add_form(ui);
+            self.add_section(ui);
+            ui.add_space(10.0);
         });
     }
 
@@ -373,16 +492,18 @@ impl App {
         }
     }
 
-    /// A repo name that shrinks to fit its column, with a Copy button next to it.
+    /// A repo name that shrinks to fit its column, with a copy icon next to it.
     fn repo_cell(&mut self, ui: &mut egui::Ui, key: &str, name: &str, link: String) {
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 56.0).max(24.0);
+            let w = (ui.available_width() - 36.0).max(24.0);
             ui.scope(|ui| {
                 ui.set_max_width(w);
                 ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
             });
             let fresh = matches!(&self.copied, Some((k, t)) if k == key && t.elapsed() < Duration::from_millis(1500));
-            if ui.small_button(if fresh { "Copied" } else { "Copy" }).on_hover_text(format!("Copy {link}")).clicked() {
+            let icon = RichText::new("\u{1F4CB}").size(15.0).color(if fresh { GREEN } else { ui.visuals().text_color() });
+            let tip = if fresh { "Copied!".to_string() } else { format!("Copy {link}") };
+            if ui.add(egui::Button::new(icon).frame(false)).on_hover_text(tip).clicked() {
                 ui.ctx().copy_text(link);
                 self.copied = Some((key.to_string(), Instant::now()));
             }
@@ -396,26 +517,37 @@ impl App {
         let count = mirrors.len();
         let token_ok = self.token_set();
         let busy = self.busy;
+        let reorder = self.reorder;
         let current = self.current.clone();
 
         egui::ScrollArea::horizontal().show(ui, |ui| {
-            TableBuilder::new(ui)
+            let mut table = TableBuilder::new(ui)
                 .id_salt("mirror_table")
                 .striped(true)
                 .resizable(true)
                 .vscroll(false)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::initial(34.0).at_least(30.0).resizable(false))
-                .column(Column::initial(250.0).at_least(90.0).clip(true))
-                .column(Column::initial(250.0).at_least(90.0).clip(true))
-                .column(Column::initial(84.0).at_least(60.0).clip(true))
-                .column(Column::initial(104.0).at_least(70.0).clip(true))
-                .column(Column::initial(210.0).at_least(80.0).clip(true))
-                .column(Column::remainder().at_least(270.0))
-                .header(24.0, |mut h| {
+                .column(Column::initial(34.0).at_least(30.0).resizable(false));
+            if reorder {
+                table = table.column(Column::exact(76.0));
+            }
+            table
+                .column(Column::initial(230.0).at_least(90.0).clip(true))
+                .column(Column::initial(230.0).at_least(90.0).clip(true))
+                .column(Column::initial(80.0).at_least(60.0).clip(true))
+                .column(Column::initial(100.0).at_least(70.0).clip(true))
+                // Takes whatever width is left, so the last column stays pinned to the right edge
+                .column(Column::remainder().at_least(110.0).resizable(false).clip(true))
+                .column(Column::exact(80.0))
+                .header(26.0, |mut h| {
                     h.col(|ui| {
                         ui.strong("On");
                     });
+                    if reorder {
+                        h.col(|ui| {
+                            ui.strong("Order");
+                        });
+                    }
                     h.col(|ui| {
                         ui.strong("Copy from");
                     });
@@ -431,12 +563,10 @@ impl App {
                     h.col(|ui| {
                         ui.strong("Status");
                     });
-                    h.col(|ui| {
-                        ui.strong("Order and actions").on_hover_text("Mirrors are checked from top to bottom");
-                    });
+                    h.col(|_| {});
                 })
                 .body(|body| {
-                    body.rows(30.0, count, |mut row| {
+                    body.rows(32.0, count, |mut row| {
                         let idx = row.index();
                         let m = &mirrors[idx];
                         row.col(|ui| {
@@ -445,6 +575,16 @@ impl App {
                                 change = Some(Change::Enabled(m.dst.clone(), on));
                             }
                         });
+                        if reorder {
+                            row.col(|ui| {
+                                if icon_btn(ui, "\u{2B06}", "Check this earlier", idx > 0) {
+                                    change = Some(Change::Move(m.dst.clone(), -1));
+                                }
+                                if icon_btn(ui, "\u{2B07}", "Check this later", idx + 1 < count) {
+                                    change = Some(Change::Move(m.dst.clone(), 1));
+                                }
+                            });
+                        }
                         row.col(|ui| self.repo_cell(ui, &format!("src:{}", m.dst), &m.src, Self::link_for(&m.src)));
                         row.col(|ui| self.repo_cell(ui, &format!("dst:{}", m.dst), &m.dst, format!("https://github.com/{}", m.dst)));
                         row.col(|ui| {
@@ -467,34 +607,30 @@ impl App {
                             ui.add(egui::Label::new(RichText::new(&text).color(color)).truncate()).on_hover_text(text);
                         });
                         row.col(|ui| {
-                            if ui.add_enabled(idx > 0, egui::Button::new("Up").small()).on_hover_text("Check this earlier").clicked() {
-                                change = Some(Change::Move(m.dst.clone(), -1));
-                            }
-                            if ui.add_enabled(idx + 1 < count, egui::Button::new("Down").small()).on_hover_text("Check this later").clicked() {
-                                change = Some(Change::Move(m.dst.clone(), 1));
-                            }
                             let running_this = current.as_deref() == Some(m.dst.as_str());
-                            let label = if running_this { "Running..." } else if busy { "Check next" } else { "Check now" };
-                            if ui
-                                .add_enabled(token_ok && !running_this, egui::Button::new(label).small())
-                                .on_hover_text(if busy { "Runs this one as soon as the current mirror is done" } else { "Check only this mirror now" })
-                                .clicked()
-                            {
+                            let tip = if running_this {
+                                "Running now"
+                            } else if busy {
+                                "Check this one next, as soon as the current mirror is done"
+                            } else {
+                                "Check only this mirror now"
+                            };
+                            if icon_btn(ui, "\u{1F504}", tip, token_ok && !running_this) {
                                 change = Some(Change::CheckOne(m.dst.clone()));
                             }
-                            if ui.add(egui::Button::new("Remove").small()).clicked() {
+                            if icon_btn(ui, "\u{1F5D1}", "Remove this mirror", true) {
                                 remove = Some(PendingRemove { dst: m.dst.clone(), label: format!("{} into {}", m.src, m.dst), forget: false });
                             }
                         });
                     });
                 });
         });
-        ui.label(RichText::new("Drag the lines between column titles to change their width. Mirrors are checked from top to bottom.").small().weak());
+        ui.label(RichText::new("Drag the lines between column titles to change their width.").small().weak());
 
         if let Some(c) = change {
             let r = match c {
                 Change::CheckOne(d) => {
-                    self.cmd_tx.send(Cmd::CheckOne(d)).ok();
+                    self.request_check(Cmd::CheckOne(d));
                     Ok(())
                 }
                 Change::Move(d, delta) => self.store.move_mirror(&d, delta),
@@ -517,64 +653,92 @@ impl App {
         }
     }
 
-    fn add_form(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.add_space(4.0);
-        ui.heading("Add a mirror");
-        egui::Grid::new("add").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("Copy from");
+    fn add_section(&mut self, ui: &mut egui::Ui) {
+        if !self.show_add {
+            ui.separator();
+            ui.add_space(6.0);
+            if ui.add(egui::Button::new(RichText::new("+   Add a mirror").size(17.0)).min_size(egui::vec2(250.0, 44.0))).clicked() {
+                self.show_add = true;
+            }
+            return;
+        }
+        let field_margin = egui::Margin::symmetric(10, 8);
+        egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(20)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Add a mirror").heading().size(22.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        self.show_add = false;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            ui.label(RichText::new("Copy from").strong().size(15.0));
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_src)
-                    .hint_text("owner/repo, or a full link like https://codeberg.org/owner/repo")
-                    .desired_width(430.0),
+                    .hint_text("owner/repo   or a full link such as https://codeberg.org/owner/repo")
+                    .margin(field_margin)
+                    .desired_width(f32::INFINITY),
             );
-            ui.end_row();
-            ui.label("Into");
+            ui.label(RichText::new("The repository whose releases you want to copy. GitHub repos can be written as owner/repo.").small().weak());
+            ui.add_space(4.0);
+
+            ui.label(RichText::new("Into").strong().size(15.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_dst)
+                    .hint_text("your-account/new-repo-name")
+                    .margin(field_margin)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.label(RichText::new("Your own GitHub repo that receives the copy. It can be created for you.").small().weak());
+            ui.add_space(4.0);
+
+            ui.label(RichText::new("Options").strong().size(15.0));
+            ui.checkbox(&mut self.new_keep, "Keep the downloaded files on this PC");
+            ui.checkbox(&mut self.new_issues, "Also copy issues and pull requests (slow, GitHub sources only)");
+            ui.checkbox(&mut self.new_private, "Make the new repo private (only when it is created for you)");
+            ui.add_space(8.0);
+
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.new_dst).hint_text("your-account/new-repo-name").desired_width(280.0));
-                ui.checkbox(&mut self.new_private, "make it private").on_hover_text("Only used when the repo is created for you");
-            });
-            ui.end_row();
-            ui.label("Options");
-            ui.vertical(|ui| {
-                ui.checkbox(&mut self.new_keep, "Keep the downloaded files on this PC");
-                ui.checkbox(&mut self.new_issues, "Also copy issues and pull requests (slow, GitHub sources only)");
-            });
-            ui.end_row();
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let can_create = self.token_set() && !self.creating;
-            if ui
-                .add_enabled(can_create, egui::Button::new("Create the repo and add"))
-                .on_hover_text("Creates an empty repo under that name on GitHub, then starts mirroring into it")
-                .on_disabled_hover_text("Connect your GitHub token first (Settings)")
-                .clicked()
-            {
-                match self.validated_new() {
-                    Err(e) => self.notice = e,
-                    Ok(m) => self.start_create(m),
+                let can_create = self.token_set() && !self.creating;
+                let big = |t: &str| egui::Button::new(RichText::new(t).size(15.0)).min_size(egui::vec2(250.0, 38.0));
+                if ui
+                    .add_enabled(can_create, big("Create the repo and add"))
+                    .on_hover_text("Creates an empty repo under that name on GitHub, then starts mirroring into it")
+                    .on_disabled_hover_text("Connect your GitHub token first (Settings)")
+                    .clicked()
+                {
+                    match self.validated_new() {
+                        Err(e) => self.notice = e,
+                        Ok(m) => self.start_create(m),
+                    }
                 }
-            }
-            if ui.button("Add (repo already exists)").clicked() {
-                match self.validated_new() {
-                    Ok(m) => match self.store.add_mirror(&m) {
-                        Ok(()) => {
-                            self.new_src.clear();
-                            self.new_dst.clear();
-                            self.notice.clear();
-                            self.reload();
-                        }
-                        Err(e) => self.notice = format!("{e:#}"),
-                    },
-                    Err(e) => self.notice = e,
+                if ui.add(big("Add (repo already exists)")).clicked() {
+                    match self.validated_new() {
+                        Ok(m) => match self.store.add_mirror(&m) {
+                            Ok(()) => {
+                                self.new_src.clear();
+                                self.new_dst.clear();
+                                self.notice.clear();
+                                self.show_add = false;
+                                self.reload();
+                            }
+                            Err(e) => self.notice = format!("{e:#}"),
+                        },
+                        Err(e) => self.notice = e,
+                    }
                 }
-            }
-            if self.creating {
-                ui.spinner();
+                if self.creating {
+                    ui.spinner();
+                }
+            });
+            if !self.notice.is_empty() {
+                ui.colored_label(AMBER, &self.notice);
             }
         });
-        ui.label(RichText::new("Changes are saved right away. Removing a mirror never deletes anything on GitHub.").small().weak());
     }
 
     fn start_create(&mut self, m: Mirror) {
@@ -601,6 +765,103 @@ impl App {
         });
     }
 
+    // ---------- stats tab ----------
+
+    fn stats_tab(&mut self, ui: &mut egui::Ui) {
+        let now = stats::snapshot();
+        let live = now.since(&self.base); // work done since the totals were last read from the database
+        let t = &self.totals;
+        let all_down = t.down as u64 + live.down;
+        let all_up = t.up as u64 + live.up;
+        let row = |ui: &mut egui::Ui, a: &str, av: String, b: &str, bv: String| {
+            ui.label(a);
+            ui.strong(av);
+            ui.label(b);
+            ui.strong(bv);
+            ui.end_row();
+        };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("Since you opened Git-Mirror");
+                egui::Grid::new("s_session").num_columns(4).spacing([30.0, 6.0]).show(ui, |ui| {
+                    row(ui, "Checks run", now.runs.to_string(), "Releases copied", now.releases.to_string());
+                    row(ui, "Files copied", now.assets.to_string(), "Issues and PRs copied", now.issues.to_string());
+                    row(ui, "Downloaded", fmt_bytes(now.down), "Uploaded", fmt_bytes(now.up));
+                    row(ui, "Internet used (total)", fmt_bytes(now.total()), "Errors", now.errors.to_string());
+                });
+            });
+            ui.add_space(10.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("All time");
+                egui::Grid::new("s_all").num_columns(4).spacing([30.0, 6.0]).show(ui, |ui| {
+                    row(ui, "Checks run", (t.runs as u64 + live.runs).to_string(), "Checks skipped (metered)", t.skipped.to_string());
+                    row(ui, "Releases copied", (t.releases as u64 + live.releases).to_string(), "Files copied", (t.assets as u64 + live.assets).to_string());
+                    row(ui, "Issues and PRs copied", (t.issues as u64 + live.issues).to_string(), "Errors", (t.errors as u64 + live.errors).to_string());
+                    row(ui, "Downloaded", fmt_bytes(all_down), "Uploaded", fmt_bytes(all_up));
+                    row(ui, "Internet used (total)", fmt_bytes(all_down + all_up), "Counting since", t.first.clone().unwrap_or_else(|| "-".into()));
+                });
+            });
+            ui.add_space(10.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("Mirrors");
+                let on = self.mirrors.iter().filter(|m| m.enabled).count();
+                let keep = self.mirrors.iter().filter(|m| m.keep_files).count();
+                let iss = self.mirrors.iter().filter(|m| m.issues).count();
+                ui.label(format!("{} mirrors in total: {} on, {} keeping files, {} copying issues and PRs", self.mirrors.len(), on, keep, iss));
+                if let Some(r) = &self.last_run {
+                    ui.label(format!(
+                        "Last check: {} ({}), {} s, {} mirrors, {} used",
+                        r.started,
+                        r.kind,
+                        r.seconds,
+                        r.mirrors,
+                        fmt_bytes((r.down + r.up) as u64)
+                    ));
+                }
+                if !self.mirrors.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Grid::new("s_mirrors").striped(true).num_columns(5).spacing([24.0, 6.0]).show(ui, |ui| {
+                        for h in ["Mirror", "Releases copied", "Downloaded", "Uploaded", "Last success"] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for m in &self.mirrors {
+                            let u = self.usage.get(&m.dst.to_lowercase()).cloned().unwrap_or_default();
+                            ui.label(&m.dst);
+                            ui.label(u.releases.to_string());
+                            ui.label(fmt_bytes(u.down as u64));
+                            ui.label(fmt_bytes(u.up as u64));
+                            ui.label(u.last_ok.unwrap_or_else(|| "-".into()));
+                            ui.end_row();
+                        }
+                    });
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Open the stats folder").clicked() {
+                    let dir = self.data_dir.join("stats");
+                    std::fs::create_dir_all(&dir).ok();
+                    stats::write_summary(&dir, &self.store);
+                    open::that(dir).ok();
+                }
+                if ui.button("Reset statistics").clicked() {
+                    self.confirm_reset = true;
+                }
+            });
+            ui.label(
+                RichText::new("Every check is also saved in the stats folder (runs.csv and summary.json). Numbers are close estimates of what Git-Mirror sent and received; your provider may count a little more.")
+                    .small()
+                    .weak(),
+            );
+            ui.add_space(10.0);
+        });
+    }
+
     // ---------- activity tab ----------
 
     fn log_tab(&mut self, ui: &mut egui::Ui) {
@@ -611,11 +872,22 @@ impl App {
             if ui.button("Copy all").clicked() {
                 ui.ctx().copy_text(self.log.join("\n"));
             }
+            if ui
+                .checkbox(&mut self.settings.log_to_file, "Keep logs")
+                .on_hover_text("Saves everything shown here to a file in the logs folder, for debugging. Off by default.")
+                .changed()
+            {
+                self.log_toggled();
+            }
+            if self.settings.log_to_file && ui.button("Open logs folder").clicked() {
+                std::fs::create_dir_all(self.logs_dir()).ok();
+                open::that(self.logs_dir()).ok();
+            }
             ui.label(format!("{} lines", self.log.len()));
         });
         ui.separator();
         if self.log.is_empty() {
-            ui.label(RichText::new("Nothing has happened yet. Activity shows up here while mirrors sync.").weak());
+            ui.label(RichText::new("Nothing has happened yet. What Git-Mirror is doing shows up here while mirrors sync.").weak());
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
             for line in &self.log {
@@ -627,73 +899,149 @@ impl App {
     // ---------- settings tab ----------
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if !self.notice.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(AMBER, &self.notice);
-                    if ui.small_button("dismiss").clicked() {
-                        self.notice.clear();
+        const SECTIONS: [&str; 5] = ["General", "Files and data", "GitHub connection", "Backup", "Troubleshooting"];
+
+        // Quick jump list on the left: shows where you are and lets you hop between sections
+        egui::SidePanel::left("settings_nav").resizable(false).exact_width(200.0).show_inside(ui, |ui| {
+            ui.add_space(10.0);
+            ui.label(RichText::new("JUMP TO").small().weak());
+            ui.add_space(6.0);
+            for (i, name) in SECTIONS.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let active = self.settings_active == i;
+                    if ui.selectable_label(active, RichText::new(*name).size(15.0)).clicked() {
+                        self.settings_jump = Some(i);
+                    }
+                    if i == 2 {
+                        if let Some(ok) = self.gh_ok {
+                            paint_status(ui, ok);
+                        }
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(2.0);
             }
-            self.token_section(ui);
-            ui.add_space(10.0);
-            self.general_section(ui);
-            ui.add_space(10.0);
-            self.files_section(ui);
-            ui.add_space(10.0);
-            self.backup_section(ui);
-            ui.add_space(10.0);
-            self.troubleshooting_section(ui);
-            ui.add_space(16.0);
+        });
+
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            let mut tops = [0f32; 5];
+            let out = egui::ScrollArea::vertical().id_salt("settings_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                if !self.notice.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(AMBER, &self.notice);
+                        if ui.small_button("dismiss").clicked() {
+                            self.notice.clear();
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+                for (i, top) in tops.iter_mut().enumerate() {
+                    *top = ui.cursor().top();
+                    if self.settings_jump == Some(i) {
+                        ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, 1.0)), Some(egui::Align::TOP));
+                        self.settings_jump = None;
+                    }
+                    match i {
+                        0 => self.general_section(ui),
+                        1 => self.files_section(ui),
+                        2 => self.token_section(ui),
+                        3 => self.backup_section(ui),
+                        _ => self.troubleshooting_section(ui),
+                    }
+                    ui.add_space(10.0);
+                }
+                ui.add_space(ui.clip_rect().height() * 0.6); // lets the last sections scroll up to the top
+            });
+            let visible_top = out.inner_rect.top();
+            self.settings_active = (0..5).rev().find(|&i| tops[i] <= visible_top + 14.0).unwrap_or(0);
+        });
+    }
+
+    fn spawn_token_check(&self, t: String) {
+        let tx = self.note_tx.clone();
+        std::thread::spawn(move || {
+            let r = match sync::check_token(&t) {
+                Err(e) => Err(format!("GitHub did not accept this token: {e:#}")),
+                Ok(info) => match info.scopes {
+                    None => Ok((info.login.clone(), format!("Signed in as {}. (Fine-grained token: make sure it can read and write Contents and Workflows on your mirror repos.)", info.login))),
+                    Some(s) => {
+                        let missing: Vec<&str> = ["repo", "workflow"].into_iter().filter(|w| !s.iter().any(|x| x == w)).collect();
+                        if missing.is_empty() {
+                            Ok((info.login.clone(), format!("Signed in as {}. The token has the permissions it needs.", info.login)))
+                        } else {
+                            Err(format!("Signed in as {}, but the token is missing: {}. Create a new one with the button above.", info.login, missing.join(", ")))
+                        }
+                    }
+                },
+            };
+            tx.send(Note::Token(r)).ok();
         });
     }
 
     fn token_section(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading("Connect GitHub");
-            ui.label(if self.token_set() { "A token is loaded. You can replace it at any time." } else { "No token yet. Follow these steps:" });
-            ui.add_space(4.0);
-            ui.label("1.  Press the button below. GitHub opens in your browser (log in if it asks).");
-            ui.label("2.  The form is already filled in, with the \"repo\" and \"workflow\" boxes ticked. Leave them.");
-            ui.label("3.  Pick how long the token should last (30 days is a good start), then press the green \"Generate token\" button at the bottom.");
-            ui.label("4.  Copy the token that appears (it starts with ghp_). GitHub only shows it once.");
-            ui.label("5.  Paste it into the box here and press \"Use this token\".");
-            ui.add_space(6.0);
-            if ui.button("Open GitHub to create my token").clicked() {
-                if open::that(TOKEN_PAGE).is_err() {
-                    self.notice = format!("Could not open your browser. Open this link yourself: {TOKEN_PAGE}");
-                }
+            // Open while not connected, folded away once GitHub accepted the token
+            let id = ui.make_persistent_id("github_section");
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, !self.token_set());
+            if let Some(open) = self.gh_collapse.take() {
+                state.set_open(open);
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).hint_text("paste your token here").desired_width(360.0));
-                if ui.add_enabled(!self.token_input.trim().is_empty(), egui::Button::new("Use this token")).clicked() {
-                    self.use_token();
-                }
-            });
-            if cfg!(windows) {
-                ui.checkbox(&mut self.remember_token, "Remember it on this PC (Windows Credential Manager)");
-            }
-            match &self.token_msg {
-                Some(Ok(m)) => {
-                    ui.colored_label(Color32::from_rgb(90, 190, 110), m);
-                }
-                Some(Err(m)) => {
-                    ui.colored_label(Color32::LIGHT_RED, m);
-                }
-                None => {}
-            }
-            if cfg!(windows) && ui.small_button("Forget the saved token").clicked() {
-                self.notice = match forget_token() {
-                    Ok(()) => "Saved token removed. The one in use stays until you close the app.".into(),
-                    Err(e) => format!("Could not remove it: {e}"),
-                };
-            }
-            ui.label(RichText::new("The token is never written to the database, the log or backups.").small().weak());
+            state
+                .show_header(ui, |ui| {
+                    ui.heading("GitHub connection");
+                    match self.gh_ok {
+                        Some(ok) => paint_status(ui, ok),
+                        None if self.token_set() => {
+                            ui.spinner();
+                        }
+                        None => {}
+                    }
+                    if let (Some(true), Some(login)) = (self.gh_ok, &self.gh_login) {
+                        ui.label(RichText::new(format!("signed in as {login}")).weak());
+                    }
+                })
+                .body(|ui| self.token_body(ui));
         });
+    }
+
+    fn token_body(&mut self, ui: &mut egui::Ui) {
+        ui.label(if self.token_set() { "A token is loaded. You can replace it at any time." } else { "No token yet. Follow these steps:" });
+        ui.add_space(4.0);
+        ui.label("1.  Press the button below. GitHub opens in your browser (log in if it asks).");
+        ui.label("2.  The form is already filled in, with the \"repo\" and \"workflow\" boxes ticked. Leave them.");
+        ui.label("3.  Pick how long the token should last (30 days is a good start), then press the green \"Generate token\" button at the bottom.");
+        ui.label("4.  Copy the token that appears (it starts with ghp_). GitHub only shows it once.");
+        ui.label("5.  Paste it into the box here and press \"Use this token\".");
+        ui.add_space(6.0);
+        if ui.button("Open GitHub to create my token").clicked() && open::that(TOKEN_PAGE).is_err() {
+            self.notice = format!("Could not open your browser. Open this link yourself: {TOKEN_PAGE}");
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).hint_text("paste your token here").desired_width(360.0));
+            if ui.add_enabled(!self.token_input.trim().is_empty(), egui::Button::new("Use this token")).clicked() {
+                self.use_token();
+            }
+        });
+        if cfg!(windows) {
+            ui.checkbox(&mut self.remember_token, "Remember it on this PC (Windows Credential Manager)");
+        }
+        match &self.token_msg {
+            Some(Ok(m)) => {
+                ui.colored_label(GREEN, m);
+            }
+            Some(Err(m)) => {
+                ui.colored_label(Color32::LIGHT_RED, m);
+            }
+            None => {}
+        }
+        if cfg!(windows) && ui.small_button("Forget the saved token").clicked() {
+            self.notice = match forget_token() {
+                Ok(()) => "Saved token removed. The one in use stays until you close the app.".into(),
+                Err(e) => format!("Could not remove it: {e}"),
+            };
+        }
+        ui.label(RichText::new("The token is never written to the database, the log or backups.").small().weak());
     }
 
     fn use_token(&mut self) {
@@ -708,24 +1056,8 @@ impl App {
             }
         }
         self.token_msg = None;
-        let tx = self.note_tx.clone();
-        std::thread::spawn(move || {
-            let r = match sync::check_token(&t) {
-                Err(e) => Err(format!("GitHub did not accept this token: {e:#}")),
-                Ok(info) => match info.scopes {
-                    None => Ok(format!("Signed in as {}. (Fine-grained token: make sure it can read and write Contents and Workflows on your mirror repos.)", info.login)),
-                    Some(s) => {
-                        let missing: Vec<&str> = ["repo", "workflow"].into_iter().filter(|w| !s.iter().any(|x| x == w)).collect();
-                        if missing.is_empty() {
-                            Ok(format!("Signed in as {}. The token has the permissions it needs.", info.login))
-                        } else {
-                            Err(format!("Signed in as {}, but the token is missing: {}. Create a new one with the button above.", info.login, missing.join(", ")))
-                        }
-                    }
-                },
-            };
-            tx.send(Note::Token(r)).ok();
-        });
+        self.gh_ok = None;
+        self.spawn_token_check(t);
         self.cmd_tx.send(Cmd::CheckNow).ok();
     }
 
@@ -765,6 +1097,26 @@ impl App {
                     }
                 }
             });
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(2.0);
+            changed |= ui
+                .checkbox(&mut self.settings.skip_metered, "Skip scheduled checks on a metered connection")
+                .on_hover_text("For a phone hotspot or a limited data plan. Checks you start yourself ask first.")
+                .changed();
+            ui.label(
+                RichText::new(format!(
+                    "Right now Windows reports your connection as {}.",
+                    if self.metered { "metered" } else { "not metered" }
+                ))
+                .small()
+                .weak(),
+            );
+            if cfg!(windows) {
+                changed |= ui
+                    .checkbox(&mut self.settings.close_to_tray, "The close button hides Git-Mirror to the tray instead of quitting")
+                    .changed();
+            }
             if changed {
                 self.save_settings();
             }
@@ -843,23 +1195,20 @@ impl App {
             ui.set_width(ui.available_width());
             ui.heading("Troubleshooting");
             if ui.checkbox(&mut self.settings.log_to_file, "Keep a log file for debugging").changed() {
-                self.save_settings();
-                self.apply_settings_side_effects();
-                if self.settings.log_to_file {
-                    sync::log(format!("Logging to {} is on.", self.log_path().display()));
-                }
+                self.log_toggled();
             }
-            ui.label(RichText::new("Off by default. The log lists repo names and errors, never your token.").small().weak());
+            ui.label(RichText::new("Off by default. Logs are saved in the logs folder. They list repo names and errors, never your token.").small().weak());
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                if ui.button("Open the logs folder").clicked() {
+                    std::fs::create_dir_all(self.logs_dir()).ok();
+                    open::that(self.logs_dir()).ok();
+                }
                 if ui.button("Open the data folder").clicked() {
                     open::that(&self.data_dir).ok();
                 }
-                if self.settings.log_to_file && self.log_path().exists() && ui.button("Open the log file").clicked() {
-                    open::that(self.log_path()).ok();
-                }
             });
-            ui.label(RichText::new(format!("Data folder: {}", self.data_dir.display())).small().weak());
+            ui.label(RichText::new(format!("Logs folder: {}", self.logs_dir().display())).small().weak());
         });
     }
 
@@ -1013,6 +1362,45 @@ impl App {
             }
         }
 
+        if self.pending_metered.is_some() {
+            let mut choice = None;
+            egui::Window::new("Metered connection").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label("Your connection is metered (it may have a data limit or cost).");
+                ui.label("A check can download and upload a lot of data. Check anyway?");
+                ui.horizontal(|ui| {
+                    if ui.button("Check anyway").clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button("Not now").clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+            if let Some(yes) = choice {
+                if let Some(cmd) = self.pending_metered.take() {
+                    if yes {
+                        self.cmd_tx.send(cmd).ok();
+                    }
+                }
+            }
+        }
+
+        if self.confirm_reset {
+            egui::Window::new("Reset statistics?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label("This clears the saved totals. Your mirrors and what was already copied are not touched. The stats folder files stay as they are.");
+                ui.horizontal(|ui| {
+                    if ui.button("Reset").clicked() {
+                        self.store.reset_stats().ok();
+                        self.confirm_reset = false;
+                        self.refresh_stats();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_reset = false;
+                    }
+                });
+            });
+        }
+
         if let Some(msg) = self.restart_needed.clone() {
             egui::Window::new("Restart needed").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.label(msg);
@@ -1041,6 +1429,31 @@ impl App {
     }
 }
 
+/// A green tick (ok) or a red cross, drawn by hand so it never depends on a font.
+fn paint_status(ui: &mut egui::Ui, ok: bool) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+    let c = rect.center();
+    let stroke = egui::Stroke::new(2.6_f32, if ok { GREEN } else { Color32::LIGHT_RED });
+    let p = ui.painter();
+    let v = egui::vec2;
+    if ok {
+        p.line_segment([c + v(-6.0, 0.5), c + v(-2.0, 5.0)], stroke);
+        p.line_segment([c + v(-2.0, 5.0), c + v(6.5, -5.5)], stroke);
+    } else {
+        p.line_segment([c + v(-5.0, -5.0), c + v(5.0, 5.0)], stroke);
+        p.line_segment([c + v(-5.0, 5.0), c + v(5.0, -5.0)], stroke);
+    }
+    resp.on_hover_text(if ok { "Connected" } else { "GitHub did not accept the token" });
+}
+
+/// A small icon-only button with a tooltip.
+fn icon_btn(ui: &mut egui::Ui, glyph: &str, tip: &str, enabled: bool) -> bool {
+    ui.add_enabled(enabled, egui::Button::new(RichText::new(glyph).size(16.0)).min_size(egui::vec2(30.0, 26.0)))
+        .on_hover_text(tip)
+        .on_disabled_hover_text(tip)
+        .clicked()
+}
+
 fn fmt_minutes(m: u32) -> String {
     match (m / 60, m % 60) {
         (0, mm) => format!("{mm} min"),
@@ -1063,8 +1476,10 @@ fn move_data(store: &Store, from: &Path, to: &Path, retire_source: bool) -> Resu
         fs::remove_file(to.join(format!("git-mirror.db{ext}"))).ok(); // stale leftovers would corrupt the copy
     }
     fs::copy(from.join("git-mirror.db"), to.join("git-mirror.db")).context("copying the database")?;
-    if from.join("git-mirror.log").exists() {
-        fs::copy(from.join("git-mirror.log"), to.join("git-mirror.log")).ok();
+    let old_log = from.join("logs").join("git-mirror.log");
+    if old_log.exists() {
+        fs::create_dir_all(to.join("logs")).ok();
+        fs::copy(old_log, to.join("logs").join("git-mirror.log")).ok();
     }
     if retire_source {
         fs::rename(from.join("git-mirror.db"), from.join("git-mirror.db.moved")).context("retiring the old database")?;
@@ -1132,9 +1547,14 @@ impl eframe::App for App {
             self.applied_amoled = Some(amoled);
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.busy {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_quit = true;
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if self.settings.close_to_tray && cfg!(windows) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                tray::hide_window(ctx);
+            } else if self.busy {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_quit = true;
+            }
         }
 
         self.top_bar(ctx);
@@ -1142,6 +1562,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Mirrors => self.mirrors_tab(ui),
             Tab::Log => self.log_tab(ui),
+            Tab::Stats => self.stats_tab(ui),
             Tab::Settings => self.settings_tab(ui),
         });
         self.dialogs(ctx);

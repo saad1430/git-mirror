@@ -1,6 +1,7 @@
 //! The sync engine. Runs on a background thread and talks to the window through events.
 use crate::config::{parse_src, Mirror};
-use crate::store::{Signature, Store};
+use crate::stats;
+use crate::store::{Run, Signature, Store};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
@@ -28,6 +29,8 @@ pub enum Event {
     NextCheck(Option<chrono::DateTime<chrono::Local>>),
     /// The mirror (by destination) being worked on right now.
     Current(Option<String>),
+    /// A check finished and its numbers were saved.
+    RunFinished,
 }
 
 pub enum Cmd {
@@ -38,9 +41,18 @@ pub enum Cmd {
 
 static UI: OnceLock<(Sender<Event>, Box<dyn Fn() + Send + Sync>)> = OnceLock::new();
 static CANCEL: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_busy() -> bool {
+    BUSY.load(Ordering::SeqCst)
+}
 static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn emit(e: Event) {
+    if let Event::Busy(b) = &e {
+        BUSY.store(*b, Ordering::SeqCst);
+    }
     if let Some((tx, wake)) = UI.get() {
         tx.send(e).ok();
         wake(); // asks the window to redraw
@@ -65,6 +77,9 @@ fn append_log(path: &Path, text: &str) {
     if fs::metadata(path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
         fs::rename(path, path.with_extension("old.log")).ok(); // keeps one previous file at most
     }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).ok(); // the logs folder is created on first use
+    }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         for line in text.split('\n').filter(|l| !l.trim().is_empty()) {
@@ -75,6 +90,20 @@ fn append_log(path: &Path, text: &str) {
 
 macro_rules! logln {
     ($($a:tt)*) => { $crate::sync::log(format!($($a)*)) };
+}
+
+/// Reads a JSON response and counts its size as downloaded data.
+pub(crate) trait Counted {
+    fn json_counted<T: serde::de::DeserializeOwned>(self) -> Result<T>;
+}
+
+impl Counted for ureq::Response {
+    fn json_counted<T: serde::de::DeserializeOwned>(self) -> Result<T> {
+        let mut buf = Vec::new();
+        self.into_reader().read_to_end(&mut buf)?;
+        stats::add_down(buf.len() as u64 + 400); // 400 is a rough allowance for the headers
+        Ok(serde_json::from_slice(&buf)?)
+    }
 }
 
 /// Asks the running sync to stop after the file it is working on.
@@ -229,10 +258,17 @@ fn pump(mut r: impl Read) {
     let (mut buf, mut line) = ([0u8; 4096], Vec::new());
     let flush = |line: &mut Vec<u8>| {
         let t = String::from_utf8_lossy(line).trim().to_string();
-        if !t.is_empty() {
-            logln!("  git: {t}");
-        }
         line.clear();
+        if t.is_empty() {
+            return;
+        }
+        if let Some((down, n)) = stats::parse_git_bytes(&t) {
+            if down { stats::add_down(n) } else { stats::add_up(n) }
+        }
+        if t.contains('%') && !t.contains("done") {
+            return; // progress frames would flood the log; the final line is kept
+        }
+        logln!("  git: {t}");
     };
     while let Ok(n) = r.read(&mut buf) {
         if n == 0 {
@@ -285,7 +321,7 @@ struct RepoInfo {
 
 fn default_branch(ctx: &Ctx) -> Result<String> {
     let info: RepoInfo = with_retry(|| {
-        Ok(ctx.src_get(&ctx.src_api()).timeout(Duration::from_secs(60)).call()?.into_json()?)
+        Ok(ctx.src_get(&ctx.src_api()).timeout(Duration::from_secs(60)).call()?.json_counted()?)
     })?;
     Ok(info.default_branch)
 }
@@ -312,12 +348,12 @@ fn mirror_git(ctx: &Ctx) -> Result<()> {
 
     if !cache.is_dir() {
         logln!("First run: cloning source repo (one time only)...");
-        git(&["clone", "--bare", &src_url, &cache_s], None)?;
+        git(&["clone", "--bare", "--progress", &src_url, &cache_s], None)?;
     }
 
     logln!("Fetching updates from source...");
     git(
-        &["fetch", &src_url, "--prune", "--force", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"],
+        &["fetch", "--progress", &src_url, "--prune", "--force", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"],
         Some(&cache),
     )?;
 
@@ -328,7 +364,7 @@ fn mirror_git(ctx: &Ctx) -> Result<()> {
 
     let branch = format!("refs/heads/{}", default_branch(ctx)?);
     for refs in [branch.as_str(), "--tags"] {
-        git(&["-c", &hdr, "push", &dst_url, refs], Some(&cache))?;
+        git(&["-c", &hdr, "push", "--progress", &dst_url, refs], Some(&cache))?;
     }
     Ok(())
 }
@@ -347,7 +383,7 @@ fn list_source_releases(ctx: &Ctx) -> Result<Vec<Release>> {
                 .query("page", &page.to_string())
                 .timeout(Duration::from_secs(60))
                 .call()?
-                .into_json()?)
+                .json_counted()?)
         })?;
         if batch.is_empty() {
             break;
@@ -365,7 +401,7 @@ fn get_release(ctx: &Ctx, tag: &str) -> Result<Option<Release>> {
             .timeout(Duration::from_secs(60))
             .call()
         {
-            Ok(r) => Ok(Some(r.into_json()?)),
+            Ok(r) => Ok(Some(r.json_counted()?)),
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -390,6 +426,7 @@ fn download(ctx: &Ctx, a: &Asset, path: &Path) -> Result<()> {
         }
         file.write_all(&buf[..n])?;
         got += n as u64;
+        stats::add_down(n as u64);
         let pct = if a.size > 0 { (got * 100 / a.size) as i64 } else { 0 };
         if pct != last {
             emit(Event::Progress {
@@ -426,6 +463,7 @@ impl<R: Read> Read for ProgressReader<R> {
         }
         let n = self.inner.read(buf)?;
         self.sent += n as u64;
+        stats::add_up(n as u64);
         let pct = if self.total > 0 { (self.sent * 100 / self.total) as i64 } else { 0 };
         if pct != self.last {
             self.last = pct;
@@ -445,7 +483,7 @@ fn upload(ctx: &Ctx, rel_id: u64, upload_url: &str, a: &Asset, path: &Path) -> R
         .query("per_page", "100")
         .timeout(Duration::from_secs(60))
         .call()?
-        .into_json()?;
+        .json_counted()?;
     for x in cur.iter().filter(|x| x.name == a.name) {
         if x.state == "uploaded" && x.size == a.size {
             return Ok(()); // an earlier attempt actually succeeded
@@ -494,7 +532,7 @@ fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path) -> Result<()> {
                     .req("POST", &format!("{API}/repos/{dst}/releases"))
                     .timeout(Duration::from_secs(60))
                     .send_json(&payload)?
-                    .into_json()?)
+                    .json_counted()?)
             })?;
             logln!("  release created");
             r
@@ -535,8 +573,10 @@ fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path) -> Result<()> {
             fs::remove_file(&path).ok();
         }
         logln!("  uploaded {}", a.name);
+        stats::ASSETS.fetch_add(1, Ordering::Relaxed);
     }
     logln!("done {tag} ({kind})");
+    stats::RELEASES.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -611,8 +651,13 @@ pub fn spawn_worker(
 
 fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiver<Cmd>) {
     let client = make_client();
+    let mut kind = "startup";
     loop {
-        sync_all(&client, &dir, &store, &token, &rx, None);
+        if kind == "manual" {
+            sync_all(&client, &dir, &store, &token, &rx, None, kind);
+        } else {
+            run_due(&client, &dir, &store, &token, &rx, kind);
+        }
         let finished = Instant::now();
         let mut secs = store.load_settings().check_minutes as u64 * 60;
         let mut next = finished + Duration::from_secs(secs);
@@ -625,10 +670,13 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
         let mut ticks = 0u32;
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(Cmd::CheckNow) => break,
+                Ok(Cmd::CheckNow) => {
+                    kind = "manual";
+                    break;
+                }
                 Ok(Cmd::CheckOne(dst)) => {
                     // Just this one; the schedule for the full check stays as it was
-                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst));
+                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single");
                     while rx.try_recv().is_ok() {}
                     announce(next);
                 }
@@ -644,6 +692,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                         }
                     }
                     if Instant::now() >= next {
+                        kind = "scheduled";
                         break;
                     }
                 }
@@ -656,7 +705,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
 
 /// Runs one round. `only` limits it to a single mirror. While it runs, "check this one" requests
 /// from the window jump to the front of the queue and run as soon as the current mirror is done.
-fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>, rx: &Receiver<Cmd>, only: Option<&str>) {
+fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>, rx: &Receiver<Cmd>, only: Option<&str>, kind: &str) {
     CANCEL.store(false, Ordering::SeqCst);
     let token = token.lock().map(|t| t.clone()).unwrap_or_default();
     if token.is_empty() {
@@ -664,6 +713,8 @@ fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<S
         return;
     }
     emit(Event::Busy(true));
+    let (t0, started, before) = (Instant::now(), chrono::Local::now(), stats::snapshot());
+    let mut checked = 0i64;
     match store.list_mirrors() {
         Err(e) => logln!("Could not read the mirror list: {e:#}"),
         Ok(mirrors) => {
@@ -692,25 +743,64 @@ fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<S
                     }
                 }
                 let Some(m) = queue.pop_front() else { break };
-                sync_one(client, dir, store, &token, &m, forced.contains(&m.dst));
+                if sync_one(client, dir, store, &token, &m, forced.contains(&m.dst)) {
+                    checked += 1;
+                }
             }
         }
     }
     emit(Event::Current(None));
     emit(Event::ProgressClear);
+    if checked > 0 {
+        let d = stats::snapshot().since(&before);
+        let run = Run {
+            started: started.format("%Y-%m-%d %H:%M:%S").to_string(),
+            kind: kind.to_string(),
+            seconds: t0.elapsed().as_secs() as i64,
+            mirrors: checked,
+            releases: d.releases as i64,
+            assets: d.assets as i64,
+            issues: d.issues as i64,
+            down: d.down as i64,
+            up: d.up as i64,
+            errors: d.errors as i64,
+        };
+        stats::RUNS.fetch_add(1, Ordering::Relaxed);
+        store.add_run(&run).ok();
+        stats::write_files(dir, store, &run);
+        emit(Event::RunFinished);
+    }
     emit(Event::Busy(false));
 }
 
-fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror, force: bool) {
+/// A check that was due but skipped because the connection is metered.
+fn record_skip(dir: &Path, store: &Store) {
+    let run = Run { started: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), kind: "skipped (metered)".into(), ..Default::default() };
+    store.add_run(&run).ok();
+    stats::write_files(dir, store, &run);
+    emit(Event::RunFinished);
+}
+
+/// Scheduled and startup checks respect the "skip on metered connections" setting.
+fn run_due(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>, rx: &Receiver<Cmd>, kind: &str) {
+    if store.load_settings().skip_metered && crate::metered::is_metered() {
+        logln!("Skipped this check: the connection is metered. (You can change this in Settings.)");
+        record_skip(dir, store);
+        return;
+    }
+    sync_all(client, dir, store, token, rx, None, kind);
+}
+
+fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror, force: bool) -> bool {
     let status = |text: String| emit(Event::Status { dst: m.dst.clone(), text });
     if !m.enabled && !force {
         status("Off".into());
-        return;
+        return false;
     }
     emit(Event::Current(Some(m.dst.clone())));
     if cancelled() {
         status("Skipped (stopped)".into());
-        return;
+        return false;
     }
     logln!("\n==================== {} -> {} ====================", m.src, m.dst);
     status("Checking...".into());
@@ -719,10 +809,12 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
         Err(e) => {
             logln!("Bad source: {e:#}");
             status(format!("Failed: {e}"));
-            return;
+            stats::ERRORS.fetch_add(1, Ordering::Relaxed);
+            return true;
         }
     };
     let settings = store.load_settings();
+    let before = stats::snapshot();
     let ctx = Ctx {
         client: client.clone(),
         token: token.to_string(),
@@ -740,10 +832,18 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
         Err(e) => {
             logln!("Could not read sync history: {e:#}");
             status(format!("Failed: {e}"));
-            return;
+            stats::ERRORS.fetch_add(1, Ordering::Relaxed);
+            return true;
         }
     };
-    match run_cycle(&ctx, &mut state) {
+    let outcome = run_cycle(&ctx, &mut state);
+    let used = stats::snapshot().since(&before);
+    let ok = outcome.is_ok();
+    if !ok {
+        stats::ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
+    store.add_mirror_usage(&m.dst, used.releases as i64, used.down as i64, used.up as i64, ok).ok();
+    match outcome {
         Ok(()) => status(format!("Up to date (checked {})", chrono::Local::now().format("%H:%M"))),
         Err(e) if cancelled() => {
             logln!("Stopped: {e:#}");
@@ -755,6 +855,7 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
             status(format!("Failed: {e:#}"));
         }
     }
+    true
 }
 
 // ---------- GitHub repo helpers used by the window ----------
@@ -796,7 +897,7 @@ pub fn check_token(token: &str) -> Result<TokenInfo> {
     let scopes = resp
         .header("x-oauth-scopes")
         .map(|h| h.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
-    let user: User = resp.into_json()?;
+    let user: User = resp.json_counted()?;
     Ok(TokenInfo { login: user.login, scopes })
 }
 
@@ -820,7 +921,7 @@ pub fn create_repo(token: &str, full: &str, private: bool) -> Result<String> {
     }
     let client = make_client();
     let (owner, name) = full.split_once('/').context("expected owner/name")?;
-    let me: User = gh(&client, token, "GET", &format!("{API}/user")).call().map_err(api_err)?.into_json()?;
+    let me: User = gh(&client, token, "GET", &format!("{API}/user")).call().map_err(api_err)?.json_counted()?;
     let url = if owner.eq_ignore_ascii_case(&me.login) {
         format!("{API}/user/repos")
     } else {
@@ -834,7 +935,7 @@ pub fn create_repo(token: &str, full: &str, private: bool) -> Result<String> {
             "auto_init": false,
         }))
         .map_err(api_err)?
-        .into_json()?;
+        .json_counted()?;
     Ok(repo.html_url)
 }
 
