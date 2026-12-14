@@ -12,7 +12,61 @@ pub fn is_metered() -> bool {
     check().unwrap_or(false)
 }
 
-#[cfg(not(windows))]
+/// Linux: asks NetworkManager whether the connection used for the default route is metered.
+#[cfg(target_os = "linux")]
+pub fn is_metered() -> bool {
+    use std::process::Command;
+    let run = |prog: &str, args: &[&str]| -> Option<String> {
+        let out = Command::new(prog).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+    };
+    let Some(route) = run("ip", &["route", "show", "default"]) else { return false };
+    let Some(dev) = default_device(&route) else { return false };
+    run("nmcli", &["-g", "GENERAL.METERED", "device", "show", &dev]).map(|s| nm_says_metered(&s)).unwrap_or(false)
+}
+
+/// "default via 192.168.1.1 dev wlan0 proto dhcp" -> "wlan0"
+#[cfg(any(target_os = "linux", test))]
+fn default_device(route_output: &str) -> Option<String> {
+    let mut words = route_output.lines().next()?.split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "dev" {
+            return words.next().map(str::to_string);
+        }
+    }
+    None
+}
+
+/// NetworkManager says "yes", "no", "unknown", and "(guessed)" variants of each.
+#[cfg(any(target_os = "linux", test))]
+fn nm_says_metered(output: &str) -> bool {
+    output.trim().to_lowercase().starts_with("yes")
+}
+
+/// macOS and other systems have no simple way to ask, so the connection counts as not metered.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn is_metered() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_default_network_device() {
+        assert_eq!(default_device("default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n"), Some("wlan0".into()));
+        assert_eq!(default_device(""), None);
+        assert_eq!(default_device("default via 10.0.0.1"), None);
+    }
+
+    #[test]
+    fn reads_networkmanager_answers() {
+        assert!(nm_says_metered("yes\n"));
+        assert!(nm_says_metered("yes (guessed)"));
+        assert!(!nm_says_metered("no"));
+        assert!(!nm_says_metered("no (guessed)"));
+        assert!(!nm_says_metered("unknown"));
+        assert!(!nm_says_metered(""));
+    }
 }

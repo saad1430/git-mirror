@@ -1,15 +1,16 @@
 [package]
 name = "git-mirror"
-version = "0.5.0"
-description = "Git-Mirror by Saad1430"
+version = "0.5.1"
+description = "Mirror releases from GitHub and other Git servers into your own repositories"
+authors = ["Saad1430"]
 edition = "2021"
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
 chrono = "0.4"
 dirs = "6"
 egui_extras = "0.33"
+git2 = { version = "0.20", default-features = false, features = ["https", "vendored-libgit2"] }
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 open = "5"
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -24,8 +25,33 @@ tray-icon = { version = "0.21", default-features = false }
 raw-window-handle = "0.6"
 windows = { version = "0.61", features = ["Networking_Connectivity", "Win32_Foundation", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+rfd = "0.15"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+# Statically linked, so the Linux build doesn't depend on which OpenSSL version a distro ships
+openssl = { version = "0.10", features = ["vendored"] }
+
 [build-dependencies]
 winresource = "0.1"
+
+[package.metadata.deb]
+name = "git-mirror"
+maintainer = "Saad1430"
+copyright = "Saad1430"
+section = "utils"
+priority = "optional"
+extended-description = "Git-Mirror copies the releases (files, notes, tags and code) of repositories from GitHub, Codeberg and other Git servers into repositories of your own, and keeps them up to date."
+depends = "$auto, ca-certificates, libgl1, libxkbcommon0"
+recommends = "xdg-desktop-portal, gnome-keyring | kwalletmanager, network-manager"
+assets = [
+    ["target/release/git-mirror", "usr/bin/", "755"],
+    ["packaging/linux/git-mirror.desktop", "usr/share/applications/", "644"],
+    ["assets/icon.png", "usr/share/icons/hicolor/256x256/apps/git-mirror.png", "644"],
+]
 
 [profile.release]
 lto = true

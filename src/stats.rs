@@ -72,30 +72,6 @@ pub fn fmt_bytes(n: u64) -> String {
     format!("{v:.2} TB")
 }
 
-/// Reads the size git prints at the end of a transfer, e.g.
-/// "Receiving objects: 100% (11837/11837), 24.15 MiB | 3.39 MiB/s, done."
-/// Returns (is_download, bytes).
-pub fn parse_git_bytes(line: &str) -> Option<(bool, u64)> {
-    let down = line.starts_with("Receiving objects:");
-    if !down && !line.starts_with("Writing objects:") {
-        return None;
-    }
-    if !line.contains("done") {
-        return None;
-    }
-    let rest = line.split_once("), ")?.1;
-    let mut parts = rest.split_whitespace();
-    let num: f64 = parts.next()?.parse().ok()?;
-    let mult = match parts.next()?.trim_end_matches(',') {
-        "bytes" | "B" => 1.0,
-        "KiB" => 1024.0,
-        "MiB" => 1024.0 * 1024.0,
-        "GiB" => 1024.0 * 1024.0 * 1024.0,
-        _ => return None,
-    };
-    Some((down, (num * mult) as u64))
-}
-
 /// Appends this check to stats/runs.csv and rewrites stats/summary.json.
 pub fn write_files(data_dir: &Path, store: &Store, run: &Run) {
     let dir = data_dir.join("stats");
@@ -163,19 +139,6 @@ pub fn write_summary(dir: &Path, store: &Store) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reads_sizes_from_git_progress_lines() {
-        let (d, n) = parse_git_bytes("Receiving objects: 100% (11837/11837), 24.15 MiB | 3.39 MiB/s, done.").unwrap();
-        assert!(d);
-        assert_eq!(n, (24.15 * 1024.0 * 1024.0) as u64);
-        let (d, n) = parse_git_bytes("Writing objects: 100% (3/3), 1.50 KiB | 1.50 MiB/s, done.").unwrap();
-        assert!(!d);
-        assert_eq!(n, 1536);
-        assert!(parse_git_bytes("Receiving objects:  50% (10/20), 1.00 MiB | 1.00 MiB/s").is_none());
-        assert!(parse_git_bytes("Receiving objects: 100% (3/3), done.").is_none());
-        assert!(parse_git_bytes("Counting objects: 100% (354/354), done.").is_none());
-    }
 
     #[test]
     fn snapshot_difference_and_formatting() {

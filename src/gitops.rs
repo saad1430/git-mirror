@@ -1,0 +1,257 @@
+//! Git work done in-process with libgit2: no separate `git` program is needed.
+use crate::stats;
+use crate::sync::{cancelled, emit, Event};
+use anyhow::{bail, Context, Result};
+use git2::{AutotagOption, Cred, FetchOptions, FetchPrune, PushOptions, RemoteCallbacks, Repository};
+use std::cell::Cell;
+use std::fs;
+use std::path::Path;
+
+/// Makes libgit2 accept cache folders owned by another user (a copied or portable data folder).
+pub fn init() {
+    unsafe {
+        git2::opts::set_verify_owner_validation(false).ok();
+    }
+}
+
+fn size(n: usize) -> String {
+    stats::fmt_bytes(n as u64)
+}
+
+/// Username and token for GitHub. If the server asks twice, the token was refused.
+fn auth(cb: &mut RemoteCallbacks<'_>, token: Option<String>) {
+    let Some(token) = token else { return };
+    let tries = Cell::new(0u32);
+    cb.credentials(move |_url, _user, _allowed| {
+        tries.set(tries.get() + 1);
+        if tries.get() > 1 {
+            return Err(git2::Error::from_str("the server did not accept the token"));
+        }
+        Cred::userpass_plaintext("x-access-token", &token)
+    });
+}
+
+/// Brings the local cache up to date with the source: all branches and tags, and drops what was deleted upstream.
+/// `token` is only for GitHub sources (it lets private repos the token can read be mirrored).
+pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Result<()> {
+    let repo = if cache.join("HEAD").exists() {
+        Repository::open_bare(cache).context("opening the local copy of the source")?
+    } else {
+        fs::create_dir_all(cache)?;
+        Repository::init_bare(cache).context("creating the local copy of the source")?
+    };
+    let mut remote = repo.remote_anonymous(src_url)?;
+
+    let last = Cell::new(0usize);
+    let last_pct = Cell::new(-1i64);
+    let mut cb = RemoteCallbacks::new();
+    cb.transfer_progress(|p| {
+        let got = p.received_bytes();
+        stats::add_down(got.saturating_sub(last.get()) as u64);
+        last.set(got);
+        let total = p.total_objects().max(1);
+        let pct = (p.received_objects() * 100 / total) as i64;
+        if pct != last_pct.get() {
+            last_pct.set(pct);
+            emit(Event::Progress {
+                label: format!("Getting the source repo: {pct}% ({})", size(got)),
+                frac: Some(pct as f32 / 100.0),
+            });
+        }
+        !cancelled()
+    });
+    auth(&mut cb, token);
+
+    let mut fo = FetchOptions::new();
+    fo.remote_callbacks(cb);
+    fo.prune(FetchPrune::On);
+    fo.download_tags(AutotagOption::None); // tags come in through the refspec below
+    remote
+        .fetch(&["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], Some(&mut fo), None)
+        .map_err(|e| if cancelled() { anyhow::anyhow!("stopped by user") } else { e.into() })
+        .with_context(|| format!("fetching from {src_url}"))?;
+    drop(fo);
+
+    if last.get() > 0 {
+        logln!("  fetched {} of new data", size(last.get()));
+    } else {
+        logln!("  source repo: nothing new");
+    }
+    emit(Event::ProgressClear);
+    Ok(())
+}
+
+/// Sends the default branch and all tags to the destination. Anything the server refuses is reported.
+pub fn push_destination(cache: &Path, dst_url: &str, token: &str, branch: &str) -> Result<()> {
+    let repo = Repository::open_bare(cache).context("opening the local copy of the source")?;
+    if repo.find_reference(&format!("refs/heads/{branch}")).is_err() {
+        bail!("the source has no branch called \"{branch}\"");
+    }
+    let mut specs = vec![format!("refs/heads/{branch}:refs/heads/{branch}")];
+    for tag in repo.tag_names(None)?.iter().flatten() {
+        specs.push(format!("refs/tags/{tag}:refs/tags/{tag}"));
+    }
+    let mut remote = repo.remote_anonymous(dst_url)?;
+
+    let mut rejected: Vec<String> = Vec::new();
+    let sent = Cell::new(0usize);
+    let last_pct = Cell::new(-1i64);
+    {
+        let mut cb = RemoteCallbacks::new();
+        cb.push_transfer_progress(|current, total, bytes| {
+            stats::add_up(bytes.saturating_sub(sent.get()) as u64);
+            sent.set(bytes);
+            let pct = (current * 100 / total.max(1)) as i64;
+            if bytes > 0 && pct != last_pct.get() {
+                last_pct.set(pct);
+                emit(Event::Progress {
+                    label: format!("Sending the code: {pct}% ({})", size(bytes)),
+                    frac: Some(pct as f32 / 100.0),
+                });
+            }
+        });
+        cb.push_update_reference(|name, status| {
+            if let Some(msg) = status {
+                rejected.push(format!("{name}: {msg}"));
+            }
+            Ok(())
+        });
+        auth(&mut cb, Some(token.to_string()));
+        let mut po = PushOptions::new();
+        po.remote_callbacks(cb);
+        let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
+        if let Err(e) = remote.push(&specs, Some(&mut po)) {
+            if e.code() == git2::ErrorCode::NotFastForward {
+                bail!(
+                    "the destination repo already has different history on \"{branch}\", so nothing was overwritten. \
+                     Mirror into a new, empty repo instead (or remove the old content first)."
+                );
+            }
+            return Err(anyhow::Error::new(e).context(format!("pushing to {dst_url}")));
+        }
+    }
+    if !rejected.is_empty() {
+        let first: Vec<_> = rejected.iter().take(3).cloned().collect();
+        bail!("GitHub refused {} update(s): {}", rejected.len(), first.join(" | "));
+    }
+    if sent.get() > 0 {
+        logln!("  sent {} of new data", size(sent.get()));
+    } else {
+        logln!("  destination repo: already up to date");
+    }
+    emit(Event::ProgressClear);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git2::Signature;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("gm-git-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn commit(repo: &Repository, file: &str, text: &str, msg: &str) -> git2::Oid {
+        let root = repo.workdir().unwrap().to_path_buf();
+        fs::write(root.join(file), text).unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.add_path(Path::new(file)).unwrap();
+        idx.write().unwrap();
+        let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+        let sig = Signature::now("t", "t@example.com").unwrap();
+        let parents: Vec<git2::Commit> = repo.head().ok().and_then(|h| h.peel_to_commit().ok()).into_iter().collect();
+        let refs: Vec<&git2::Commit> = parents.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &refs).unwrap()
+    }
+
+    #[test]
+    fn mirrors_branch_and_tags_then_picks_up_updates_and_deletions() {
+        let base = temp("flow");
+        let src = base.join("src");
+        let dst = base.join("dst.git");
+        let cache = base.join("cache.git");
+        let repo = Repository::init(&src).unwrap();
+        let first = commit(&repo, "a.txt", "one", "first");
+        let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.tag_lightweight("v1", &repo.find_object(first, None).unwrap(), false).unwrap();
+        Repository::init_bare(&dst).unwrap();
+
+        let src_url = src.to_str().unwrap();
+        let dst_url = dst.to_str().unwrap();
+        fetch_source(&cache, src_url, None).unwrap();
+        push_destination(&cache, dst_url, "unused", &branch).unwrap();
+        let out = Repository::open_bare(&dst).unwrap();
+        assert!(out.find_reference("refs/tags/v1").is_ok());
+        assert_eq!(out.find_reference(&format!("refs/heads/{branch}")).unwrap().target(), Some(first));
+
+        // a new commit and tag upstream, and the old tag deleted
+        let second = commit(&repo, "a.txt", "two", "second");
+        repo.tag_lightweight("v2", &repo.find_object(second, None).unwrap(), false).unwrap();
+        repo.tag_delete("v1").unwrap();
+        fetch_source(&cache, src_url, None).unwrap();
+        let c = Repository::open_bare(&cache).unwrap();
+        assert!(c.find_reference("refs/tags/v1").is_err(), "deleted upstream tags are pruned from the cache");
+        push_destination(&cache, dst_url, "unused", &branch).unwrap();
+        let out = Repository::open_bare(&dst).unwrap();
+        assert!(out.find_reference("refs/tags/v2").is_ok());
+        assert_eq!(out.find_reference(&format!("refs/heads/{branch}")).unwrap().target(), Some(second));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_destination_with_different_history_is_refused_not_overwritten() {
+        let base = temp("diverged");
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let cache = base.join("cache.git");
+        let repo = Repository::init(&src).unwrap();
+        commit(&repo, "a.txt", "source", "s");
+        let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        // the destination is a bare repo that already holds unrelated work on the same branch
+        let other = Repository::init(&dst).unwrap();
+        let theirs = commit(&other, "b.txt", "different", "unrelated");
+        let bare = base.join("bare.git");
+        Repository::init_bare(&bare).unwrap();
+        let mut r = other.remote_anonymous(bare.to_str().unwrap()).unwrap();
+        r.push(&[format!("refs/heads/{branch}:refs/heads/{branch}")], None).unwrap();
+
+        fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
+        let err = push_destination(&cache, bare.to_str().unwrap(), "unused", &branch).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("different history") && text.contains("nothing was overwritten"), "{text}");
+        let still = Repository::open_bare(&bare).unwrap();
+        assert_eq!(still.find_reference(&format!("refs/heads/{branch}")).unwrap().target(), Some(theirs));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Needs internet: `cargo test -- --ignored`
+    #[test]
+    #[ignore]
+    fn fetches_a_real_public_repo_over_https() {
+        let base = temp("net");
+        let cache = base.join("cache.git");
+        fetch_source(&cache, "https://github.com/octocat/Hello-World.git", None).unwrap();
+        let repo = Repository::open_bare(&cache).unwrap();
+        assert!(repo.find_reference("refs/heads/master").is_ok());
+        assert!(crate::stats::snapshot().down > 0, "downloaded bytes are counted");
+        fetch_source(&cache, "https://github.com/octocat/Hello-World.git", None).unwrap(); // second run: nothing new
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_branch_is_a_clear_error() {
+        let base = temp("nobranch");
+        let src = base.join("src");
+        let cache = base.join("cache.git");
+        let repo = Repository::init(&src).unwrap();
+        commit(&repo, "a.txt", "x", "c");
+        fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
+        let err = push_destination(&cache, base.join("nowhere").to_str().unwrap(), "t", "does-not-exist").unwrap_err();
+        assert!(format!("{err}").contains("no branch"));
+        let _ = fs::remove_dir_all(&base);
+    }
+}

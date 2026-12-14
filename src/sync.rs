@@ -3,13 +3,11 @@ use crate::config::{parse_src, Mirror};
 use crate::stats;
 use crate::store::{Run, Signature, Store};
 use anyhow::{bail, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -254,66 +252,6 @@ pub(crate) fn with_retry<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
 
 // ---------- git ----------
 
-fn pump(mut r: impl Read) {
-    let (mut buf, mut line) = ([0u8; 4096], Vec::new());
-    let flush = |line: &mut Vec<u8>| {
-        let t = String::from_utf8_lossy(line).trim().to_string();
-        line.clear();
-        if t.is_empty() {
-            return;
-        }
-        if let Some((down, n)) = stats::parse_git_bytes(&t) {
-            if down { stats::add_down(n) } else { stats::add_up(n) }
-        }
-        if t.contains('%') && !t.contains("done") {
-            return; // progress frames would flood the log; the final line is kept
-        }
-        logln!("  git: {t}");
-    };
-    while let Ok(n) = r.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        for &b in &buf[..n] {
-            if b == b'\n' || b == b'\r' {
-                flush(&mut line);
-            } else {
-                line.push(b);
-            }
-        }
-    }
-    flush(&mut line);
-}
-
-fn git(args: &[&str], cwd: Option<&Path>) -> Result<()> {
-    let mut cmd = Command::new("git");
-    cmd.args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(c) = cwd {
-        cmd.current_dir(c);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up
-    }
-    let mut child = cmd.spawn().context("could not run git (is it installed and on PATH?)")?;
-    let out = child.stdout.take().expect("piped");
-    let err = child.stderr.take().expect("piped");
-    let (t1, t2) = (thread::spawn(move || pump(out)), thread::spawn(move || pump(err)));
-    let status = child.wait()?;
-    t1.join().ok();
-    t2.join().ok();
-    if !status.success() {
-        // never print the args: they can contain the auth header
-        bail!("git command failed (details in the log above)");
-    }
-    Ok(())
-}
-
 #[derive(Deserialize)]
 struct RepoInfo {
     default_branch: String,
@@ -338,35 +276,21 @@ fn check_destination(ctx: &Ctx) -> Result<()> {
 }
 
 fn mirror_git(ctx: &Ctx) -> Result<()> {
-    let (src, dst) = (&ctx.src, &ctx.dst);
+    let src = &ctx.src;
     let src_url = match &ctx.src_host {
         Some(h) => format!("https://{h}/{src}.git"),
         None => format!("https://github.com/{src}.git"),
     };
     let cache = ctx.cache();
-    let cache_s = cache.to_string_lossy().to_string();
+    let first = !cache.join("HEAD").exists();
+    logln!("{}", if first { "Getting the source repo (the first time takes longest)..." } else { "Checking the source repo for updates..." });
+    // The token only ever goes to GitHub, never to another server
+    let src_token = ctx.src_host.is_none().then(|| ctx.token.clone());
+    crate::gitops::fetch_source(&cache, &src_url, src_token)?;
 
-    if !cache.is_dir() {
-        logln!("First run: cloning source repo (one time only)...");
-        git(&["clone", "--bare", "--progress", &src_url, &cache_s], None)?;
-    }
-
-    logln!("Fetching updates from source...");
-    git(
-        &["fetch", "--progress", &src_url, "--prune", "--force", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"],
-        Some(&cache),
-    )?;
-
-    // Token goes in a header, not the URL, so it never shows up in errors
-    let auth = STANDARD.encode(format!("x-access-token:{}", ctx.token));
-    let hdr = format!("http.https://github.com/.extraheader=AUTHORIZATION: basic {auth}");
-    let dst_url = format!("https://github.com/{dst}.git");
-
-    let branch = format!("refs/heads/{}", default_branch(ctx)?);
-    for refs in [branch.as_str(), "--tags"] {
-        git(&["-c", &hdr, "push", "--progress", &dst_url, refs], Some(&cache))?;
-    }
-    Ok(())
+    let branch = default_branch(ctx)?;
+    logln!("Sending to {} ...", ctx.dst);
+    crate::gitops::push_destination(&cache, &format!("https://github.com/{}.git", ctx.dst), &ctx.token, &branch)
 }
 
 // ---------- releases ----------

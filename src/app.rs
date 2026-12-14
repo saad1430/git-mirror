@@ -1,5 +1,5 @@
 //! The window.
-use crate::config::{forget_token, initial_token, parse_src, save_token, validate_dst, Mirror};
+use crate::config::{forget_token, initial_token, parse_src, save_token, validate_dst, Mirror, CRED_STORE_NAME, HAS_CRED_STORE};
 use crate::stats::{self, fmt_bytes, Snapshot};
 use crate::store::{Export, Run, Settings, Store, Totals, Usage};
 use crate::sync::{self, Cmd, Event};
@@ -17,6 +17,8 @@ const MAX_LOG_LINES: usize = 5000;
 const TOKEN_PAGE: &str =
     "https://github.com/settings/tokens/new?scopes=repo,workflow&description=git-mirror&default_expires_at=30";
 const AMBER: Color32 = Color32::from_rgb(214, 160, 40);
+/// True where the system provides native file and folder dialogs.
+const DESKTOP_DIALOGS: bool = cfg!(any(windows, target_os = "macos", target_os = "linux"));
 const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
 
 #[derive(PartialEq, Clone, Copy)]
@@ -181,7 +183,7 @@ impl App {
             pending_remove: None,
             pending_import: None,
             token_input: String::new(),
-            remember_token: cfg!(windows),
+            remember_token: HAS_CRED_STORE,
             token_msg: None,
             pending_move: None,
             restart_needed: None,
@@ -369,7 +371,12 @@ impl App {
                 ui.selectable_value(&mut self.tab, Tab::Stats, "Stats");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Hide to tray").on_hover_text("Keeps Git-Mirror running in the system tray. Right-click the tray icon for the menu.").clicked() {
+                    let (hide_label, hide_tip) = if tray::AVAILABLE {
+                        ("Hide to tray", "Keeps Git-Mirror running in the system tray. Right-click the tray icon for the menu.")
+                    } else {
+                        ("Minimize", "Minimizes the window. Checks keep running in the background.")
+                    };
+                    if ui.button(hide_label).on_hover_text(hide_tip).clicked() {
                         tray::hide_window(ui.ctx());
                     }
                     ui.separator();
@@ -1023,8 +1030,8 @@ impl App {
                 self.use_token();
             }
         });
-        if cfg!(windows) {
-            ui.checkbox(&mut self.remember_token, "Remember it on this PC (Windows Credential Manager)");
+        if HAS_CRED_STORE {
+            ui.checkbox(&mut self.remember_token, format!("Remember it on this computer ({CRED_STORE_NAME})"));
         }
         match &self.token_msg {
             Some(Ok(m)) => {
@@ -1035,7 +1042,7 @@ impl App {
             }
             None => {}
         }
-        if cfg!(windows) && ui.small_button("Forget the saved token").clicked() {
+        if HAS_CRED_STORE && ui.small_button("Forget the saved token").clicked() {
             self.notice = match forget_token() {
                 Ok(()) => "Saved token removed. The one in use stays until you close the app.".into(),
                 Err(e) => format!("Could not remove it: {e}"),
@@ -1050,7 +1057,7 @@ impl App {
             *g = t.clone();
         }
         self.token_input.clear();
-        if self.remember_token && cfg!(windows) {
+        if self.remember_token && HAS_CRED_STORE {
             if let Err(e) = save_token(&t) {
                 self.notice = format!("The token works for now but could not be saved: {e}");
             }
@@ -1112,7 +1119,7 @@ impl App {
                 .small()
                 .weak(),
             );
-            if cfg!(windows) {
+            if tray::AVAILABLE {
                 changed |= ui
                     .checkbox(&mut self.settings.close_to_tray, "The close button hides Git-Mirror to the tray instead of quitting")
                     .changed();
@@ -1136,7 +1143,7 @@ impl App {
                 if ui.add(egui::TextEdit::singleline(&mut self.settings.downloads_dir).hint_text(hint).desired_width(340.0)).lost_focus() {
                     self.save_settings();
                 }
-                if cfg!(windows) && ui.button("Browse...").clicked() {
+                if DESKTOP_DIALOGS && ui.button("Browse...").clicked() {
                     let tx = self.note_tx.clone();
                     std::thread::spawn(move || {
                         if let Some(p) = pick_folder() {
@@ -1490,29 +1497,29 @@ fn move_data(store: &Store, from: &Path, to: &Path, retire_source: bool) -> Resu
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn pick_folder() -> Option<PathBuf> {
     rfd::FileDialog::new().pick_folder()
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn pick_folder() -> Option<PathBuf> {
     None
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn pick_save(_dir: &Path) -> Option<PathBuf> {
     rfd::FileDialog::new().set_file_name("git-mirror-backup.json").add_filter("git-mirror backup", &["json"]).save_file()
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn pick_open(_dir: &Path) -> Option<PathBuf> {
     rfd::FileDialog::new().add_filter("git-mirror backup", &["json"]).pick_file()
 }
 // No native dialog on other systems: use a fixed file in the data folder.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn pick_save(dir: &Path) -> Option<PathBuf> {
     Some(dir.join("git-mirror-backup.json"))
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn pick_open(dir: &Path) -> Option<PathBuf> {
     Some(dir.join("git-mirror-backup.json"))
 }
@@ -1548,7 +1555,7 @@ impl eframe::App for App {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            if self.settings.close_to_tray && cfg!(windows) {
+            if self.settings.close_to_tray && tray::AVAILABLE {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 tray::hide_window(ctx);
             } else if self.busy {

@@ -9,9 +9,14 @@ mod store;
 mod tray;
 #[macro_use]
 mod sync;
+mod gitops;
 mod issues;
 
 use std::path::{Path, PathBuf};
+
+// Only here to switch on OpenSSL's "vendored" build for libgit2 on Linux
+#[cfg(target_os = "linux")]
+use openssl as _;
 
 /// Where the database, git cache and log live: %LOCALAPPDATA%\Git-Mirror by default. A database
 /// sitting next to the program means "portable mode" and wins.
@@ -28,6 +33,7 @@ fn icon() -> eframe::egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    gitops::init();
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Git-Mirror
+Comment=Mirror releases from GitHub, Codeberg and other Git servers into your own repositories
+Exec=git-mirror
+Icon=git-mirror
+Terminal=false
+Categories=Development;Utility;Network;
+Keywords=git;github;mirror;backup;releases;
+StartupWMClass=git-mirror

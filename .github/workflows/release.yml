@@ -1,0 +1,97 @@
+name: Build and release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64 }
+          # Oldest Ubuntu that is still offered, so the binary runs on as many distros as possible
+          - { os: ubuntu-22.04, name: linux-x64 }
+          # Apple Silicon
+          - { os: macos-latest, name: macos-arm64 }
+          # Intel Macs (runner label may change; see GitHub's list of macOS runners)
+          - { os: macos-15-intel, name: macos-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Work out the version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)-dev"; fi
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # ---------- Windows ----------
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target/release/git-mirror.exe -DestinationPath "dist/Git-Mirror-$env:VERSION-windows-x64.zip"
+
+      # ---------- Linux ----------
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          cargo install cargo-deb --locked
+          cargo deb --no-build --output "dist/git-mirror_${VERSION}_amd64.deb"
+          T="Git-Mirror-${VERSION}-linux-x64"
+          mkdir -p "$T"
+          cp target/release/git-mirror packaging/linux/git-mirror.desktop assets/icon.png README.md "$T/"
+          tar -czf "dist/$T.tar.gz" "$T"
+
+      # ---------- macOS ----------
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: packaging/macos/bundle.sh target/release/git-mirror "$VERSION" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: git-mirror-${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.deb
+            dist/*.tar.gz
+            dist/*.dmg
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

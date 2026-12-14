@@ -50,9 +50,21 @@ pub fn validate_dst(dst: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------- token storage (Windows Credential Manager) ----------
+// ---------- token storage (Windows Credential Manager, macOS Keychain, Linux Secret Service) ----------
 
-#[cfg(windows)]
+/// Whether this system has a place to remember the token between runs.
+pub const HAS_CRED_STORE: bool = cfg!(any(windows, target_os = "macos", target_os = "linux"));
+
+/// What to call that place in the interface.
+pub const CRED_STORE_NAME: &str = if cfg!(windows) {
+    "Windows Credential Manager"
+} else if cfg!(target_os = "macos") {
+    "macOS Keychain"
+} else {
+    "system keyring"
+};
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod cred {
     fn entry() -> Result<keyring::Entry, keyring::Error> {
         keyring::Entry::new("git-mirror", "github-token")
@@ -71,13 +83,13 @@ mod cred {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod cred {
     pub fn load() -> Option<String> {
         None
     }
     pub fn save(_: &str) -> Result<(), String> {
-        Err("saving the token is only supported on Windows".into())
+        Err("saving the token is not supported on this system".into())
     }
     pub fn forget() -> Result<(), String> {
         Ok(())

@@ -4,6 +4,9 @@ use crate::sync::Cmd;
 use eframe::egui;
 use std::sync::mpsc::Sender;
 
+/// Whether this system has a tray icon feature in Git-Mirror (Windows only for now).
+pub const AVAILABLE: bool = cfg!(windows);
+
 #[cfg(windows)]
 mod imp {
     use super::*;
