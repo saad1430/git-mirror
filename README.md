@@ -1,5 +1,10 @@
 # Git-Mirror by Saad1430
 
+[![release](https://img.shields.io/github/v/release/saad1430/git-mirror?label=release&color=2ea44f)](https://github.com/saad1430/git-mirror/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-supported-0078D4?logo=windows&logoColor=white)](#install)
+[![Linux](https://img.shields.io/badge/Linux-supported-E95420?logo=linux&logoColor=white)](#install)
+[![macOS](https://img.shields.io/badge/macOS-supported-555555?logo=apple&logoColor=white)](#install)
+
 Git-Mirror copies the releases of a repository (files, notes, tags, code, and optionally issues and
 pull requests) from GitHub, Codeberg or another Forgejo/Gitea server into a repository of your own,
 and keeps it up to date.
@@ -60,7 +65,7 @@ cargo test                # tests
 ## Make a release (all systems)
 
 1. Raise `version` in `Cargo.toml`.
-2. Commit, then tag and push: `git tag v0.5.0 && git push --tags`.
+2. Commit, then tag and push: `git tag v0.x.x && git push --tags`.
 3. The workflow in `.github/workflows/release.yml` builds Windows, Linux and macOS (Apple Silicon and Intel)
    packages and attaches them to a GitHub release.
 

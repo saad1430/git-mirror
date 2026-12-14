@@ -71,7 +71,8 @@ jobs:
       # ---------- macOS ----------
       - name: Package (macOS)
         if: runner.os == 'macOS'
-        run: packaging/macos/bundle.sh target/release/git-mirror "$VERSION" dist
+        # Invoke through bash: the script is often checked out without +x (Windows commits it as 644).
+        run: bash packaging/macos/bundle.sh target/release/git-mirror "$VERSION" dist
 
       - uses: actions/upload-artifact@v4
         with:

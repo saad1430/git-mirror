@@ -1,8 +1,9 @@
 [package]
 name = "git-mirror"
-version = "0.5.1"
+version = "0.5.2"
 description = "Mirror releases from GitHub and other Git servers into your own repositories"
 authors = ["Saad1430"]
+license = "MIT"
 edition = "2021"
 
 [dependencies]
