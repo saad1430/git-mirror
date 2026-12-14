@@ -16,7 +16,9 @@ if [[ -z "${VERSION:-}" ]]; then
   VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
 fi
 
-cargo apk build --release --lib --locked
+# `cargo apk build` rejects Cargo flags such as --locked. `cargo apk -- build` forwards them
+# and still compiles against the NDK. This script packages the APK itself.
+cargo apk -- build --release --lib --locked
 
 so="$(find target -path '*aarch64-linux-android/release/libgit_mirror.so' -print -quit)"
 test -n "$so"
