@@ -52,6 +52,12 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)-dev"; fi
           echo "VERSION=$V" >> "$GITHUB_ENV"
 
+      - uses: actions/setup-java@v5
+        if: matrix.kind == 'android'
+        with:
+          distribution: temurin
+          java-version: 21
+
       - uses: android-actions/setup-android@v4
         if: matrix.kind == 'android'
         with:

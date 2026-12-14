@@ -75,7 +75,7 @@ cargo test                # tests
 
 ### Android
 
-You also need a JDK, the Android SDK (platform 35 and build-tools 35), NDK r27, and cargo-apk:
+You also need a JDK 17 or newer, the Android SDK (platform 35 and build-tools 35), NDK r27, and cargo-apk:
 
 ```sh
 rustup target add aarch64-linux-android
