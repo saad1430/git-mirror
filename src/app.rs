@@ -117,22 +117,16 @@ impl App {
         let settings = store.load_settings();
         let mut notice = store.import_legacy(&exe_dir).unwrap_or_default();
 
-        let token = Arc::new(Mutex::new(initial_token()));
-        let (cmd_tx, cmd_rx) = channel();
+        let token = sync::shared_token(initial_token());
         let (ev_tx, ev_rx) = channel();
         let (note_tx, note_rx) = channel();
         let egui_ctx = cc.egui_ctx.clone();
         if settings.log_to_file {
             sync::set_log_file(Some(data_dir.join("logs").join("git-mirror.log")));
         }
-        sync::spawn_worker(
-            data_dir.clone(),
-            store.clone(),
-            token.clone(),
-            cmd_rx,
-            ev_tx,
-            Box::new(move || egui_ctx.request_repaint()),
-        );
+        // Attach first so the worker's first messages aren't dropped when this window started it.
+        sync::attach_ui(ev_tx, Box::new(move || egui_ctx.request_repaint()));
+        let cmd_tx = sync::ensure_worker(data_dir.clone(), store.clone(), token.clone());
 
         let mirrors = store.list_mirrors().unwrap_or_else(|e| {
             notice = format!("Could not read the mirror list: {e:#}");
@@ -358,54 +352,81 @@ impl App {
 
     // ---------- top bar ----------
 
+    fn hide_button(ui: &mut egui::Ui) {
+        let (hide_label, hide_tip) = if tray::AVAILABLE {
+            ("Hide to tray", "Keeps Git-Mirror running in the system tray. Right-click the tray icon for the menu.")
+        } else if cfg!(target_os = "android") {
+            ("Minimize", "Minimizes the window. A notification keeps checks running after you leave.")
+        } else {
+            ("Minimize", "Minimizes the window. Checks keep running in the background.")
+        };
+        if ui.button(hide_label).on_hover_text(hide_tip).clicked() {
+            tray::hide_window(ui.ctx());
+        }
+    }
+
+    fn metered_chip(&self, ui: &mut egui::Ui) {
+        if self.metered {
+            ui.colored_label(AMBER, "Metered").on_hover_text("This connection has a data limit or cost");
+        }
+    }
+
+    fn sync_controls(&mut self, ui: &mut egui::Ui) -> Option<Cmd> {
+        if self.busy {
+            if ui.button("Stop").on_hover_text("Stops the check. A half-finished upload is cleaned up next time.").clicked() {
+                sync::request_stop();
+            }
+            ui.spinner();
+            ui.label("Syncing...");
+            return None;
+        }
+        let mut ask = None;
+        let ready = self.token_set() && !self.mirrors.is_empty();
+        if ui.add_enabled(ready, egui::Button::new("Check now")).on_disabled_hover_text("Needs a token and at least one mirror").clicked() {
+            ask = Some(Cmd::CheckNow);
+        }
+        match (&self.next_check, self.token_set()) {
+            (_, false) => ui.label("Not connected"),
+            (Some(t), _) => ui.label(format!("Next check {}", t.format("%H:%M"))),
+            (None, _) => ui.label("Idle"),
+        };
+        ask
+    }
+
+    fn paint_title(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Git-Mirror").strong().size(17.0));
+        ui.label(RichText::new("by Saad1430").weak());
+        ui.separator();
+        ui.selectable_value(&mut self.tab, Tab::Mirrors, "Mirrors");
+        ui.selectable_value(&mut self.tab, Tab::Log, "Console");
+        ui.selectable_value(&mut self.tab, Tab::Stats, "Stats");
+        ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context) {
         let mut ask: Option<Cmd> = None;
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Git-Mirror").strong().size(17.0));
-                ui.label(RichText::new("by Saad1430").weak());
-                ui.separator();
-                ui.selectable_value(&mut self.tab, Tab::Mirrors, "Mirrors");
-                ui.selectable_value(&mut self.tab, Tab::Log, "Console");
-                ui.selectable_value(&mut self.tab, Tab::Stats, "Stats");
-                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (hide_label, hide_tip) = if tray::AVAILABLE {
-                        ("Hide to tray", "Keeps Git-Mirror running in the system tray. Right-click the tray icon for the menu.")
-                    } else {
-                        ("Minimize", "Minimizes the window. Checks keep running in the background.")
-                    };
-                    if ui.button(hide_label).on_hover_text(hide_tip).clicked() {
-                        tray::hide_window(ui.ctx());
-                    }
-                    ui.separator();
-                    if self.busy {
-                        if ui.button("Stop").on_hover_text("Stops the check. A half-finished upload is cleaned up next time.").clicked() {
-                            sync::request_stop();
-                        }
-                        ui.spinner();
-                        ui.label("Syncing...");
-                    } else {
-                        let ready = self.token_set() && !self.mirrors.is_empty();
-                        if ui
-                            .add_enabled(ready, egui::Button::new("Check now"))
-                            .on_disabled_hover_text("Needs a token and at least one mirror")
-                            .clicked()
-                        {
-                            ask = Some(Cmd::CheckNow);
-                        }
-                        match (&self.next_check, self.token_set()) {
-                            (_, false) => ui.label("Not connected"),
-                            (Some(t), _) => ui.label(format!("Next check {}", t.format("%H:%M"))),
-                            (None, _) => ui.label("Idle"),
-                        };
-                    }
-                    if self.metered {
-                        ui.colored_label(AMBER, "Metered").on_hover_text("Windows says this connection has a data limit or cost");
-                    }
+            // A phone is too narrow for one row, so the title, tabs and buttons wrap.
+            let narrow = ui.available_width() < 760.0;
+            if narrow {
+                ui.horizontal_wrapped(|ui| {
+                    self.paint_title(ui);
+                    ask = self.sync_controls(ui);
+                    self.metered_chip(ui);
+                    Self::hide_button(ui);
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    self.paint_title(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        Self::hide_button(ui);
+                        ui.separator();
+                        ask = self.sync_controls(ui);
+                        self.metered_chip(ui);
+                    });
+                });
+            }
             ui.add_space(4.0);
         });
         if let Some(c) = ask {
@@ -854,7 +875,7 @@ impl App {
                     let dir = self.data_dir.join("stats");
                     std::fs::create_dir_all(&dir).ok();
                     stats::write_summary(&dir, &self.store);
-                    open::that(dir).ok();
+                    open_that(dir).ok();
                 }
                 if ui.button("Reset statistics").clicked() {
                     self.confirm_reset = true;
@@ -888,7 +909,7 @@ impl App {
             }
             if self.settings.log_to_file && ui.button("Open logs folder").clicked() {
                 std::fs::create_dir_all(self.logs_dir()).ok();
-                open::that(self.logs_dir()).ok();
+                open_that(self.logs_dir()).ok();
             }
             ui.label(format!("{} lines", self.log.len()));
         });
@@ -907,29 +928,43 @@ impl App {
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         const SECTIONS: [&str; 5] = ["General", "Files and data", "GitHub connection", "Backup", "Troubleshooting"];
+        // The side list needs about 200px. A phone gets a wrapping row instead.
+        let narrow = ui.available_width() < 720.0;
 
-        // Quick jump list on the left: shows where you are and lets you hop between sections
-        egui::SidePanel::left("settings_nav").resizable(false).exact_width(200.0).show_inside(ui, |ui| {
-            ui.add_space(10.0);
-            ui.label(RichText::new("JUMP TO").small().weak());
-            ui.add_space(6.0);
-            for (i, name) in SECTIONS.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let active = self.settings_active == i;
-                    if ui.selectable_label(active, RichText::new(*name).size(15.0)).clicked() {
-                        self.settings_jump = Some(i);
-                    }
-                    if i == 2 {
-                        if let Some(ok) = self.gh_ok {
-                            paint_status(ui, ok);
+        if !narrow {
+            // Quick jump list on the left: shows where you are and lets you hop between sections
+            egui::SidePanel::left("settings_nav").resizable(false).exact_width(200.0).show_inside(ui, |ui| {
+                ui.add_space(10.0);
+                ui.label(RichText::new("JUMP TO").small().weak());
+                ui.add_space(6.0);
+                for (i, name) in SECTIONS.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let active = self.settings_active == i;
+                        if ui.selectable_label(active, RichText::new(*name).size(15.0)).clicked() {
+                            self.settings_jump = Some(i);
+                        }
+                        if i == 2 {
+                            if let Some(ok) = self.gh_ok {
+                                paint_status(ui, ok);
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
+            });
+        }
+
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            if narrow {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, name) in SECTIONS.iter().enumerate() {
+                        if ui.selectable_label(self.settings_active == i, *name).clicked() {
+                            self.settings_jump = Some(i);
                         }
                     }
                 });
-                ui.add_space(2.0);
+                ui.separator();
             }
-        });
-
-        egui::CentralPanel::default().show_inside(ui, |ui| {
             let mut tops = [0f32; 5];
             let out = egui::ScrollArea::vertical().id_salt("settings_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 if !self.notice.is_empty() {
@@ -1020,18 +1055,19 @@ impl App {
         ui.label("4.  Copy the token that appears (it starts with ghp_). GitHub only shows it once.");
         ui.label("5.  Paste it into the box here and press \"Use this token\".");
         ui.add_space(6.0);
-        if ui.button("Open GitHub to create my token").clicked() && open::that(TOKEN_PAGE).is_err() {
+        if ui.button("Open GitHub to create my token").clicked() && open_that(TOKEN_PAGE).is_err() {
             self.notice = format!("Could not open your browser. Open this link yourself: {TOKEN_PAGE}");
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).hint_text("paste your token here").desired_width(360.0));
+            let width = (ui.available_width() - 150.0).clamp(120.0, 360.0);
+            ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).hint_text("paste your token here").desired_width(width));
             if ui.add_enabled(!self.token_input.trim().is_empty(), egui::Button::new("Use this token")).clicked() {
                 self.use_token();
             }
         });
         if HAS_CRED_STORE {
-            ui.checkbox(&mut self.remember_token, format!("Remember it on this computer ({CRED_STORE_NAME})"));
+            ui.checkbox(&mut self.remember_token, format!("Remember it on this device ({CRED_STORE_NAME})"));
         }
         match &self.token_msg {
             Some(Ok(m)) => {
@@ -1053,6 +1089,7 @@ impl App {
 
     fn use_token(&mut self) {
         let t = self.token_input.trim().to_string();
+        sync::token_chosen(); // a later open must not put the saved token back over this one
         if let Ok(mut g) = self.token.lock() {
             *g = t.clone();
         }
@@ -1095,7 +1132,7 @@ impl App {
                     .changed();
                 ui.label(RichText::new(format!("= {}", fmt_minutes(self.settings.check_minutes))).weak());
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Quick pick:");
                 for (label, mins) in [("1 min", 1), ("5 min", 5), ("30 min", 30), ("1 hour", 60), ("6 hours", 360), ("24 hours", 1440)] {
                     if ui.selectable_label(self.settings.check_minutes == mins, label).clicked() {
@@ -1111,14 +1148,21 @@ impl App {
                 .checkbox(&mut self.settings.skip_metered, "Skip scheduled checks on a metered connection")
                 .on_hover_text("For a phone hotspot or a limited data plan. Checks you start yourself ask first.")
                 .changed();
-            ui.label(
-                RichText::new(format!(
-                    "Right now Windows reports your connection as {}.",
-                    if self.metered { "metered" } else { "not metered" }
-                ))
-                .small()
-                .weak(),
-            );
+            if cfg!(any(windows, target_os = "linux")) {
+                ui.label(
+                    RichText::new(format!(
+                        "Right now {} reports your connection as {}.",
+                        if cfg!(windows) { "Windows" } else { "NetworkManager" },
+                        if self.metered { "metered" } else { "not metered" }
+                    ))
+                    .small()
+                    .weak(),
+                );
+            } else if cfg!(target_os = "android") {
+                ui.label(RichText::new("Scheduled checks keep running after you leave this screen. Android shows a notification for that, and may pause them while the phone sleeps.").small().weak());
+            } else {
+                ui.label(RichText::new("Scheduled checks always run here. This system does not report whether the connection is metered.").small().weak());
+            }
             if tray::AVAILABLE {
                 changed |= ui
                     .checkbox(&mut self.settings.close_to_tray, "The close button hides Git-Mirror to the tray instead of quitting")
@@ -1154,30 +1198,39 @@ impl App {
                 if ui.button("Open").clicked() {
                     let dir = sync::downloads_root(&self.data_dir, &self.settings);
                     std::fs::create_dir_all(&dir).ok();
-                    open::that(dir).ok();
+                    open_that(dir).ok();
                 }
             });
             ui.label(RichText::new("Leave it empty to use the default shown in grey. Files are sorted into one folder per mirror and release.").small().weak());
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
-            let portable = self.data_dir == self.exe_dir;
+            let on_android = cfg!(target_os = "android");
+            let portable = !on_android && self.data_dir == self.exe_dir;
             ui.label(format!(
                 "Git-Mirror keeps its database here ({}): {}",
-                if portable { "next to the program" } else { "in your local app data" },
+                if on_android {
+                    "in this app's private storage"
+                } else if portable {
+                    "next to the program"
+                } else {
+                    "in your local app data"
+                },
                 self.data_dir.display()
             ));
-            ui.horizontal(|ui| {
-                let idle = !self.busy;
-                if portable {
-                    if ui.add_enabled(idle, egui::Button::new("Move data back to local app data")).clicked() {
-                        self.pending_move = Some(false);
+            if !on_android {
+                ui.horizontal(|ui| {
+                    let idle = !self.busy;
+                    if portable {
+                        if ui.add_enabled(idle, egui::Button::new("Move data back to local app data")).clicked() {
+                            self.pending_move = Some(false);
+                        }
+                    } else if ui.add_enabled(idle, egui::Button::new("Keep data next to the program instead")).clicked() {
+                        self.pending_move = Some(true);
                     }
-                } else if ui.add_enabled(idle, egui::Button::new("Keep data next to the program instead")).clicked() {
-                    self.pending_move = Some(true);
-                }
-            });
-            ui.label(RichText::new("Next to the program is handy for a USB stick or a portable setup. You will need to restart once after moving.").small().weak());
+                });
+                ui.label(RichText::new("Next to the program is handy for a USB stick or a portable setup. You will need to restart once after moving.").small().weak());
+            }
         });
     }
 
@@ -1194,6 +1247,9 @@ impl App {
                     self.import_backup();
                 }
             });
+            if !DESKTOP_DIALOGS {
+                ui.label(RichText::new("This system has no file dialog, so the backup is git-mirror-backup.json in the app's private storage.").small().weak());
+            }
         });
     }
 
@@ -1209,10 +1265,10 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.button("Open the logs folder").clicked() {
                     std::fs::create_dir_all(self.logs_dir()).ok();
-                    open::that(self.logs_dir()).ok();
+                    open_that(self.logs_dir()).ok();
                 }
                 if ui.button("Open the data folder").clicked() {
-                    open::that(&self.data_dir).ok();
+                    open_that(&self.data_dir).ok();
                 }
             });
             ui.label(RichText::new(format!("Logs folder: {}", self.logs_dir().display())).small().weak());
@@ -1524,6 +1580,31 @@ fn pick_open(dir: &Path) -> Option<PathBuf> {
     Some(dir.join("git-mirror-backup.json"))
 }
 
+fn open_that(target: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    #[cfg(not(target_os = "android"))]
+    {
+        open::that(target)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let text = target.as_ref().to_string_lossy();
+        let uri = if text.starts_with("http://") || text.starts_with("https://") {
+            text.into_owned()
+        } else {
+            format!("file://{text}")
+        };
+        let status = std::process::Command::new("/system/bin/am")
+            .args(["start", "--user", "0", "-a", "android.intent.action.VIEW", "-d"])
+            .arg(&uri)
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("could not open {uri}")))
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
@@ -1562,6 +1643,13 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm_quit = true;
             }
+        }
+
+        // NativeActivity draws under the status bar and the gesture bar.
+        #[cfg(target_os = "android")]
+        {
+            egui::TopBottomPanel::top("android_inset_top").exact_height(28.0).frame(egui::Frame::NONE).show(ctx, |_| {});
+            egui::TopBottomPanel::bottom("android_inset_bottom").exact_height(20.0).frame(egui::Frame::NONE).show(ctx, |_| {});
         }
 
         self.top_bar(ctx);

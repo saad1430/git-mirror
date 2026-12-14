@@ -15,9 +15,9 @@ jobs:
   test:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo test --locked
 
   build:
@@ -26,18 +26,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, name: windows-x64 }
+          - { os: windows-latest, name: windows-x64, kind: desktop }
           # Oldest Ubuntu that is still offered, so the binary runs on as many distros as possible
-          - { os: ubuntu-22.04, name: linux-x64 }
+          - { os: ubuntu-22.04, name: linux-x64, kind: desktop }
           # Apple Silicon
-          - { os: macos-latest, name: macos-arm64 }
+          - { os: macos-latest, name: macos-arm64, kind: desktop }
           # Intel Macs (runner label may change; see GitHub's list of macOS runners)
-          - { os: macos-15-intel, name: macos-x64 }
+          - { os: macos-15-intel, name: macos-x64, kind: desktop }
+          - { os: ubuntu-22.04, name: android-arm64, kind: android }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+        if: matrix.kind == 'desktop'
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.kind == 'android'
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2.9.3
 
       - name: Work out the version
         shell: bash
@@ -45,8 +52,37 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)-dev"; fi
           echo "VERSION=$V" >> "$GITHUB_ENV"
 
+      - uses: android-actions/setup-android@v4
+        if: matrix.kind == 'android'
+        with:
+          packages: |
+            platforms;android-35
+            build-tools;35.0.0
+
+      - uses: nttld/setup-ndk@v1
+        if: matrix.kind == 'android'
+        id: ndk
+        with:
+          ndk-version: r27c
+          link-to-sdk: true
+
+      - name: Point Cargo at the NDK
+        if: matrix.kind == 'android'
+        run: |
+          echo "ANDROID_NDK_ROOT=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${{ steps.ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+
+      - name: Install cargo-apk
+        if: matrix.kind == 'android'
+        run: cargo install cargo-apk --version 0.10.0 --locked
+
       - name: Build
+        if: matrix.kind == 'desktop'
         run: cargo build --release --locked
+
+      - name: Build (Android)
+        if: matrix.kind == 'android'
+        run: bash packaging/android/build-apk.sh
 
       # ---------- Windows ----------
       - name: Package (Windows)
@@ -58,7 +94,7 @@ jobs:
 
       # ---------- Linux ----------
       - name: Package (Linux)
-        if: runner.os == 'Linux'
+        if: matrix.kind == 'desktop' && runner.os == 'Linux'
         run: |
           mkdir -p dist
           cargo install cargo-deb --locked
@@ -74,25 +110,30 @@ jobs:
         # Invoke through bash: the script is often checked out without +x (Windows commits it as 644).
         run: bash packaging/macos/bundle.sh target/release/git-mirror "$VERSION" dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: git-mirror-${{ matrix.name }}
+          if-no-files-found: error
           path: |
             dist/*.zip
             dist/*.deb
             dist/*.tar.gz
             dist/*.dmg
+            dist/*.apk
 
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Refuse to publish without the Android package
+        run: python3 packaging/android/check_apk.py dist
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true

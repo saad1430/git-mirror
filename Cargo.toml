@@ -1,10 +1,15 @@
 [package]
 name = "git-mirror"
-version = "0.5.2"
+version = "0.6.0"
 description = "Mirror releases from GitHub and other Git servers into your own repositories"
 authors = ["Saad1430"]
 license = "MIT"
 edition = "2021"
+
+# cdylib is what Android loads. rlib is what the desktop binary and the tests link.
+[lib]
+name = "git_mirror"
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow = "1"
@@ -12,7 +17,7 @@ chrono = "0.4"
 dirs = "6"
 egui_extras = "0.33"
 git2 = { version = "0.20", default-features = false, features = ["https", "vendored-libgit2"] }
-eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts"] }
 open = "5"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,13 +36,61 @@ keyring = { version = "3", features = ["apple-native"] }
 rfd = "0.15"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 # Statically linked, so the Linux build doesn't depend on which OpenSSL version a distro ships
 openssl = { version = "0.10", features = ["vendored"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+# Android has no system OpenSSL, so HTTPS in libgit2 builds its own.
+git2 = { version = "0.20", default-features = false, features = ["https", "vendored-libgit2", "vendored-openssl"] }
+jni-sys = "0.4"
+winit = { version = "0.30", default-features = false }
+
 [build-dependencies]
 winresource = "0.1"
+
+[package.metadata.android]
+package = "com.saad1430.gitmirror"
+apk_name = "git-mirror"
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35
+
+# The release script rebuilds the manifest so it can add the background service.
+# These fields keep a plain `cargo apk` build pointed at the same activity.
+[package.metadata.android.application]
+label = "Git-Mirror"
+has_code = true
+extract_native_libs = true
+
+[package.metadata.android.application.activity]
+name = "com.saad1430.gitmirror.MirrorActivity"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.FOREGROUND_SERVICE_SPECIAL_USE"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.POST_NOTIFICATIONS"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.RECEIVE_BOOT_COMPLETED"
+
+# Public build key so a newer APK from this repo can install over the previous one.
+# The password is not a secret: the keystore is in the repository.
+[package.metadata.android.signing.release]
+path = "packaging/android/git-mirror.keystore"
+keystore_password = "git-mirror"
 
 [package.metadata.deb]
 name = "git-mirror"

@@ -1,0 +1,19 @@
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/check-desktop.yml
+    with:
+      os: ubuntu-22.04

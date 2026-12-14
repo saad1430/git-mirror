@@ -50,19 +50,32 @@ pub fn validate_dst(dst: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------- token storage (Windows Credential Manager, macOS Keychain, Linux Secret Service) ----------
+// ---------- token storage ----------
+// Windows Credential Manager, macOS Keychain, Linux Secret Service, or a file in the Android app's
+// private storage (other apps cannot read that folder).
 
 /// Whether this system has a place to remember the token between runs.
-pub const HAS_CRED_STORE: bool = cfg!(any(windows, target_os = "macos", target_os = "linux"));
+pub const HAS_CRED_STORE: bool = cfg!(any(windows, target_os = "macos", target_os = "linux", target_os = "android"));
 
 /// What to call that place in the interface.
 pub const CRED_STORE_NAME: &str = if cfg!(windows) {
     "Windows Credential Manager"
 } else if cfg!(target_os = "macos") {
     "macOS Keychain"
+} else if cfg!(target_os = "android") {
+    "app private storage"
 } else {
     "system keyring"
 };
+
+/// Android remembers the token in this folder. Called from `android_main` before the window opens.
+#[cfg(target_os = "android")]
+static TOKEN_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_token_dir(dir: std::path::PathBuf) {
+    let _ = TOKEN_DIR.set(dir);
+}
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod cred {
@@ -83,7 +96,45 @@ mod cred {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "android")]
+mod cred {
+    use super::TOKEN_DIR;
+
+    fn path() -> Option<std::path::PathBuf> {
+        TOKEN_DIR.get().map(|dir| dir.join("github-token"))
+    }
+
+    pub fn load() -> Option<String> {
+        let text = std::fs::read_to_string(path()?).ok()?;
+        let text = text.trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    pub fn save(token: &str) -> Result<(), String> {
+        let path = path().ok_or("no private storage for the token")?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, token).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn forget() -> Result<(), String> {
+        let Some(path) = path() else { return Ok(()) };
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android")))]
 mod cred {
     pub fn load() -> Option<String> {
         None
