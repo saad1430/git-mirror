@@ -61,9 +61,7 @@ jobs:
       - uses: android-actions/setup-android@v4
         if: matrix.kind == 'android'
         with:
-          packages: |
-            platforms;android-35
-            build-tools;35.0.0
+          packages: platforms;android-35 build-tools;35.0.0
 
       - uses: nttld/setup-ndk@v1
         if: matrix.kind == 'android'
