@@ -26,12 +26,15 @@ ndk_bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/$host/bin"
 # otherwise configures that missing name and `make install_dev` exits 127.
 ranlib="$ndk_bin/llvm-ranlib"
 test -x "$ranlib"
-export "RANLIB_aarch64-linux-android=$ranlib"
-export "RANLIB_aarch64_linux_android=$ranlib"
 
 # `cargo apk build` rejects Cargo flags such as --locked. `cargo apk -- build` forwards them
 # and still compiles against the NDK. This script packages the APK itself.
-cargo apk -- build --release --lib --locked
+# bash `export` rejects a name containing '-'. cc checks that form first, then the
+# underscore form. `env` can set either, so OpenSSL's install step runs llvm-ranlib.
+env \
+  "RANLIB_aarch64-linux-android=$ranlib" \
+  "RANLIB_aarch64_linux_android=$ranlib" \
+  cargo apk -- build --release --lib --locked
 
 so="$(find target -path '*aarch64-linux-android/release/libgit_mirror.so' -print -quit)"
 test -n "$so"
