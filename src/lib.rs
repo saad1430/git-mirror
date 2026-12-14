@@ -134,11 +134,14 @@ unsafe fn jni_string(env: *mut jni_sys::JNIEnv, value: jni_sys::jstring) -> Opti
     if env.is_null() || value.is_null() {
         return None;
     }
-    let chars = (**env).GetStringUTFChars(env, value, std::ptr::null_mut());
+    // jni-sys 0.4 groups JNI functions by the version that added them.
+    // These two have been in the table since JNI 1.1.
+    let api = &(**env).v1_1;
+    let chars = (api.GetStringUTFChars)(env, value, std::ptr::null_mut());
     if chars.is_null() {
         return None; // a pending Java exception is already set
     }
     let text = std::ffi::CStr::from_ptr(chars).to_string_lossy().into_owned();
-    (**env).ReleaseStringUTFChars(env, value, chars);
+    (api.ReleaseStringUTFChars)(env, value, chars);
     Some(text)
 }
