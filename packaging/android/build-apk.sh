@@ -16,18 +16,26 @@ if [[ -z "${VERSION:-}" ]]; then
   VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
 fi
 
+case "$(uname -s)" in
+  Linux) host="linux-x86_64" ;;
+  Darwin) host="darwin-x86_64" ;;
+  *) host="linux-x86_64" ;;
+esac
+ndk_bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/$host/bin"
+# NDK r27 ships llvm-ranlib, not aarch64-linux-android-ranlib. openssl-sys
+# otherwise configures that missing name and `make install_dev` exits 127.
+ranlib="$ndk_bin/llvm-ranlib"
+test -x "$ranlib"
+export "RANLIB_aarch64-linux-android=$ranlib"
+export "RANLIB_aarch64_linux_android=$ranlib"
+
 # `cargo apk build` rejects Cargo flags such as --locked. `cargo apk -- build` forwards them
 # and still compiles against the NDK. This script packages the APK itself.
 cargo apk -- build --release --lib --locked
 
 so="$(find target -path '*aarch64-linux-android/release/libgit_mirror.so' -print -quit)"
 test -n "$so"
-case "$(uname -s)" in
-  Linux) host="linux-x86_64" ;;
-  Darwin) host="darwin-x86_64" ;;
-  *) host="linux-x86_64" ;;
-esac
-nm="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/$host/bin/llvm-nm"
+nm="$ndk_bin/llvm-nm"
 test -x "$nm"
 "$nm" -D --defined-only "$so" | grep -q 'android_main'
 "$nm" -D --defined-only "$so" | grep -q 'ANativeActivity_onCreate'
