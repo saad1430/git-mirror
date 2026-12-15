@@ -23,6 +23,8 @@ pub mod android;
 #[cfg(not(target_os = "android"))]
 mod desktop;
 #[cfg(not(target_os = "android"))]
+mod single;
+#[cfg(not(target_os = "android"))]
 pub use desktop::run_desktop;
 
 // Only here to switch on OpenSSL's "vendored" build for libgit2 on Linux and Android

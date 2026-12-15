@@ -125,7 +125,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{hide_window, init, shutdown};
+pub use imp::{hide_window, init, show_window, shutdown};
 
 /// The window handle as a plain number, for the tray code.
 #[cfg(windows)]

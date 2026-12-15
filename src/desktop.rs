@@ -1,5 +1,5 @@
 //! Starting the program on Windows, macOS and Linux.
-use crate::{app, gitops, tray, update};
+use crate::{app, gitops, single, tray, update};
 use std::path::{Path, PathBuf};
 
 /// Where the database, git cache and log live: %LOCALAPPDATA%\Git-Mirror by default. A database
@@ -17,6 +17,9 @@ fn icon() -> eframe::egui::IconData {
 }
 
 pub fn run_desktop() -> eframe::Result<()> {
+    if !single::claim() {
+        return Ok(());
+    }
     gitops::init();
     let exe_dir = std::env::current_exe()
         .ok()

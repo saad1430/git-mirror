@@ -225,6 +225,7 @@ impl App {
             app.spawn_token_check(t); // so the connection badge reflects reality from the start
         }
         tray::init(tray::hwnd_of(cc), app.cmd_tx.clone(), cc.egui_ctx.clone());
+        crate::single::attach(cc.egui_ctx.clone());
         metered::watch();
         Ok(app)
     }
