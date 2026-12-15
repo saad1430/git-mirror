@@ -1,0 +1,15 @@
+[package]
+name = "git-mirror-android"
+version = "0.0.0"
+edition = "2021"
+description = "Android entry point for Git-Mirror (built with cargo-ndk, loaded by the app). Its version is not used: the app version comes from the main Cargo.toml."
+publish = false
+
+[lib]
+# libgit_mirror_app.so: the name the Android app loads
+name = "git_mirror_app"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+git-mirror = { path = "../.." }
+android-activity = { version = "0.6", features = ["game-activity"] }

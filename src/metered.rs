@@ -43,8 +43,23 @@ fn nm_says_metered(output: &str) -> bool {
     output.trim().to_lowercase().starts_with("yes")
 }
 
+/// Android: asks the system's ConnectivityManager. This is the case that matters most on a phone
+/// (mobile data), so a failed question counts as "not metered" rather than blocking checks.
+#[cfg(target_os = "android")]
+pub fn is_metered() -> bool {
+    use jni::objects::JValue;
+    crate::platform::droid::with_activity(|env, activity| {
+        let name = env.new_string("connectivity")?;
+        let manager = env
+            .call_method(activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&name)])?
+            .l()?;
+        env.call_method(&manager, "isActiveNetworkMetered", "()Z", &[])?.z()
+    })
+    .unwrap_or(false)
+}
+
 /// macOS and other systems have no simple way to ask, so the connection counts as not metered.
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 pub fn is_metered() -> bool {
     false
 }

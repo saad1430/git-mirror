@@ -261,7 +261,7 @@ fn copy_comments(ctx: &Ctx, item: &Item, dst_number: i64, since: Option<&str>, s
 
 // ---------- the sync ----------
 
-pub fn sync_issues(ctx: &Ctx) -> Result<()> {
+pub(crate) fn sync_issues(ctx: &Ctx) -> Result<()> {
     if ctx.src_host.is_some() {
         logln!("\nIssues and pull requests: only GitHub sources are supported, skipping.");
         return Ok(());

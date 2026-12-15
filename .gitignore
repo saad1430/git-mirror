@@ -3,4 +3,9 @@ target/
 *.db-wal
 *.db-shm
 dist/
-logs/
+android/app/src/main/jniLibs/*/
+android/app/build/
+android/.gradle/
+android/local.properties
+*.jks
+*.keystore

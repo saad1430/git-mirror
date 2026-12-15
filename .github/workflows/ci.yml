@@ -1,0 +1,253 @@
+name: CI and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Versions used for the Android build
+  NDK_VERSION: "27.2.12479018"
+  ANDROID_PLATFORM: "35"
+  BUILD_TOOLS: "35.0.0"
+
+jobs:
+  # ------------------------------------------------------------------ desktop
+  build:
+    name: Build and test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64 }
+          # Oldest Ubuntu still offered, so the program runs on as many Linux systems as possible
+          - { os: ubuntu-22.04, name: linux-x64 }
+          # Apple Silicon Macs
+          - { os: macos-latest, name: macos-arm64 }
+          # Intel Macs (GitHub renames these runners now and then: check their list if this one disappears)
+          - { os: macos-15-intel, name: macos-x64 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Work out the version and check the tag
+        shell: bash
+        run: |
+          CARGO_VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$CARGO_VERSION" ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($CARGO_VERSION)"
+              exit 1
+            fi
+            echo "VERSION=$CARGO_VERSION" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=$CARGO_VERSION-dev" >> "$GITHUB_ENV"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # ---------- Windows ----------
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/git-mirror.exe "dist/Git-Mirror-$env:VERSION-windows-x64.exe"
+
+      # ---------- Linux ----------
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          cargo install cargo-deb --locked
+          cargo deb --no-build -p git-mirror --output "dist/git-mirror_${VERSION}_amd64.deb"
+          T="Git-Mirror-${VERSION}-linux-x64"
+          mkdir -p "$T"
+          cp target/release/git-mirror packaging/linux/git-mirror.desktop assets/icon.png README.md "$T/"
+          tar -czf "dist/$T.tar.gz" "$T"
+
+      # ---------- macOS ----------
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: packaging/macos/bundle.sh target/release/git-mirror "$VERSION" dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: git-mirror-${{ matrix.name }}
+          path: |
+            dist/*.exe
+            dist/*.deb
+            dist/*.tar.gz
+            dist/*.dmg
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ android
+  android:
+    name: Build Android app
+    runs-on: ubuntu-latest
+    env:
+      HAVE_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Work out the version
+        shell: bash
+        run: |
+          CARGO_VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$CARGO_VERSION" ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($CARGO_VERSION)"
+              exit 1
+            fi
+            VERSION="$CARGO_VERSION"
+          else
+            VERSION="$CARGO_VERSION-dev"
+          fi
+          # 0.6.0 -> 600. Android needs a whole number that grows with every release.
+          IFS=. read -r MA MI PA <<< "${CARGO_VERSION%%-*}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$((MA * 10000 + MI * 100 + PA))" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK and NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-${{ env.ANDROID_PLATFORM }} build-tools;${{ env.BUILD_TOOLS }} ndk;${{ env.NDK_VERSION }}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build the Rust library for Android
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release --locked -p git-mirror-android
+          ls -l android/app/src/main/jniLibs/arm64-v8a
+
+      - name: Include the C++ runtime if the library needs it
+        run: |
+          LIB=android/app/src/main/jniLibs/arm64-v8a/libgit_mirror_app.so
+          if readelf -d "$LIB" | grep -q 'libc++_shared.so' && [ ! -f android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so ]; then
+            cp "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+               android/app/src/main/jniLibs/arm64-v8a/
+            echo "Added libc++_shared.so"
+          fi
+
+      - name: Signing key (only when the repository has one)
+        if: env.HAVE_KEYSTORE == 'true'
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS }}" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build the app
+        run: gradle -p android assembleRelease -PversionName="$VERSION" -PversionCode="$VERSION_CODE" --no-daemon
+
+      - name: Name the file
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/Git-Mirror-${VERSION}-android-arm64.apk"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: git-mirror-android-arm64
+          path: dist/*.apk
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ release
+  release:
+    name: Publish release
+    needs: [build, android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          V="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [ "$GITHUB_REF_NAME" != "v$V" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($V)"
+            exit 1
+          fi
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums and release notes
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cd ..
+          cat > release-notes.md <<NOTES
+          ## Git-Mirror ${GITHUB_REF_NAME}
+
+          Copies the releases of a repository (files, notes, tags, code, and optionally issues and pull requests)
+          from GitHub, Codeberg or another Forgejo/Gitea server into a repository of your own, and keeps it up to date.
+
+          ### Downloads
+
+          | System | File |
+          |--------|------|
+          | Windows 10 / 11 (64-bit) | \`Git-Mirror-${VERSION}-windows-x64.exe\`: no installer, download and run |
+          | Linux, Debian / Ubuntu | \`git-mirror_${VERSION}_amd64.deb\` |
+          | Linux, other | \`Git-Mirror-${VERSION}-linux-x64.tar.gz\` |
+          | macOS, Apple Silicon | \`Git-Mirror-${VERSION}-macos-arm64.dmg\` |
+          | macOS, Intel | \`Git-Mirror-${VERSION}-macos-x86_64.dmg\` |
+          | Android 8.0 or newer (64-bit) | \`Git-Mirror-${VERSION}-android-arm64.apk\`: allow installs from your browser or file manager |
+
+          ### Good to know
+
+          - Git does **not** need to be installed: it is built in.
+          - First run: open **Settings**, follow the steps under **GitHub connection**, then add a mirror.
+          - The apps are not code-signed, so Windows SmartScreen and macOS Gatekeeper warn the first time.
+            Windows: More info, then Run anyway. macOS: right-click the app, then Open.
+          - \`SHA256SUMS.txt\` lets you check that a download is intact.
+          NOTES
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          body_path: release-notes.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          overwrite_files: true

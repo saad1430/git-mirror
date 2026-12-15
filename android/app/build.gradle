@@ -1,0 +1,50 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.saad1430.gitmirror'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.saad1430.gitmirror'
+        minSdk 26
+        // 34 keeps the classic window layout (Android 15 forces edge-to-edge for apps targeting 35)
+        targetSdk 34
+        versionCode (project.findProperty('versionCode') ?: '1').toInteger()
+        versionName (project.findProperty('versionName') ?: '0.0.0')
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    // A real signing key is used when the build provides one (see README); otherwise Android's debug key
+    signingConfigs {
+        release {
+            def keystore = System.getenv('ANDROID_KEYSTORE_FILE')
+            if (keystore) {
+                storeFile file(keystore)
+                storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('ANDROID_KEY_PASSWORD')
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig System.getenv('ANDROID_KEYSTORE_FILE') ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.core:core:1.13.1'
+    // The Rust side (android-activity) is written for exactly this GameActivity version
+    implementation 'androidx.games:games-activity:4.4.0'
+}

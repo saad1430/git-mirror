@@ -50,9 +50,7 @@ pub fn validate_dst(dst: &str) -> Result<()> {
     Ok(())
 }
 
-// ---------- token storage ----------
-// Windows Credential Manager, macOS Keychain, Linux Secret Service, or a file in the Android app's
-// private storage (other apps cannot read that folder).
+// ---------- token storage (Windows Credential Manager, macOS Keychain, Linux Secret Service) ----------
 
 /// Whether this system has a place to remember the token between runs.
 pub const HAS_CRED_STORE: bool = cfg!(any(windows, target_os = "macos", target_os = "linux", target_os = "android"));
@@ -63,19 +61,10 @@ pub const CRED_STORE_NAME: &str = if cfg!(windows) {
 } else if cfg!(target_os = "macos") {
     "macOS Keychain"
 } else if cfg!(target_os = "android") {
-    "app private storage"
+    "this app's private storage"
 } else {
     "system keyring"
 };
-
-/// Android remembers the token in this folder. Called from `android_main` before the window opens.
-#[cfg(target_os = "android")]
-static TOKEN_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-
-#[cfg(target_os = "android")]
-pub fn set_token_dir(dir: std::path::PathBuf) {
-    let _ = TOKEN_DIR.set(dir);
-}
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 mod cred {
@@ -96,56 +85,56 @@ mod cred {
     }
 }
 
-#[cfg(target_os = "android")]
+/// Systems without a system keyring (Android) keep the token in a file in the app's private folder,
+/// which other apps can't read. The Android manifest turns off cloud backup of that folder.
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod cred {
-    use super::TOKEN_DIR;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
 
-    fn path() -> Option<std::path::PathBuf> {
-        TOKEN_DIR.get().map(|dir| dir.join("github-token"))
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    pub fn set_private_dir(p: PathBuf) {
+        DIR.set(p).ok();
     }
-
+    fn file() -> Option<PathBuf> {
+        DIR.get().map(|d| d.join("token"))
+    }
     pub fn load() -> Option<String> {
-        let text = std::fs::read_to_string(path()?).ok()?;
-        let text = text.trim().to_string();
-        (!text.is_empty()).then_some(text)
+        let t = std::fs::read_to_string(file()?).ok()?;
+        let t = t.trim().to_string();
+        (!t.is_empty()).then_some(t)
     }
-
     pub fn save(token: &str) -> Result<(), String> {
-        let path = path().ok_or("no private storage for the token")?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let f = file().ok_or_else(|| "no private folder to save the token in".to_string())?;
+        if let Some(dir) = f.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&path, token).map_err(|e| e.to_string())?;
+        std::fs::write(&f, token).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).ok();
         }
         Ok(())
     }
-
     pub fn forget() -> Result<(), String> {
-        let Some(path) = path() else { return Ok(()) };
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
+        match file() {
+            Some(f) => match std::fs::remove_file(f) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            },
+            None => Ok(()),
         }
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux", target_os = "android")))]
-mod cred {
-    pub fn load() -> Option<String> {
-        None
-    }
-    pub fn save(_: &str) -> Result<(), String> {
-        Err("saving the token is not supported on this system".into())
-    }
-    pub fn forget() -> Result<(), String> {
-        Ok(())
-    }
-}
+/// Tells the token store where the app's private folder is (only used where there is no system keyring).
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub use cred::set_private_dir;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub fn set_private_dir(_: std::path::PathBuf) {}
 
 pub use cred::{forget as forget_token, load as load_saved_token, save as save_token};
 

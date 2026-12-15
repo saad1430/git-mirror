@@ -2,5 +2,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 fn main() -> eframe::Result<()> {
-    git_mirror::desktop_main()
+    git_mirror::run_desktop()
 }

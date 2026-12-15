@@ -29,6 +29,8 @@ pub enum Event {
     Current(Option<String>),
     /// A check finished and its numbers were saved.
     RunFinished,
+    /// The connection became metered (true) or not.
+    Metered(bool),
 }
 
 pub enum Cmd {
@@ -37,77 +39,36 @@ pub enum Cmd {
     CheckOne(String),
 }
 
-// The window can close and open again. The worker stays up; this slot is replaced each time.
-static UI: Mutex<Option<(Sender<Event>, Arc<dyn Fn() + Send + Sync>)>> = Mutex::new(None);
-static WORKER: OnceLock<Sender<Cmd>> = OnceLock::new();
-static TOKEN: OnceLock<Arc<Mutex<String>>> = OnceLock::new();
-/// Set once the user picks a token, so a reopened window does not replace it with the saved one.
-static TOKEN_CHOSEN: AtomicBool = AtomicBool::new(false);
+/// The window currently showing events. It can be replaced: on Android the window may be closed
+/// and opened again while the engine keeps running.
+type UiLink = (Sender<Event>, Box<dyn Fn() + Send + Sync>);
+static UI: Mutex<Option<UiLink>> = Mutex::new(None);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
+static METERED: AtomicBool = AtomicBool::new(false);
 
-#[cfg_attr(not(windows), allow(dead_code))]
+/// The last connection state the watcher saw (a new window starts from this).
+pub fn is_metered_now() -> bool {
+    METERED.load(Ordering::SeqCst)
+}
+
 pub fn is_busy() -> bool {
     BUSY.load(Ordering::SeqCst)
 }
 static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn emit(e: Event) {
-    if let Event::Busy(b) = &e {
-        BUSY.store(*b, Ordering::SeqCst);
+    match &e {
+        Event::Busy(b) => BUSY.store(*b, Ordering::SeqCst),
+        Event::Metered(m) => METERED.store(*m, Ordering::SeqCst),
+        _ => {}
     }
-    let wake = {
-        let Ok(mut ui) = UI.lock() else { return };
-        let Some((tx, wake)) = ui.as_ref() else { return };
-        if tx.send(e).is_err() {
-            *ui = None; // the window is gone; don't keep its context alive
-            return;
+    if let Ok(guard) = UI.lock() {
+        if let Some((tx, wake)) = guard.as_ref() {
+            tx.send(e).ok();
+            wake(); // asks the window to redraw
         }
-        Arc::clone(wake)
-    };
-    wake(); // asks the window to redraw
-}
-
-/// The token the worker reads. Everyone shares one value, so a change in the window is visible
-/// to a worker the service already started. A later non-empty token replaces an earlier one
-/// until the user picks a token; an empty value does not clear a token already loaded.
-pub fn shared_token(initial: String) -> Arc<Mutex<String>> {
-    let token = TOKEN.get_or_init(|| Arc::new(Mutex::new(String::new()))).clone();
-    if let Ok(mut current) = token.lock() {
-        adopt_token(&mut current, &initial, TOKEN_CHOSEN.load(Ordering::SeqCst));
     }
-    token
-}
-
-/// The window's "Use this token" owns the value from here on.
-pub fn token_chosen() {
-    TOKEN_CHOSEN.store(true, Ordering::SeqCst);
-}
-
-fn adopt_token(current: &mut String, initial: &str, chosen: bool) {
-    if chosen || initial.is_empty() || *current == initial {
-        return;
-    }
-    *current = initial.to_string();
-}
-
-/// Points worker events at the current window. Replaces whatever window was attached before.
-pub fn attach_ui(tx: Sender<Event>, wake: Box<dyn Fn() + Send + Sync>) {
-    if let Ok(mut ui) = UI.lock() {
-        *ui = Some((tx, Arc::from(wake)));
-    }
-}
-
-/// Starts the checker if it isn't running. The same command sender is shared afterwards,
-/// including when the Android service starts it before the window exists.
-pub fn ensure_worker(dir: PathBuf, store: Store, token: Arc<Mutex<String>>) -> Sender<Cmd> {
-    WORKER
-        .get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            thread::spawn(move || worker_loop(dir, store, token, rx));
-            tx
-        })
-        .clone()
 }
 
 pub fn log(s: String) {
@@ -614,6 +575,33 @@ fn make_client() -> ureq::Agent {
         .build()
 }
 
+/// Shows events in this window from now on (replacing any earlier window).
+pub fn attach_ui(tx: Sender<Event>, wake: Box<dyn Fn() + Send + Sync>) {
+    if let Ok(mut g) = UI.lock() {
+        *g = Some((tx, wake));
+    }
+}
+
+/// The background worker and what a window needs to talk to it.
+pub struct Engine {
+    pub cmd_tx: Sender<Cmd>,
+    pub token: Arc<Mutex<String>>,
+}
+
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+/// Starts the worker the first time and returns the same one afterwards, so closing and reopening
+/// the window (Android) never starts a second worker.
+pub fn start_engine(dir: PathBuf, store: Store, initial_token: String) -> &'static Engine {
+    ENGINE.get_or_init(|| {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let token = Arc::new(Mutex::new(initial_token));
+        let worker_token = token.clone();
+        thread::spawn(move || worker_loop(dir, store, worker_token, cmd_rx));
+        Engine { cmd_tx, token }
+    })
+}
+
 fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiver<Cmd>) {
     let client = make_client();
     let mut kind = "startup";
@@ -907,20 +895,6 @@ pub fn create_repo(token: &str, full: &str, private: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn window_token_replaces_the_one_the_service_loaded() {
-        let mut current = String::from("from-service");
-        adopt_token(&mut current, "from-window", false);
-        assert_eq!(current, "from-window");
-        adopt_token(&mut current, "", false); // a failed load must not wipe it
-        assert_eq!(current, "from-window");
-        adopt_token(&mut current, "saved-again", true); // the user already picked one
-        assert_eq!(current, "from-window");
-        let mut empty = String::new();
-        adopt_token(&mut empty, "from-window", false);
-        assert_eq!(empty, "from-window");
-    }
 
     #[test]
     fn github_asset_has_both_url_fields() {
