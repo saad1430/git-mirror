@@ -74,7 +74,6 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "simd_cesu8",
  "thiserror 2.0.21",
 ]
 
@@ -1531,7 +1530,6 @@ dependencies = [
 name = "git-mirror"
 version = "0.6.1"
 dependencies = [
- "android-activity",
  "android_logger",
  "anyhow",
  "chrono",
@@ -1552,7 +1550,6 @@ dependencies = [
  "serde_json",
  "tray-icon",
  "ureq",
- "webbrowser",
  "windows",
  "winresource",
 ]
@@ -1561,8 +1558,8 @@ dependencies = [
 name = "git-mirror-android"
 version = "0.0.0"
 dependencies = [
- "android-activity",
  "git-mirror",
+ "jni 0.21.1",
 ]
 
 [[package]]

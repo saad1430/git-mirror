@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingStart="24dp"
+        android:paddingTop="8dp"
+        android:paddingEnd="24dp">
+
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/add_src_layout"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="Copy from"
+            app:helperText="owner/repo, or a full link such as https://codeberg.org/owner/repo">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/add_src"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:inputType="textUri"
+                android:imeOptions="actionNext" />
+        </com.google.android.material.textfield.TextInputLayout>
+
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/add_dst_layout"
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:hint="Into your repo"
+            app:helperText="your-account/repo-name on GitHub">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/add_dst"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:inputType="textUri"
+                android:imeOptions="actionDone" />
+        </com.google.android.material.textfield.TextInputLayout>
+
+        <com.google.android.material.checkbox.MaterialCheckBox
+            android:id="@+id/add_create"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:checked="true"
+            android:text="Create the repo for me if it doesn't exist" />
+
+        <com.google.android.material.checkbox.MaterialCheckBox
+            android:id="@+id/add_private"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Make the new repo private" />
+
+        <com.google.android.material.checkbox.MaterialCheckBox
+            android:id="@+id/add_issues"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Also copy issues and pull requests (slow, GitHub sources only)" />
+    </LinearLayout>
+</ScrollView>

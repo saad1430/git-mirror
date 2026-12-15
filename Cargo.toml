@@ -23,7 +23,6 @@ path = "src/main.rs"
 anyhow = "1"
 chrono = "0.4"
 dirs = "6"
-egui_extras = "0.33"
 git2 = { version = "0.20", default-features = false, features = ["https", "vendored-libgit2"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -32,6 +31,7 @@ ureq = { version = "2.12", features = ["json"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui_extras = "0.33"
 open = "5"
 
 [target.'cfg(windows)'.dependencies]
@@ -51,14 +51,12 @@ rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "t
 # Statically linked, so the Linux build doesn't depend on which OpenSSL version a distro ships
 openssl = { version = "0.10", features = ["vendored"] }
 
+# The Android screens are native (android/app); Rust is the engine behind them
 [target.'cfg(target_os = "android")'.dependencies]
-eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "android-game-activity"] }
-android-activity = { version = "0.6", features = ["game-activity"] }
 android_logger = "0.15"
 log = "0.4"
 jni = "0.21"
 ndk-context = "0.1"
-webbrowser = "1"
 openssl = { version = "0.10", features = ["vendored"] }
 
 [build-dependencies]

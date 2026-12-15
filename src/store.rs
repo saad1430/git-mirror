@@ -80,6 +80,15 @@ pub struct Export {
     pub mirrors: Vec<Mirror>,
 }
 
+/// Reads a backup and drops entries that are not valid. Returns the backup and how many were dropped.
+pub fn parse_backup(text: &str) -> std::result::Result<(Export, usize), String> {
+    let mut export: Export = serde_json::from_str(text).map_err(|_| "That is not a Git-Mirror backup.".to_string())?;
+    let before = export.mirrors.len();
+    export.mirrors.retain(|m| crate::config::parse_src(&m.src).is_ok() && crate::config::validate_dst(&m.dst).is_ok());
+    let skipped = before - export.mirrors.len();
+    Ok((export, skipped))
+}
+
 #[derive(Clone)]
 pub struct Store {
     path: PathBuf,

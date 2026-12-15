@@ -15,8 +15,10 @@ Runs on **Windows**, **Linux**, **macOS** and **Android**. It does not need Git 
 | macOS   | `Git-Mirror-<version>-macos-arm64.dmg` (Apple Silicon) or `...macos-x86_64.dmg` (Intel) | Drag to Applications. The app is not notarized, so the first time: right-click, Open. |
 | Android | `Git-Mirror-<version>-android-arm64.apk` | Android 8.0 or newer, 64-bit. Open the file and allow installing from that source. |
 
-First run: open **Settings**, follow the steps under **GitHub connection** to create a token, then add a
-mirror on the **Mirrors** tab. Every release also publishes `SHA256SUMS.txt` to check your download.
+First run: press **Sign in with GitHub**, enter the code shown on the GitHub page that opens, then add a mirror on
+the **Mirrors** tab. If you prefer, you can paste a personal access token instead (with the `repo` and `workflow`
+scopes); the app links to a pre-filled GitHub page for that. Every release also publishes `SHA256SUMS.txt` to check
+your download.
 
 ### What each system needs
 
@@ -41,8 +43,11 @@ mirror on the **Mirrors** tab. Every release also publishes `SHA256SUMS.txt` to 
 ### Android notes
 
 - **Background:** while the app is installed and started, a notification shows that Git-Mirror is running. That
-  is what lets Android keep checking on schedule with the screen off. The **Stop** button in the notification
-  quits Git-Mirror completely. Opening the app again starts it again.
+  is what lets Android keep checking on schedule with the screen off. Leaving the app with Back or Home keeps
+  mirroring going.
+- **Quitting:** **Quit Git-Mirror** (in the notification, the top-right menu, or at the bottom of Settings) stops any
+  running check, ends the background service, removes the notification and closes the app. Opening the app again
+  starts it again.
 - **Battery savers:** some phone makers kill background apps aggressively. If checks stop, exclude Git-Mirror
   from battery optimization in the system settings (see https://dontkillmyapp.com for your brand).
 - **Metered:** turn on "Skip scheduled checks on a metered connection" in Settings to avoid using mobile data.
@@ -75,8 +80,13 @@ cargo build --release     # optimized build, in target/release
 cargo test                # tests
 ```
 
-The project is a library (`src/lib.rs`) shared by the desktop program (`src/main.rs`) and the Android app
-(`android/native` and `android/app`).
+The project is a library (`src/lib.rs`) shared by the desktop program (`src/main.rs`) and the Android app.
+On Android the screens are native Material 3 (Java, `android/app`); they talk to the Rust engine
+(`android/native`, `src/controller.rs`) through two JNI calls with JSON requests and answers.
+
+"Sign in with GitHub" uses GitHub's device flow and needs the Client ID of a GitHub OAuth App with **Enable Device
+Flow** ticked (no client secret is used). It is set in `src/account.rs`, or at build time with the
+`GIT_MIRROR_GITHUB_CLIENT_ID` environment variable. Without one, the apps only offer the token option.
 
 ### Build the Android app yourself
 

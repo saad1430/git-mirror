@@ -1,0 +1,644 @@
+//! Runs Git-Mirror without the desktop window. The Android app's screens call [`call`] with a method
+//! name and JSON arguments, and get JSON back: `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`.
+use crate::account;
+use crate::config::{self, parse_src, validate_dst, Mirror};
+use crate::stats::{self, fmt_bytes, Snapshot};
+use crate::store::{self, Settings, Store};
+use crate::sync::{self, Cmd, Event};
+use anyhow::{anyhow, Context, Result};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const MAX_LOG_LINES: usize = 3000;
+
+struct Controller {
+    data_dir: PathBuf,
+    store: Store,
+    token: Arc<Mutex<String>>,
+    cmd_tx: Mutex<Sender<Cmd>>,
+    shared: Arc<Mutex<Shared>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    log: VecDeque<String>,
+    /// Number of lines dropped from the front, so line numbers stay stable for the reader.
+    log_start: u64,
+    status: HashMap<String, String>,
+    busy: bool,
+    current: Option<String>,
+    progress: Option<(String, Option<f32>)>,
+    next_check: Option<chrono::DateTime<chrono::Local>>,
+    metered: bool,
+    /// "none" (no token), "checking", "ok" or "bad".
+    account: &'static str,
+    login: Option<String>,
+    account_message: Option<String>,
+    /// "idle", "starting" (asking GitHub for a code) or "waiting" (the user enters the code on github.com).
+    sign_in: &'static str,
+    sign_in_code: Option<String>,
+    sign_in_uri: Option<String>,
+    sign_in_error: Option<String>,
+    creating: bool,
+    notice: Option<(u64, String)>,
+    base: Snapshot,
+}
+
+static CONTROLLER: OnceLock<Controller> = OnceLock::new();
+static NOTICE_ID: AtomicU64 = AtomicU64::new(0);
+static SIGN_IN_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Starts the engine once per process. Calling it again does nothing.
+pub fn start(data_dir: PathBuf) -> Result<()> {
+    start_with(data_dir, config::initial_token())
+}
+
+fn start_with(data_dir: PathBuf, initial: String) -> Result<()> {
+    if CONTROLLER.get().is_some() {
+        return Ok(());
+    }
+    let store = Store::open(data_dir.join("git-mirror.db")).context("could not open the database")?;
+    let settings = store.load_settings();
+    if settings.log_to_file {
+        sync::set_log_file(Some(data_dir.join("logs").join("git-mirror.log")));
+    }
+
+    let shared = Arc::new(Mutex::new(Shared {
+        busy: sync::is_busy(),
+        metered: sync::is_metered_now(),
+        account: "none",
+        sign_in: "idle",
+        base: stats::snapshot(),
+        ..Default::default()
+    }));
+    let (ev_tx, ev_rx) = channel::<Event>();
+    sync::attach_ui(ev_tx, Box::new(|| {}));
+    let events = shared.clone();
+    std::thread::spawn(move || {
+        while let Ok(e) = ev_rx.recv() {
+            if let Ok(mut s) = events.lock() {
+                apply_event(&mut s, e);
+            }
+        }
+    });
+
+    let engine = sync::start_engine(data_dir.clone(), store.clone(), initial.clone());
+    let controller = Controller {
+        data_dir,
+        store,
+        token: engine.token.clone(),
+        cmd_tx: Mutex::new(engine.cmd_tx.clone()),
+        shared,
+    };
+    if CONTROLLER.set(controller).is_err() {
+        return Ok(()); // another thread won the race; its engine is the one running
+    }
+    crate::metered::watch();
+    if !initial.is_empty() {
+        verify_in_background(initial);
+    }
+    Ok(())
+}
+
+fn apply_event(s: &mut Shared, e: Event) {
+    match e {
+        Event::Log(text) => {
+            s.log.extend(text.split('\n').map(str::to_string));
+            while s.log.len() > MAX_LOG_LINES {
+                s.log.pop_front();
+                s.log_start += 1;
+            }
+        }
+        Event::Busy(b) => s.busy = b,
+        Event::Current(c) => s.current = c,
+        Event::RunFinished => s.base = stats::snapshot(),
+        Event::Metered(m) => s.metered = m,
+        Event::Progress { label, frac } => s.progress = Some((label, frac)),
+        Event::ProgressClear => s.progress = None,
+        Event::Status { dst, text } => {
+            s.status.insert(dst, text);
+        }
+        Event::NextCheck(t) => s.next_check = t,
+    }
+}
+
+fn ctl() -> Result<&'static Controller> {
+    CONTROLLER.get().ok_or_else(|| anyhow!("Git-Mirror has not started yet"))
+}
+
+fn with_shared<R>(f: impl FnOnce(&mut Shared) -> R) -> Result<R> {
+    let c = ctl()?;
+    let mut g = c.shared.lock().map_err(|_| anyhow!("internal state is unavailable"))?;
+    Ok(f(&mut g))
+}
+
+fn notify(text: impl Into<String>) {
+    let id = NOTICE_ID.fetch_add(1, Ordering::SeqCst) + 1;
+    with_shared(|s| s.notice = Some((id, text.into()))).ok();
+}
+
+fn token_value() -> String {
+    ctl().ok().and_then(|c| c.token.lock().ok().map(|t| t.clone())).unwrap_or_default()
+}
+
+fn send(cmd: Cmd) -> Result<()> {
+    let c = ctl()?;
+    c.cmd_tx.lock().map_err(|_| anyhow!("the engine is unavailable"))?.send(cmd).map_err(|_| anyhow!("the engine has stopped"))
+}
+
+fn verify_in_background(token: String) {
+    with_shared(|s| {
+        s.account = "checking";
+        s.account_message = None;
+    })
+    .ok();
+    std::thread::spawn(move || {
+        let result = account::verify_token(&token);
+        with_shared(|s| match result {
+            Ok((login, msg)) => {
+                s.account = "ok";
+                s.login = Some(login);
+                s.account_message = Some(msg);
+            }
+            Err(msg) => {
+                s.account = "bad";
+                s.account_message = Some(msg);
+            }
+        })
+        .ok();
+    });
+}
+
+/// Puts a token to use: in memory for the engine, saved for next time, checked with GitHub, then a check runs.
+fn use_token(token: String) -> Result<()> {
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err(anyhow!("The token is empty."));
+    }
+    let c = ctl()?;
+    if let Ok(mut g) = c.token.lock() {
+        *g = token.clone();
+    }
+    if let Err(e) = config::save_token(&token) {
+        notify(format!("The token works for now but could not be saved: {e}"));
+    }
+    verify_in_background(token);
+    send(Cmd::CheckNow).ok();
+    Ok(())
+}
+
+// ---------- the entry point used by the Android app ----------
+
+/// Runs one request from the app. Never panics across the language boundary.
+pub fn call(method: &str, args: &str) -> String {
+    let result = std::panic::catch_unwind(|| {
+        let args: Value = if args.trim().is_empty() { json!({}) } else { serde_json::from_str(args).unwrap_or(json!({})) };
+        dispatch(method, &args)
+    });
+    let out = match result {
+        Ok(Ok(value)) => json!({ "ok": true, "value": value }),
+        Ok(Err(e)) => json!({ "ok": false, "error": format!("{e:#}") }),
+        Err(_) => json!({ "ok": false, "error": "Something went wrong inside Git-Mirror." }),
+    };
+    out.to_string()
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args[key].as_str().ok_or_else(|| anyhow!("missing \"{key}\""))
+}
+
+fn dispatch(method: &str, args: &Value) -> Result<Value> {
+    let c = ctl()?;
+    match method {
+        "state" => state(),
+        "log" => log_since(args["from"].as_u64().unwrap_or(0)),
+        "clear_log" => {
+            with_shared(|s| {
+                s.log_start += s.log.len() as u64;
+                s.log.clear();
+            })?;
+            Ok(Value::Null)
+        }
+        "check_now" => check(Cmd::CheckNow, args["force"].as_bool().unwrap_or(false)),
+        "check_one" => check(Cmd::CheckOne(str_arg(args, "dst")?.to_string()), args["force"].as_bool().unwrap_or(false)),
+        "stop" => {
+            sync::request_stop();
+            Ok(Value::Null)
+        }
+        "set_enabled" => {
+            c.store.set_enabled(str_arg(args, "dst")?, args["on"].as_bool().unwrap_or(true))?;
+            Ok(Value::Null)
+        }
+        "set_issues" => {
+            let on = args["on"].as_bool().unwrap_or(false);
+            c.store.set_issues(str_arg(args, "dst")?, on)?;
+            if on {
+                notify("Issues and pull requests are copied slowly, about one per second, because GitHub limits how fast new content can be created.");
+            }
+            Ok(Value::Null)
+        }
+        "move" => {
+            c.store.move_mirror(str_arg(args, "dst")?, args["delta"].as_i64().unwrap_or(0).clamp(-1, 1) as i32)?;
+            Ok(Value::Null)
+        }
+        "add_mirror" => add_mirror(args),
+        "remove" => {
+            let dst = str_arg(args, "dst")?;
+            c.store.remove_mirror(dst, args["forget"].as_bool().unwrap_or(false))?;
+            with_shared(|s| s.status.remove(dst))?;
+            Ok(Value::Null)
+        }
+        "use_token" => {
+            use_token(str_arg(args, "token")?.to_string())?;
+            Ok(Value::Null)
+        }
+        "sign_in" => {
+            sign_in()?;
+            Ok(Value::Null)
+        }
+        "cancel_sign_in" => {
+            SIGN_IN_CANCEL.store(true, Ordering::SeqCst);
+            with_shared(|s| {
+                s.sign_in = "idle";
+                s.sign_in_code = None;
+                s.sign_in_uri = None;
+            })?;
+            Ok(Value::Null)
+        }
+        "sign_out" => {
+            if let Ok(mut g) = c.token.lock() {
+                g.clear();
+            }
+            config::forget_token().map_err(|e| anyhow!(e))?;
+            with_shared(|s| {
+                s.account = "none";
+                s.login = None;
+                s.account_message = None;
+            })?;
+            Ok(Value::Null)
+        }
+        "settings" => Ok(serde_json::to_value(c.store.load_settings())?),
+        "save_settings" => save_settings(args),
+        "stats" => stats(),
+        "reset_stats" => {
+            c.store.reset_stats()?;
+            with_shared(|s| s.base = stats::snapshot())?;
+            Ok(Value::Null)
+        }
+        "stats_summary" => {
+            let dir = c.data_dir.join("stats");
+            std::fs::create_dir_all(&dir)?;
+            stats::write_summary(&dir, &c.store);
+            Ok(Value::String(std::fs::read_to_string(dir.join("summary.json"))?))
+        }
+        "export" => Ok(Value::String(serde_json::to_string_pretty(&c.store.export()?)?)),
+        "import_preview" => {
+            let (export, skipped) = store::parse_backup(str_arg(args, "text")?).map_err(|e| anyhow!(e))?;
+            Ok(json!({ "mirrors": export.mirrors.len(), "skipped": skipped }))
+        }
+        "import" => import(args),
+        "shutdown" => {
+            shutdown();
+            Ok(Value::Null)
+        }
+        _ => Err(anyhow!("unknown request: {method}")),
+    }
+}
+
+fn check(cmd: Cmd, force: bool) -> Result<Value> {
+    let c = ctl()?;
+    if token_value().is_empty() {
+        return Err(anyhow!("Connect your GitHub account first."));
+    }
+    if !force && c.store.load_settings().skip_metered && crate::metered::is_metered() {
+        with_shared(|s| s.metered = true)?;
+        return Ok(json!({ "metered": true })); // the app asks first, then calls again with force
+    }
+    send(cmd)?;
+    Ok(json!({ "metered": false }))
+}
+
+fn mirror_json(m: &Mirror, status: &HashMap<String, String>, current: Option<&str>) -> Value {
+    let text = status.get(&m.dst).cloned().unwrap_or_else(|| {
+        if m.enabled { "Waiting for the next check".into() } else { "Off".into() }
+    });
+    json!({
+        "src": m.src,
+        "dst": m.dst,
+        "enabled": m.enabled,
+        "issues": m.issues,
+        "status": text,
+        "failed": text.starts_with("Failed"),
+        "running": current == Some(m.dst.as_str()),
+        "src_url": source_link(&m.src),
+        "dst_url": format!("https://github.com/{}", m.dst),
+    })
+}
+
+fn source_link(src: &str) -> String {
+    match parse_src(src) {
+        Ok((Some(host), path)) => format!("https://{host}/{path}"),
+        Ok((None, path)) => format!("https://github.com/{path}"),
+        Err(_) => src.to_string(),
+    }
+}
+
+fn state() -> Result<Value> {
+    let c = ctl()?;
+    let mirrors = c.store.list_mirrors()?;
+    let token_set = !token_value().is_empty();
+    with_shared(|s| {
+        let list: Vec<Value> = mirrors.iter().map(|m| mirror_json(m, &s.status, s.current.as_deref())).collect();
+        json!({
+            "busy": s.busy,
+            "current": s.current,
+            "progress": s.progress.as_ref().map(|(label, frac)| json!({ "label": label, "frac": frac })),
+            "next_check": s.next_check.map(|t| t.format("%H:%M").to_string()),
+            "metered": s.metered,
+            "token_set": token_set,
+            "account": s.account,
+            "login": s.login,
+            "account_message": s.account_message,
+            "sign_in_available": account::sign_in_available(),
+            "sign_in": s.sign_in,
+            "sign_in_code": s.sign_in_code,
+            "sign_in_uri": s.sign_in_uri,
+            "sign_in_error": s.sign_in_error,
+            "creating": s.creating,
+            "notice": s.notice.as_ref().map(|(id, text)| json!({ "id": id, "text": text })),
+            "log_end": s.log_start + s.log.len() as u64,
+            "mirrors": list,
+        })
+    })
+}
+
+fn log_since(from: u64) -> Result<Value> {
+    with_shared(|s| {
+        let start = from.max(s.log_start);
+        let skip = (start - s.log_start) as usize;
+        let lines: Vec<&String> = s.log.iter().skip(skip).collect();
+        json!({ "next": s.log_start + s.log.len() as u64, "lines": lines })
+    })
+}
+
+fn add_mirror(args: &Value) -> Result<Value> {
+    let c = ctl()?;
+    let src = str_arg(args, "src")?.trim().to_string();
+    let dst = str_arg(args, "dst")?.trim().to_string();
+    if src.is_empty() || dst.is_empty() {
+        return Err(anyhow!("Fill in both boxes: where to copy from, and which repo to copy into."));
+    }
+    parse_src(&src)?;
+    validate_dst(&dst)?;
+    if c.store.list_mirrors()?.iter().any(|m| m.dst.eq_ignore_ascii_case(&dst)) {
+        return Err(anyhow!("{dst} is already the destination of another mirror. Each mirror needs its own repo."));
+    }
+    let m = Mirror { src, dst, enabled: true, keep_files: false, issues: args["issues"].as_bool().unwrap_or(false) };
+    if !args["create"].as_bool().unwrap_or(false) {
+        c.store.add_mirror(&m)?;
+        return Ok(json!({ "pending": false }));
+    }
+
+    let token = token_value();
+    if token.is_empty() {
+        return Err(anyhow!("Connect your GitHub account first, so the repo can be created for you."));
+    }
+    let private = args["private"].as_bool().unwrap_or(false);
+    with_shared(|s| s.creating = true)?;
+    std::thread::spawn(move || {
+        let msg = match sync::repo_exists(&token, &m.dst) {
+            Ok(true) => add_after_create(&m, format!("{} already exists, so the mirror was added.", m.dst)),
+            Ok(false) => match sync::create_repo(&token, &m.dst, private) {
+                Ok(url) => add_after_create(&m, format!("Created {url} and added the mirror.")),
+                Err(e) => format!("Could not create {}: {e:#}. Your account needs permission to create repositories there.", m.dst),
+            },
+            Err(e) => format!("Could not check {}: {e:#}", m.dst),
+        };
+        sync::log(msg.clone());
+        with_shared(|s| s.creating = false).ok();
+        notify(msg);
+    });
+    Ok(json!({ "pending": true }))
+}
+
+fn add_after_create(m: &Mirror, ok: String) -> String {
+    match ctl().and_then(|c| c.store.add_mirror(m)) {
+        Ok(()) => ok,
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+fn sign_in() -> Result<()> {
+    if !account::sign_in_available() {
+        return Err(anyhow!("Sign in with GitHub is not set up in this build. Use a personal access token instead."));
+    }
+    let already = with_shared(|s| {
+        let busy = s.sign_in != "idle";
+        if !busy {
+            s.sign_in = "starting";
+            s.sign_in_code = None;
+            s.sign_in_uri = None;
+            s.sign_in_error = None;
+        }
+        busy
+    })?;
+    if already {
+        return Ok(());
+    }
+    SIGN_IN_CANCEL.store(false, Ordering::SeqCst);
+    std::thread::spawn(|| {
+        let fail = |e: anyhow::Error| {
+            let cancelled = SIGN_IN_CANCEL.load(Ordering::SeqCst);
+            with_shared(|s| {
+                s.sign_in = "idle";
+                s.sign_in_code = None;
+                s.sign_in_uri = None;
+                s.sign_in_error = (!cancelled).then(|| format!("{e:#}"));
+            })
+            .ok();
+        };
+        let code = match account::start_sign_in() {
+            Ok(c) => c,
+            Err(e) => return fail(e),
+        };
+        with_shared(|s| {
+            s.sign_in = "waiting";
+            s.sign_in_code = Some(code.user_code.clone());
+            s.sign_in_uri = Some(code.verification_uri.clone());
+        })
+        .ok();
+        match account::finish_sign_in(&code, &SIGN_IN_CANCEL) {
+            Ok(token) => {
+                with_shared(|s| {
+                    s.sign_in = "idle";
+                    s.sign_in_code = None;
+                    s.sign_in_uri = None;
+                })
+                .ok();
+                if let Err(e) = use_token(token) {
+                    notify(format!("{e:#}"));
+                }
+            }
+            Err(e) => fail(e),
+        }
+    });
+    Ok(())
+}
+
+fn save_settings(args: &Value) -> Result<Value> {
+    let c = ctl()?;
+    let current = c.store.load_settings();
+    let mut merged = serde_json::to_value(&current)?;
+    if let (Some(target), Some(changes)) = (merged.as_object_mut(), args.as_object()) {
+        for (k, v) in changes {
+            if target.contains_key(k) {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let mut next: Settings = serde_json::from_value(merged)?;
+    next.downloads_dir = current.downloads_dir; // not part of the JSON on purpose
+    next.check_minutes = next.check_minutes.clamp(1, 1440);
+    c.store.save_settings(&next)?;
+    if next.log_to_file != current.log_to_file {
+        let path = c.data_dir.join("logs").join("git-mirror.log");
+        sync::set_log_file(next.log_to_file.then(|| path.clone()));
+        sync::log(if next.log_to_file { "Keeping a log file.".into() } else { "Stopped keeping a log file.".into() });
+    }
+    Ok(serde_json::to_value(next)?)
+}
+
+fn stats() -> Result<Value> {
+    let c = ctl()?;
+    let t = c.store.totals()?;
+    let now = stats::snapshot();
+    let base = with_shared(|s| s.base)?;
+    let live = now.since(&base);
+    let usage = c.store.mirror_usage()?;
+    let mirrors: Vec<Value> = c
+        .store
+        .list_mirrors()?
+        .iter()
+        .map(|m| {
+            let u = usage.get(&m.dst.to_lowercase()).cloned().unwrap_or_default();
+            json!({
+                "dst": m.dst,
+                "releases": u.releases,
+                "down": fmt_bytes(u.down as u64),
+                "up": fmt_bytes(u.up as u64),
+                "last_ok": u.last_ok,
+            })
+        })
+        .collect();
+    let all_down = t.down as u64 + live.down;
+    let all_up = t.up as u64 + live.up;
+    Ok(json!({
+        "session": {
+            "runs": now.runs, "releases": now.releases, "assets": now.assets, "issues": now.issues,
+            "down": fmt_bytes(now.down), "up": fmt_bytes(now.up), "total": fmt_bytes(now.total()), "errors": now.errors,
+        },
+        "all": {
+            "runs": t.runs as u64 + live.runs, "skipped": t.skipped,
+            "releases": t.releases as u64 + live.releases, "assets": t.assets as u64 + live.assets,
+            "issues": t.issues as u64 + live.issues, "errors": t.errors as u64 + live.errors,
+            "down": fmt_bytes(all_down), "up": fmt_bytes(all_up), "total": fmt_bytes(all_down + all_up),
+            "since": t.first,
+        },
+        "last_run": c.store.last_run().map(|r| json!({
+            "started": r.started, "kind": r.kind, "seconds": r.seconds, "mirrors": r.mirrors,
+            "used": fmt_bytes((r.down + r.up) as u64),
+        })),
+        "mirrors": mirrors,
+    }))
+}
+
+fn import(args: &Value) -> Result<Value> {
+    let c = ctl()?;
+    let (export, _) = store::parse_backup(str_arg(args, "text")?).map_err(|e| anyhow!(e))?;
+    let replace = args["replace"].as_bool().unwrap_or(false);
+    let message = if replace {
+        c.store.replace_mirrors(&export.mirrors)?;
+        format!("Imported: your list now has {} mirrors.", export.mirrors.len())
+    } else {
+        format!("Imported: {} new mirrors added.", c.store.merge_mirrors(&export.mirrors)?)
+    };
+    let mut settings = export.settings;
+    settings.downloads_dir = c.store.load_settings().downloads_dir;
+    c.store.save_settings(&settings)?;
+    Ok(Value::String(message))
+}
+
+/// Stops the running check and gives it a few seconds to finish the file it is on.
+fn shutdown() {
+    SIGN_IN_CANCEL.store(true, Ordering::SeqCst);
+    sync::request_stop();
+    let until = Instant::now() + Duration::from_secs(8);
+    while sync::is_busy() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(method: &str, args: &str) -> Value {
+        let out: Value = serde_json::from_str(&call(method, args)).unwrap();
+        assert_eq!(out["ok"], true, "{method} failed: {out}");
+        out["value"].clone()
+    }
+
+    fn err(method: &str, args: &str) -> String {
+        let out: Value = serde_json::from_str(&call(method, args)).unwrap();
+        assert_eq!(out["ok"], false, "{method} should have failed: {out}");
+        out["error"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn requests_from_the_app() {
+        let dir = std::env::temp_dir().join(format!("git-mirror-controller-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        start_with(dir.clone(), String::new()).unwrap();
+
+        let s = ok("state", "");
+        assert!(s["mirrors"].as_array().unwrap().is_empty());
+
+        assert!(err("add_mirror", r#"{"src":"","dst":"me/x"}"#).contains("Fill in both"));
+        assert!(err("add_mirror", r#"{"src":"owner/repo","dst":"bad name"}"#).contains("destination"));
+        ok("add_mirror", r#"{"src":"owner/repo","dst":"me/one"}"#);
+        ok("add_mirror", r#"{"src":"https://codeberg.org/a/b","dst":"me/two","issues":true}"#);
+        assert!(err("add_mirror", r#"{"src":"x/y","dst":"ME/ONE"}"#).contains("already"));
+
+        let s = ok("state", "");
+        let names: Vec<&str> = s["mirrors"].as_array().unwrap().iter().map(|m| m["dst"].as_str().unwrap()).collect();
+        assert_eq!(names, ["me/one", "me/two"]);
+        assert_eq!(s["mirrors"][1]["src_url"], "https://codeberg.org/a/b");
+
+        ok("move", r#"{"dst":"me/two","delta":-1}"#);
+        ok("set_enabled", r#"{"dst":"me/one","on":false}"#);
+        let s = ok("state", "");
+        assert_eq!(s["mirrors"][0]["dst"], "me/two");
+        assert_eq!(s["mirrors"][1]["status"], "Off");
+
+        let saved = ok("save_settings", r#"{"check_minutes":5000,"skip_metered":true,"unknown":1}"#);
+        assert_eq!((saved["check_minutes"].as_u64(), saved["skip_metered"].as_bool()), (Some(1440), Some(true)));
+
+        let backup = ok("export", "");
+        let preview = ok("import_preview", &json!({ "text": backup }).to_string());
+        assert_eq!(preview["mirrors"], 2);
+        ok("remove", r#"{"dst":"me/one"}"#);
+        ok("import", &json!({ "text": backup, "replace": false }).to_string());
+        assert_eq!(ok("state", "")["mirrors"].as_array().unwrap().len(), 2);
+
+        assert!(ok("stats", "")["all"]["runs"].is_number());
+        assert!(err("check_now", "").contains("Connect your GitHub account"));
+        assert!(err("nope", "").contains("unknown request"));
+        let log = ok("log", r#"{"from":0}"#);
+        assert!(log["lines"].is_array());
+    }
+}

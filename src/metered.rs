@@ -1,5 +1,23 @@
 //! Is the current internet connection metered (a limited data plan, a phone hotspot, ...)?
 
+/// Starts one background watcher for the whole run that reports changes to the sync engine.
+pub fn watch() {
+    static WATCHER: std::sync::Once = std::sync::Once::new();
+    WATCHER.call_once(|| {
+        std::thread::spawn(|| {
+            let mut last = None;
+            loop {
+                let m = is_metered();
+                if last != Some(m) {
+                    crate::sync::emit(crate::sync::Event::Metered(m));
+                    last = Some(m);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(20));
+            }
+        });
+    });
+}
+
 /// True when Windows says the connection has a data cost. Anything unknown counts as not metered.
 #[cfg(windows)]
 pub fn is_metered() -> bool {

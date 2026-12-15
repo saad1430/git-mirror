@@ -1,31 +1,663 @@
 package com.saad1430.gitmirror;
 
 import android.Manifest;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.LayoutInflater;
+import android.view.Menu;
+import android.view.MenuItem;
+import android.view.View;
+import android.widget.Button;
+import android.widget.TextView;
 
+import androidx.activity.OnBackPressedCallback;
+import androidx.appcompat.app.AlertDialog;
+import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
-import com.google.androidgamesdk.GameActivity;
+import com.google.android.material.appbar.MaterialToolbar;
+import com.google.android.material.bottomnavigation.BottomNavigationView;
+import com.google.android.material.checkbox.MaterialCheckBox;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton;
+import com.google.android.material.progressindicator.CircularProgressIndicator;
+import com.google.android.material.progressindicator.LinearProgressIndicator;
+import com.google.android.material.snackbar.Snackbar;
+import com.google.android.material.textfield.TextInputEditText;
+import com.google.android.material.textfield.TextInputLayout;
 
-/** Hosts the Rust app (egui) and keeps the mirroring service running. */
-public class MainActivity extends GameActivity {
-    static {
-        System.loadLibrary("git_mirror_app");
-    }
+import org.json.JSONObject;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+
+/** The only screen: four pages (mirrors, activity, statistics, settings) over the Rust engine. */
+public class MainActivity extends AppCompatActivity {
+    static final String TOKEN_PAGE =
+            "https://github.com/settings/tokens/new?scopes=repo,workflow&description=git-mirror&default_expires_at=30";
+    private static final long POLL_MS = 1000;
+
+    /** Survives the screen being recreated (theme change, rotation), so a notice is shown once. */
+    private static long lastNoticeId = -1;
+
+    final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+
+    private MaterialToolbar toolbar;
+    private LinearProgressIndicator topProgress;
+    private View content;
+    private ExtendedFloatingActionButton fab;
+    private BottomNavigationView nav;
+
+    private MirrorsPage mirrorsPage;
+    private ActivityPage activityPage;
+    private StatsPage statsPage;
+    private SettingsPage settingsPage;
+    private int page = R.id.nav_mirrors;
+
+    /** The last state from the engine; null until the first answer. */
+    JSONObject state;
+    private boolean polling;
+    private boolean pollInFlight;
+    private boolean destroyed;
+
+    private AlertDialog signInDialog;
+    private boolean signInSeenActive;
+
+    private final Runnable poll = new Runnable() {
+        @Override
+        public void run() {
+            if (!polling) {
+                return;
+            }
+            refresh();
+            main.postDelayed(this, POLL_MS);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        toolbar = findViewById(R.id.toolbar);
+        topProgress = findViewById(R.id.top_progress);
+        content = findViewById(R.id.content);
+        fab = findViewById(R.id.fab_add);
+        nav = findViewById(R.id.bottom_nav);
+
+        if (GitMirrorApp.startError != null) {
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("Git-Mirror could not start")
+                    .setMessage(GitMirrorApp.startError)
+                    .setCancelable(false)
+                    .setPositiveButton("Close", (d, w) -> GitMirrorApp.quit(this, this))
+                    .show();
+            return;
+        }
+
+        mirrorsPage = new MirrorsPage(this, findViewById(R.id.page_mirrors));
+        activityPage = new ActivityPage(this, findViewById(R.id.page_activity));
+        statsPage = new StatsPage(this, findViewById(R.id.page_stats));
+        settingsPage = new SettingsPage(this, findViewById(R.id.page_settings));
+
+        toolbar.inflateMenu(R.menu.main);
+        toolbar.setOnMenuItemClickListener(this::onMenuItem);
+        fab.setOnClickListener(v -> showAddMirror());
+
+        if (savedInstanceState != null) {
+            page = savedInstanceState.getInt("page", R.id.nav_mirrors);
+        }
+        nav.setOnItemSelectedListener(item -> {
+            showPage(item.getItemId());
+            return true;
+        });
+        nav.setSelectedItemId(page);
+        showPage(page);
+
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (page != R.id.nav_mirrors) {
+                    nav.setSelectedItemId(R.id.nav_mirrors);
+                } else {
+                    // Leave the app but keep mirroring; "Quit" is the way to stop everything
+                    moveTaskToBack(true);
+                }
+            }
+        });
 
         // Android 13+ asks before an app may show its notification, including the "running" one
         if (Build.VERSION.SDK_INT >= 33
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
+                        != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
-        MirrorService.start(this);
+        if (!GitMirrorApp.isQuitting()) {
+            MirrorService.start(this);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt("page", page);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (mirrorsPage == null) {
+            return;
+        }
+        polling = true;
+        main.removeCallbacks(poll);
+        main.post(poll);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        polling = false;
+        main.removeCallbacks(poll);
+    }
+
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        io.shutdown();
+        super.onDestroy();
+    }
+
+    // ---------- running requests off the main thread ----------
+
+    interface Job<T> {
+        T run() throws Native.Failure;
+    }
+
+    /** Runs a request on a background thread; the result (or the error, as a message) comes back on screen. */
+    <T> void background(Job<T> job, Consumer<T> done) {
+        background(job, done, this::message);
+    }
+
+    <T> void background(Job<T> job, Consumer<T> done, Consumer<String> failed) {
+        if (destroyed || io.isShutdown()) {
+            return;
+        }
+        io.execute(() -> {
+            try {
+                T value = job.run();
+                main.post(() -> {
+                    if (!destroyed && done != null) {
+                        done.accept(value);
+                    }
+                });
+            } catch (Native.Failure f) {
+                main.post(() -> {
+                    if (!destroyed && failed != null) {
+                        failed.accept(f.getMessage());
+                    }
+                });
+            }
+        });
+    }
+
+    /** Asks for the state now instead of waiting for the next tick. */
+    void refresh() {
+        if (pollInFlight) {
+            return;
+        }
+        pollInFlight = true;
+        background(() -> Native.requestObject("state"), s -> {
+            pollInFlight = false;
+            onState(s);
+        }, err -> pollInFlight = false);
+    }
+
+    private void onState(JSONObject s) {
+        state = s;
+        boolean busy = s.optBoolean("busy");
+        String current = optString(s, "current");
+        String next = optString(s, "next_check");
+
+        if (busy) {
+            toolbar.setSubtitle(current != null ? "Checking " + current : "Checking…");
+        } else if (s.optBoolean("creating")) {
+            toolbar.setSubtitle("Creating a repo…");
+        } else if (next != null) {
+            toolbar.setSubtitle("Next check at " + next);
+        } else {
+            toolbar.setSubtitle(null);
+        }
+        topProgress.setVisibility(busy && page != R.id.nav_mirrors ? View.VISIBLE : View.GONE);
+        updateMenu();
+
+        mirrorsPage.update(s);
+        settingsPage.updateAccount(s);
+        if (page == R.id.nav_activity) {
+            activityPage.update(s);
+        } else if (page == R.id.nav_stats) {
+            statsPage.tick();
+        }
+        updateSignInDialog(s);
+
+        JSONObject notice = s.optJSONObject("notice");
+        if (notice != null) {
+            long id = notice.optLong("id");
+            if (id > lastNoticeId) {
+                lastNoticeId = id;
+                message(notice.optString("text"));
+            }
+        }
+    }
+
+    // ---------- pages and the toolbar ----------
+
+    private void showPage(int id) {
+        page = id;
+        mirrorsPage.root.setVisibility(id == R.id.nav_mirrors ? View.VISIBLE : View.GONE);
+        activityPage.root.setVisibility(id == R.id.nav_activity ? View.VISIBLE : View.GONE);
+        statsPage.root.setVisibility(id == R.id.nav_stats ? View.VISIBLE : View.GONE);
+        settingsPage.root.setVisibility(id == R.id.nav_settings ? View.VISIBLE : View.GONE);
+        if (id == R.id.nav_mirrors) {
+            fab.show();
+        } else {
+            fab.hide();
+        }
+        if (id == R.id.nav_activity) {
+            activityPage.update(state);
+        } else if (id == R.id.nav_stats) {
+            statsPage.load();
+        } else if (id == R.id.nav_settings) {
+            settingsPage.load();
+        }
+        if (state != null) {
+            topProgress.setVisibility(state.optBoolean("busy") && id != R.id.nav_mirrors ? View.VISIBLE : View.GONE);
+        }
+        updateMenu();
+    }
+
+    private void updateMenu() {
+        Menu menu = toolbar.getMenu();
+        boolean busy = state != null && state.optBoolean("busy");
+        boolean onActivity = page == R.id.nav_activity;
+        menu.findItem(R.id.action_check).setVisible(!busy && (page == R.id.nav_mirrors || onActivity));
+        menu.findItem(R.id.action_stop).setVisible(busy);
+        menu.findItem(R.id.action_share_log).setVisible(onActivity);
+        menu.findItem(R.id.action_clear_log).setVisible(onActivity);
+    }
+
+    private boolean onMenuItem(MenuItem item) {
+        int id = item.getItemId();
+        if (id == R.id.action_check) {
+            checkNow(null);
+        } else if (id == R.id.action_stop) {
+            background(() -> Native.request("stop"), v -> message("Stopping after the current file…"));
+        } else if (id == R.id.action_share_log) {
+            activityPage.share();
+        } else if (id == R.id.action_clear_log) {
+            activityPage.clear();
+        } else if (id == R.id.action_quit) {
+            confirmQuit();
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // ---------- checking ----------
+
+    /** Checks every mirror (dst == null) or one. On a metered connection, asks first when the user wants that. */
+    void checkNow(String dst) {
+        check(dst, false);
+    }
+
+    private void check(String dst, boolean force) {
+        String method = dst == null ? "check_now" : "check_one";
+        JSONObject args = dst == null ? Native.args("force", force) : Native.args("dst", dst, "force", force);
+        background(() -> Native.requestObject(method, args), r -> {
+            if (r.optBoolean("metered")) {
+                new MaterialAlertDialogBuilder(this)
+                        .setTitle("You're on a metered connection")
+                        .setMessage("Checking may download and upload release files over mobile data or metered Wi-Fi. Check anyway?")
+                        .setPositiveButton("Check anyway", (d, w) -> check(dst, true))
+                        .setNegativeButton("Not now", null)
+                        .show();
+            } else {
+                refresh();
+            }
+        }, err -> {
+            if (state != null && !state.optBoolean("token_set")) {
+                messageWithAction(err, "Connect", v -> connectAccount());
+            } else {
+                message(err);
+            }
+        });
+    }
+
+    // ---------- the GitHub account ----------
+
+    /** Sign in with GitHub when this build supports it, otherwise ask for a token. */
+    void connectAccount() {
+        if (state != null && state.optBoolean("sign_in_available")) {
+            startSignIn();
+        } else {
+            showTokenDialog();
+        }
+    }
+
+    void startSignIn() {
+        background(() -> Native.request("sign_in"), v -> {
+            signInSeenActive = false;
+            showSignInDialog();
+            refresh();
+        });
+    }
+
+    private void showSignInDialog() {
+        if (signInDialog != null && signInDialog.isShowing()) {
+            return;
+        }
+        View view = LayoutInflater.from(this).inflate(R.layout.dialog_sign_in, null);
+        signInDialog = new MaterialAlertDialogBuilder(this)
+                .setTitle("Sign in with GitHub")
+                .setView(view)
+                .setCancelable(false)
+                .setNegativeButton("Cancel", (d, w) -> background(() -> Native.request("cancel_sign_in"), v -> refresh()))
+                .show();
+        view.findViewById(R.id.sign_in_open).setOnClickListener(v -> {
+            String code = state == null ? null : optString(state, "sign_in_code");
+            String uri = state == null ? null : optString(state, "sign_in_uri");
+            if (code != null) {
+                copy("GitHub sign-in code", code);
+            }
+            openUrl(uri != null ? uri : "https://github.com/login/device");
+        });
+    }
+
+    private void updateSignInDialog(JSONObject s) {
+        if (signInDialog == null || !signInDialog.isShowing()) {
+            return;
+        }
+        String phase = s.optString("sign_in", "idle");
+        if (!phase.equals("idle")) {
+            signInSeenActive = true;
+        }
+        View v = signInDialog.findViewById(R.id.sign_in_message);
+        if (v == null) {
+            return;
+        }
+        TextView msg = (TextView) v;
+        CircularProgressIndicator spinner = signInDialog.findViewById(R.id.sign_in_spinner);
+        TextView code = signInDialog.findViewById(R.id.sign_in_code);
+        Button open = signInDialog.findViewById(R.id.sign_in_open);
+        TextView hint = signInDialog.findViewById(R.id.sign_in_hint);
+
+        if (phase.equals("waiting")) {
+            spinner.setVisibility(View.GONE);
+            code.setVisibility(View.VISIBLE);
+            open.setVisibility(View.VISIBLE);
+            hint.setVisibility(View.VISIBLE);
+            code.setText(optString(s, "sign_in_code"));
+            msg.setText("Enter this code on GitHub:");
+        } else if (phase.equals("idle") && signInSeenActive) {
+            signInDialog.dismiss();
+            signInDialog = null;
+            String error = optString(s, "sign_in_error");
+            if (error != null) {
+                new MaterialAlertDialogBuilder(this)
+                        .setTitle("Sign-in didn't finish")
+                        .setMessage(error)
+                        .setPositiveButton("Try again", (d, w) -> startSignIn())
+                        .setNeutralButton("Use a token", (d, w) -> showTokenDialog())
+                        .setNegativeButton("Close", null)
+                        .show();
+            } else {
+                message("Signed in. Checking your mirrors now.");
+            }
+        }
+    }
+
+    void showTokenDialog() {
+        View view = LayoutInflater.from(this).inflate(R.layout.dialog_token, null);
+        TextInputLayout layout = view.findViewById(R.id.token_layout);
+        TextInputEditText input = view.findViewById(R.id.token_input);
+        view.findViewById(R.id.token_open).setOnClickListener(v -> openUrl(TOKEN_PAGE));
+        view.findViewById(R.id.token_paste).setOnClickListener(v -> {
+            String text = clipboardText();
+            if (text == null || text.trim().isEmpty()) {
+                layout.setError("The clipboard is empty. Copy the token on GitHub first.");
+            } else {
+                input.setText(text.trim());
+                layout.setError(null);
+            }
+        });
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
+                .setTitle("Use a personal access token")
+                .setView(view)
+                .setPositiveButton("Save", null)
+                .setNegativeButton("Cancel", null)
+                .show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String token = input.getText() == null ? "" : input.getText().toString().trim();
+            if (token.isEmpty()) {
+                layout.setError("Paste the token here first.");
+                return;
+            }
+            background(() -> Native.request("use_token", Native.args("token", token)), r -> {
+                dialog.dismiss();
+                message("Token saved. Checking it with GitHub…");
+                refresh();
+            }, layout::setError);
+        });
+    }
+
+    void signOut() {
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Sign out?")
+                .setMessage("Git-Mirror forgets your GitHub sign-in on this device and stops copying until you connect again. Your mirrors stay in the list.")
+                .setPositiveButton("Sign out", (d, w) -> background(() -> Native.request("sign_out"), v -> refresh()))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    // ---------- adding a mirror ----------
+
+    private void showAddMirror() {
+        View view = LayoutInflater.from(this).inflate(R.layout.dialog_add_mirror, null);
+        TextInputLayout srcLayout = view.findViewById(R.id.add_src_layout);
+        TextInputLayout dstLayout = view.findViewById(R.id.add_dst_layout);
+        TextInputEditText src = view.findViewById(R.id.add_src);
+        TextInputEditText dst = view.findViewById(R.id.add_dst);
+        MaterialCheckBox create = view.findViewById(R.id.add_create);
+        MaterialCheckBox priv = view.findViewById(R.id.add_private);
+        MaterialCheckBox issues = view.findViewById(R.id.add_issues);
+
+        String login = state == null ? null : optString(state, "login");
+        boolean[] dstTyped = {false};
+        src.addTextChangedListener(new SimpleWatcher(text -> {
+            srcLayout.setError(null);
+            String name = repoName(text);
+            if (!dstTyped[0] && login != null && name != null) {
+                dst.setText(login + "/" + name);
+            }
+        }));
+        dst.addTextChangedListener(new SimpleWatcher(text -> {
+            dstLayout.setError(null);
+            if (dst.hasFocus()) {
+                dstTyped[0] = true;
+            }
+        }));
+        create.setOnCheckedChangeListener((b, on) -> priv.setEnabled(on));
+
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
+                .setTitle("Add a mirror")
+                .setView(view)
+                .setPositiveButton("Add", null)
+                .setNegativeButton("Cancel", null)
+                .show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String s = text(src);
+            String d = text(dst);
+            if (s.isEmpty()) {
+                srcLayout.setError("Where should releases be copied from?");
+                return;
+            }
+            if (d.isEmpty()) {
+                dstLayout.setError("Which of your repos should they go into?");
+                return;
+            }
+            JSONObject args = Native.args("src", s, "dst", d, "issues", issues.isChecked(),
+                    "create", create.isChecked(), "private", priv.isChecked());
+            background(() -> Native.requestObject("add_mirror", args), r -> {
+                dialog.dismiss();
+                if (r.optBoolean("pending")) {
+                    message("Setting up " + d + " on GitHub…");
+                } else {
+                    message("Added " + d + ".");
+                    if (state != null && state.optBoolean("token_set")) {
+                        checkNow(d);
+                    }
+                }
+                refresh();
+            }, err -> dstLayout.setError(err));
+        });
+    }
+
+    /** The repo name at the end of "owner/repo" or a link, or null. */
+    private static String repoName(String src) {
+        String s = src.trim();
+        while (s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        if (s.endsWith(".git")) {
+            s = s.substring(0, s.length() - 4);
+        }
+        int slash = s.lastIndexOf('/');
+        if (slash < 0 || slash == s.length() - 1) {
+            return null;
+        }
+        String name = s.substring(slash + 1);
+        return name.matches("[A-Za-z0-9._-]+") ? name : null;
+    }
+
+    // ---------- the kill switch ----------
+
+    void confirmQuit() {
+        new MaterialAlertDialogBuilder(this)
+                .setIcon(R.drawable.ic_power)
+                .setTitle("Quit Git-Mirror?")
+                .setMessage("This stops any running check, ends the background service and closes the app. Nothing is checked until you open Git-Mirror again.")
+                .setPositiveButton("Quit", (d, w) -> {
+                    message("Stopping Git-Mirror…");
+                    GitMirrorApp.quit(this, this);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    // ---------- small helpers ----------
+
+    void message(String text) {
+        if (text == null || text.isEmpty() || destroyed) {
+            return;
+        }
+        Snackbar bar = Snackbar.make(content, text, text.length() > 80 ? Snackbar.LENGTH_LONG : Snackbar.LENGTH_SHORT);
+        if (fab.isShown()) {
+            bar.setAnchorView(fab);
+        }
+        bar.setTextMaxLines(6);
+        bar.show();
+    }
+
+    void messageWithAction(String text, String action, View.OnClickListener onClick) {
+        Snackbar bar = Snackbar.make(content, text, Snackbar.LENGTH_LONG).setAction(action, onClick);
+        if (fab.isShown()) {
+            bar.setAnchorView(fab);
+        }
+        bar.show();
+    }
+
+    void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (ActivityNotFoundException e) {
+            copy("Link", url);
+            message("No browser found. The link was copied instead.");
+        }
+    }
+
+    void share(String subject, String text) {
+        Intent send = new Intent(Intent.ACTION_SEND)
+                .setType("text/plain")
+                .putExtra(Intent.EXTRA_SUBJECT, subject)
+                .putExtra(Intent.EXTRA_TEXT, text);
+        try {
+            startActivity(Intent.createChooser(send, subject));
+        } catch (ActivityNotFoundException e) {
+            copy(subject, text);
+            message("Copied to the clipboard.");
+        }
+    }
+
+    void copy(String label, String text) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText(label, text));
+        }
+    }
+
+    String clipboardText() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null || !cm.hasPrimaryClip() || cm.getPrimaryClip() == null || cm.getPrimaryClip().getItemCount() == 0) {
+            return null;
+        }
+        CharSequence text = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+        return text == null ? null : text.toString();
+    }
+
+    static String text(TextView view) {
+        return view.getText() == null ? "" : view.getText().toString().trim();
+    }
+
+    /** A string field, or null when it is missing or JSON null. */
+    static String optString(JSONObject o, String key) {
+        if (o == null || o.isNull(key)) {
+            return null;
+        }
+        String s = o.optString(key, null);
+        return s == null || s.isEmpty() ? null : s;
+    }
+
+    static final class SimpleWatcher implements TextWatcher {
+        private final Consumer<String> changed;
+
+        SimpleWatcher(Consumer<String> changed) {
+            this.changed = changed;
+        }
+
+        @Override
+        public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+        @Override
+        public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+        @Override
+        public void afterTextChanged(Editable s) {
+            changed.accept(s.toString());
+        }
     }
 }

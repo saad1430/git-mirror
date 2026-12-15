@@ -1,12 +1,16 @@
 //! Git-Mirror: copies the releases of a repository into one of your own and keeps it up to date.
 //! The desktop program (`main.rs`) and the Android app (`android/native`) share this library.
 
+pub mod account;
+#[cfg(not(target_os = "android"))]
 pub mod app;
 pub mod config;
+pub mod controller;
 pub mod metered;
 pub mod platform;
 pub mod stats;
 pub mod store;
+#[cfg(not(target_os = "android"))]
 pub mod tray;
 #[macro_use]
 pub mod sync;

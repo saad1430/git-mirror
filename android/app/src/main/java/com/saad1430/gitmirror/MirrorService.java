@@ -10,7 +10,6 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
-import android.os.Process;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
@@ -30,10 +29,9 @@ public class MirrorService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            // "Stop" in the notification: shut everything down, including the engine
-            stopForeground(true);
-            stopSelf();
-            Process.killProcess(Process.myPid());
+            // "Quit" in the notification: the same kill switch as in the app
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            GitMirrorApp.quit(this, null);
             return START_NOT_STICKY;
         }
 
@@ -53,7 +51,7 @@ public class MirrorService extends Service {
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .addAction(0, "Stop", stop)
+                .addAction(R.drawable.ic_power, "Quit Git-Mirror", stop)
                 .build();
 
         if (Build.VERSION.SDK_INT >= 34) {

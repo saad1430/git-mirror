@@ -1,7 +1,8 @@
-//! The window.
+//! The desktop window (Windows, macOS, Linux).
+use crate::account::{self, DeviceCode, TOKEN_PAGE};
 use crate::config::{forget_token, initial_token, parse_src, save_token, validate_dst, Mirror, CRED_STORE_NAME, HAS_CRED_STORE};
 use crate::stats::{self, fmt_bytes, Snapshot};
-use crate::store::{Export, Run, Settings, Store, Totals, Usage};
+use crate::store::{parse_backup, Export, Run, Settings, Store, Totals, Usage};
 use crate::sync::{self, Cmd, Event};
 use crate::{metered, platform, tray};
 use anyhow::{Context as _, Result};
@@ -9,13 +10,12 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_LOG_LINES: usize = 5000;
-const TOKEN_PAGE: &str =
-    "https://github.com/settings/tokens/new?scopes=repo,workflow&description=git-mirror&default_expires_at=30";
 const AMBER: Color32 = Color32::from_rgb(214, 160, 40);
 /// True where the system provides native file and folder dialogs.
 const DESKTOP_DIALOGS: bool = cfg!(any(windows, target_os = "macos", target_os = "linux"));
@@ -37,6 +37,9 @@ enum Note {
     AddMirror(Mirror, String),
     ImportReady { export: Export, skipped: usize },
     Token(std::result::Result<(String, String), String>), // Ok((login, message))
+    SignInCode(DeviceCode),
+    SignedIn(String),
+    SignInFailed(String),
     Folder(PathBuf),
     Moved(std::result::Result<String, String>),
 }
@@ -93,7 +96,6 @@ pub struct App {
     last_run: Option<Run>,
     confirm_reset: bool,
     narrow: bool,
-    import_text: String,
     gh_ok: Option<bool>,
     gh_login: Option<String>,
     gh_collapse: Option<bool>,
@@ -107,6 +109,10 @@ pub struct App {
     token_input: String,
     remember_token: bool,
     token_msg: Option<std::result::Result<String, String>>,
+    /// Some while "Sign in with GitHub" is running; the code shows once GitHub sent it.
+    sign_in: Option<Option<DeviceCode>>,
+    sign_in_cancel: Arc<AtomicBool>,
+    sign_in_error: Option<String>,
 
     pending_move: Option<bool>, // Some(true) = to the program folder, Some(false) = back to local app data
     restart_needed: Option<String>,
@@ -134,16 +140,6 @@ impl App {
             notice = format!("Could not read the mirror list: {e:#}");
             Vec::new()
         });
-        if platform::IS_MOBILE {
-            // Bigger touch targets and breathing room for fingers
-            cc.egui_ctx.all_styles_mut(|s| {
-                s.spacing.interact_size = egui::vec2(44.0, 40.0);
-                s.spacing.button_padding = egui::vec2(12.0, 8.0);
-                s.spacing.item_spacing = egui::vec2(10.0, 10.0);
-                s.spacing.icon_width = 26.0;
-                s.spacing.icon_width_inner = 14.0;
-            });
-        }
         let mut app = Self {
             exe_dir,
             data_dir,
@@ -179,8 +175,7 @@ impl App {
             usage: HashMap::new(),
             last_run: None,
             confirm_reset: false,
-            narrow: platform::IS_MOBILE,
-            import_text: String::new(),
+            narrow: false,
             gh_ok: None,
             gh_login: None,
             gh_collapse: None,
@@ -193,6 +188,9 @@ impl App {
             token_input: String::new(),
             remember_token: HAS_CRED_STORE,
             token_msg: None,
+            sign_in: None,
+            sign_in_cancel: Arc::new(AtomicBool::new(false)),
+            sign_in_error: None,
             pending_move: None,
             restart_needed: None,
             confirm_quit: false,
@@ -204,21 +202,7 @@ impl App {
             app.spawn_token_check(t); // so the connection badge reflects reality from the start
         }
         tray::init(tray::hwnd_of(cc), app.cmd_tx.clone(), cc.egui_ctx.clone());
-        // Watch for the connection becoming metered or not (one watcher for the whole run)
-        static POLLER: std::sync::Once = std::sync::Once::new();
-        POLLER.call_once(|| {
-            std::thread::spawn(|| {
-                let mut last = None;
-                loop {
-                    let m = metered::is_metered();
-                    if last != Some(m) {
-                        sync::emit(Event::Metered(m));
-                        last = Some(m);
-                    }
-                    std::thread::sleep(Duration::from_secs(20));
-                }
-            });
-        });
+        metered::watch();
         Ok(app)
     }
 
@@ -338,6 +322,19 @@ impl App {
                         }
                     }
                     self.token_msg = Some(r.map(|(_, m)| m));
+                }
+                Note::SignInCode(code) => {
+                    if self.sign_in.is_some() {
+                        self.sign_in = Some(Some(code));
+                    }
+                }
+                Note::SignedIn(token) => {
+                    self.sign_in = None;
+                    self.apply_token(token);
+                }
+                Note::SignInFailed(e) => {
+                    self.sign_in = None;
+                    self.sign_in_error = Some(e);
                 }
                 Note::Folder(p) => {
                     self.settings.downloads_dir = p.display().to_string();
@@ -579,9 +576,6 @@ impl App {
                 ui.set_max_width(w);
                 ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
             });
-            if platform::IS_MOBILE {
-                return; // phones have no clipboard to copy to from here
-            }
             let fresh = matches!(&self.copied, Some((k, t)) if k == key && t.elapsed() < Duration::from_millis(1500));
             let icon = RichText::new("\u{1F4CB}").size(15.0).color(if fresh { GREEN } else { ui.visuals().text_color() });
             let tip = if fresh { "Copied!".to_string() } else { format!("Copy {link}") };
@@ -741,11 +735,9 @@ impl App {
                 ui.label(RichText::new(text).color(color));
 
                 ui.horizontal_wrapped(|ui| {
-                    if !platform::IS_MOBILE {
-                        let mut keep = m.keep_files;
-                        if ui.checkbox(&mut keep, "Keep files").changed() {
-                            change = Some(Change::KeepFiles(m.dst.clone(), keep));
-                        }
+                    let mut keep = m.keep_files;
+                    if ui.checkbox(&mut keep, "Keep files").changed() {
+                        change = Some(Change::KeepFiles(m.dst.clone(), keep));
                     }
                     let mut iss = m.issues;
                     if ui.checkbox(&mut iss, "Issues and PRs").changed() {
@@ -850,9 +842,7 @@ impl App {
             ui.add_space(4.0);
 
             ui.label(RichText::new("Options").strong().size(15.0));
-            if !platform::IS_MOBILE {
-                ui.checkbox(&mut self.new_keep, "Keep the downloaded files on this PC");
-            }
+            ui.checkbox(&mut self.new_keep, "Keep the downloaded files on this PC");
             ui.checkbox(&mut self.new_issues, "Also copy issues and pull requests (slow, GitHub sources only)");
             ui.checkbox(&mut self.new_private, "Make the new repo private (only when it is created for you)");
             ui.add_space(8.0);
@@ -1024,23 +1014,11 @@ impl App {
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let label = if platform::IS_MOBILE { "Share the summary" } else { "Open the stats folder" };
-                if ui.button(label).clicked() {
+                if ui.button("Open the stats folder").clicked() {
                     let dir = self.data_dir.join("stats");
                     std::fs::create_dir_all(&dir).ok();
                     stats::write_summary(&dir, &self.store);
-                    if platform::IS_MOBILE {
-                        match std::fs::read_to_string(dir.join("summary.json")) {
-                            Ok(text) => {
-                                if let Err(e) = platform::share_text("Git-Mirror stats", &text) {
-                                    self.notice = e;
-                                }
-                            }
-                            Err(e) => self.notice = format!("Could not read the summary: {e}"),
-                        }
-                    } else {
-                        platform::open_path(&dir).ok();
-                    }
+                    platform::open_path(&dir).ok();
                 }
                 if ui.button("Reset statistics").clicked() {
                     self.confirm_reset = true;
@@ -1062,13 +1040,7 @@ impl App {
             if ui.button("Clear").clicked() {
                 self.log.clear();
             }
-            if platform::IS_MOBILE {
-                if ui.button("Share").clicked() {
-                    if let Err(e) = platform::share_text("Git-Mirror console", &self.log.join("\n")) {
-                        self.notice = e;
-                    }
-                }
-            } else if ui.button("Copy all").clicked() {
+            if ui.button("Copy all").clicked() {
                 ui.ctx().copy_text(self.log.join("\n"));
             }
             if ui
@@ -1078,7 +1050,7 @@ impl App {
             {
                 self.log_toggled();
             }
-            if !platform::IS_MOBILE && self.settings.log_to_file && ui.button("Open logs folder").clicked() {
+            if self.settings.log_to_file && ui.button("Open logs folder").clicked() {
                 std::fs::create_dir_all(self.logs_dir()).ok();
                 platform::open_path(&self.logs_dir()).ok();
             }
@@ -1143,8 +1115,7 @@ impl App {
                     }
                     match i {
                         0 => self.general_section(ui),
-                        1 if !platform::IS_MOBILE => self.files_section(ui),
-                        1 => {}
+                        1 => self.files_section(ui),
                         2 => self.token_section(ui),
                         3 => self.backup_section(ui),
                         _ => self.troubleshooting_section(ui),
@@ -1161,22 +1132,33 @@ impl App {
     fn spawn_token_check(&self, t: String) {
         let tx = self.note_tx.clone();
         std::thread::spawn(move || {
-            let r = match sync::check_token(&t) {
-                Err(e) => Err(format!("GitHub did not accept this token: {e:#}")),
-                Ok(info) => match info.scopes {
-                    None => Ok((info.login.clone(), format!("Signed in as {}. (Fine-grained token: make sure it can read and write Contents and Workflows on your mirror repos.)", info.login))),
-                    Some(s) => {
-                        let missing: Vec<&str> = ["repo", "workflow"].into_iter().filter(|w| !s.iter().any(|x| x == w)).collect();
-                        if missing.is_empty() {
-                            Ok((info.login.clone(), format!("Signed in as {}. The token has the permissions it needs.", info.login)))
-                        } else {
-                            Err(format!("Signed in as {}, but the token is missing: {}. Create a new one with the button above.", info.login, missing.join(", ")))
-                        }
-                    }
-                },
-            };
-            tx.send(Note::Token(r)).ok();
+            tx.send(Note::Token(account::verify_token(&t))).ok();
         });
+    }
+
+    /// Starts "Sign in with GitHub": asks for a code, then waits in the background for the user to enter it.
+    fn start_sign_in(&mut self) {
+        self.sign_in = Some(None);
+        self.sign_in_error = None;
+        self.sign_in_cancel.store(false, Ordering::SeqCst);
+        let (tx, cancel) = (self.note_tx.clone(), self.sign_in_cancel.clone());
+        std::thread::spawn(move || {
+            let result = account::start_sign_in().and_then(|code| {
+                tx.send(Note::SignInCode(code.clone())).ok();
+                account::finish_sign_in(&code, &cancel)
+            });
+            let note = match result {
+                Ok(token) => Note::SignedIn(token),
+                Err(_) if cancel.load(Ordering::SeqCst) => return,
+                Err(e) => Note::SignInFailed(format!("{e:#}")),
+            };
+            tx.send(note).ok();
+        });
+    }
+
+    fn cancel_sign_in(&mut self) {
+        self.sign_in_cancel.store(true, Ordering::SeqCst);
+        self.sign_in = None;
     }
 
     fn token_section(&mut self, ui: &mut egui::Ui) {
@@ -1207,26 +1189,21 @@ impl App {
     }
 
     fn token_body(&mut self, ui: &mut egui::Ui) {
-        ui.label(if self.token_set() { "A token is loaded. You can replace it at any time." } else { "No token yet. Follow these steps:" });
-        ui.add_space(4.0);
-        ui.label("1.  Press the button below. GitHub opens in your browser (log in if it asks).");
-        ui.label("2.  The form is already filled in, with the \"repo\" and \"workflow\" boxes ticked. Leave them.");
-        ui.label("3.  Pick how long the token should last (30 days is a good start), then press the green \"Generate token\" button at the bottom.");
-        ui.label("4.  Copy the token that appears (it starts with ghp_). GitHub only shows it once.");
-        ui.label("5.  Paste it into the box here and press \"Use this token\".");
-        ui.add_space(6.0);
-        if ui.button("Open GitHub to create my token").clicked() && platform::open_url(TOKEN_PAGE).is_err() {
-            self.notice = format!("Could not open your browser. Open this link yourself: {TOKEN_PAGE}");
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).hint_text("paste your token here").desired_width(360.0));
-            if ui.add_enabled(!self.token_input.trim().is_empty(), egui::Button::new("Use this token")).clicked() {
-                self.use_token();
-            }
+        ui.label(if self.token_set() {
+            "Connected. You can sign in again or switch accounts at any time."
+        } else {
+            "Connect your GitHub account so Git-Mirror can copy into your repositories."
         });
+        ui.add_space(6.0);
+        if account::sign_in_available() {
+            self.sign_in_ui(ui);
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new("Or use a personal access token instead").id_salt("pat_fallback").show(ui, |ui| self.token_paste_ui(ui));
+        } else {
+            self.token_paste_ui(ui);
+        }
         if HAS_CRED_STORE {
-            ui.checkbox(&mut self.remember_token, format!("Remember it on this computer ({CRED_STORE_NAME})"));
+            ui.checkbox(&mut self.remember_token, format!("Remember the sign-in on this computer ({CRED_STORE_NAME})"));
         }
         match &self.token_msg {
             Some(Ok(m)) => {
@@ -1246,12 +1223,79 @@ impl App {
         ui.label(RichText::new("The token is never written to the database, the log or backups.").small().weak());
     }
 
-    fn use_token(&mut self) {
-        let t = self.token_input.trim().to_string();
+    fn sign_in_ui(&mut self, ui: &mut egui::Ui) {
+        match self.sign_in.clone() {
+            None => {
+                let button = egui::Button::new(RichText::new("Sign in with GitHub").size(15.0)).min_size(egui::vec2(220.0, 36.0));
+                if ui.add(button).clicked() {
+                    self.start_sign_in();
+                }
+                ui.label(RichText::new("Your browser opens github.com. Enter the short code shown here and approve. No copying or pasting of tokens.").small().weak());
+                if let Some(e) = &self.sign_in_error {
+                    ui.colored_label(Color32::LIGHT_RED, e);
+                }
+            }
+            Some(None) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Asking GitHub for a sign-in code...");
+                    if ui.button("Cancel").clicked() {
+                        self.cancel_sign_in();
+                    }
+                });
+            }
+            Some(Some(code)) => {
+                ui.label("Enter this code on GitHub:");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&code.user_code).monospace().size(26.0).strong());
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(code.user_code.clone());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Copy code and open GitHub").clicked() {
+                        ui.ctx().copy_text(code.user_code.clone());
+                        if platform::open_url(&code.verification_uri).is_err() {
+                            self.notice = format!("Could not open your browser. Go to {} yourself.", code.verification_uri);
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.cancel_sign_in();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(format!("Waiting for you to approve at {}", code.verification_uri)).weak());
+                });
+            }
+        }
+    }
+
+    fn token_paste_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label("1.  Press the button below. GitHub opens in your browser (log in if it asks).");
+        ui.label("2.  The form is already filled in, with the \"repo\" and \"workflow\" boxes ticked. Leave them.");
+        ui.label("3.  Pick how long the token should last, then press the green \"Generate token\" button at the bottom.");
+        ui.label("4.  Copy the token that appears (it starts with ghp_). GitHub only shows it once.");
+        ui.label("5.  Paste it into the box here and press \"Use this token\".");
+        ui.add_space(6.0);
+        if ui.button("Open GitHub to create my token").clicked() && platform::open_url(TOKEN_PAGE).is_err() {
+            self.notice = format!("Could not open your browser. Open this link yourself: {TOKEN_PAGE}");
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).hint_text("paste your token here").desired_width(360.0));
+            if ui.add_enabled(!self.token_input.trim().is_empty(), egui::Button::new("Use this token")).clicked() {
+                let t = self.token_input.trim().to_string();
+                self.token_input.clear();
+                self.apply_token(t);
+            }
+        });
+    }
+
+    fn apply_token(&mut self, t: String) {
         if let Ok(mut g) = self.token.lock() {
             *g = t.clone();
         }
-        self.token_input.clear();
         if self.remember_token && HAS_CRED_STORE {
             if let Err(e) = save_token(&t) {
                 self.notice = format!("The token works for now but could not be saved: {e}");
@@ -1379,42 +1423,16 @@ impl App {
     fn backup_section(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if platform::IS_MOBILE {
-                ui.heading("Backup and move to another device");
-                ui.label("Share your mirrors and settings as text (save it in a note, a message or a cloud drive). To restore, paste it below. Your token is not included.");
-                if ui.button("Share a backup...").clicked() {
-                    match self.store.export().and_then(|e| Ok(serde_json::to_string_pretty(&e)?)) {
-                        Ok(json) => {
-                            if let Err(e) = platform::share_text("Git-Mirror backup", &json) {
-                                self.notice = e;
-                            }
-                        }
-                        Err(e) => self.notice = format!("Could not prepare the backup: {e:#}"),
-                    }
+            ui.heading("Backup and move to another PC");
+            ui.label("Save all your mirrors and settings to one file, or load them from one. Your token is not included.");
+            ui.horizontal(|ui| {
+                if ui.button("Export to file...").clicked() {
+                    self.export_backup();
                 }
-                ui.add_space(6.0);
-                ui.add(egui::TextEdit::multiline(&mut self.import_text).hint_text("paste a backup here").desired_rows(4).desired_width(f32::INFINITY));
-                if ui.add_enabled(!self.import_text.trim().is_empty(), egui::Button::new("Import the pasted backup")).clicked() {
-                    match parse_backup(&self.import_text) {
-                        Ok((export, skipped)) => {
-                            self.pending_import = Some((export, skipped));
-                            self.import_text.clear();
-                        }
-                        Err(e) => self.notice = format!("Could not import: {e}"),
-                    }
+                if ui.button("Import from file...").clicked() {
+                    self.import_backup();
                 }
-            } else {
-                ui.heading("Backup and move to another PC");
-                ui.label("Save all your mirrors and settings to one file, or load them from one. Your token is not included.");
-                ui.horizontal(|ui| {
-                    if ui.button("Export to file...").clicked() {
-                        self.export_backup();
-                    }
-                    if ui.button("Import from file...").clicked() {
-                        self.import_backup();
-                    }
-                });
-            }
+            });
         });
     }
 
@@ -1427,30 +1445,16 @@ impl App {
             }
             ui.label(RichText::new("Off by default. Logs are saved in the logs folder. They list repo names and errors, never your token.").small().weak());
             ui.add_space(4.0);
-            if platform::IS_MOBILE {
-                if self.settings.log_to_file && ui.button("Share the latest log").clicked() {
-                    match std::fs::read(self.log_path()) {
-                        Ok(bytes) => {
-                            let tail = &bytes[bytes.len().saturating_sub(150_000)..];
-                            if let Err(e) = platform::share_text("Git-Mirror log", &String::from_utf8_lossy(tail)) {
-                                self.notice = e;
-                            }
-                        }
-                        Err(_) => self.notice = "There is no log yet. Run a check first.".into(),
-                    }
+            ui.horizontal(|ui| {
+                if ui.button("Open the logs folder").clicked() {
+                    std::fs::create_dir_all(self.logs_dir()).ok();
+                    platform::open_path(&self.logs_dir()).ok();
                 }
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.button("Open the logs folder").clicked() {
-                        std::fs::create_dir_all(self.logs_dir()).ok();
-                        platform::open_path(&self.logs_dir()).ok();
-                    }
-                    if ui.button("Open the data folder").clicked() {
-                        platform::open_path(&self.data_dir).ok();
-                    }
-                });
-                ui.label(RichText::new(format!("Logs folder: {}", self.logs_dir().display())).small().weak());
-            }
+                if ui.button("Open the data folder").clicked() {
+                    platform::open_path(&self.data_dir).ok();
+                }
+            });
+            ui.label(RichText::new(format!("Logs folder: {}", self.logs_dir().display())).small().weak());
         });
     }
 
@@ -1681,15 +1685,6 @@ fn paint_status(ui: &mut egui::Ui, ok: bool) {
     resp.on_hover_text(if ok { "Connected" } else { "GitHub did not accept the token" });
 }
 
-/// Reads a backup and drops entries that are not valid. Returns the backup and how many were dropped.
-fn parse_backup(text: &str) -> std::result::Result<(Export, usize), String> {
-    let mut export: Export = serde_json::from_str(text).map_err(|_| "That is not a Git-Mirror backup.".to_string())?;
-    let before = export.mirrors.len();
-    export.mirrors.retain(|m| parse_src(&m.src).is_ok() && validate_dst(&m.dst).is_ok());
-    let skipped = before - export.mirrors.len();
-    Ok((export, skipped))
-}
-
 /// A small icon-only button with a tooltip.
 fn icon_btn(ui: &mut egui::Ui, glyph: &str, tip: &str, enabled: bool) -> bool {
     ui.add_enabled(enabled, egui::Button::new(RichText::new(glyph).size(16.0)).min_size(egui::vec2(30.0, 26.0)))
@@ -1801,7 +1796,7 @@ impl eframe::App for App {
             }
         }
 
-        self.narrow = platform::IS_MOBILE || ctx.content_rect().width() < NARROW_BELOW;
+        self.narrow = ctx.content_rect().width() < NARROW_BELOW;
         self.top_bar(ctx);
         if self.narrow {
             self.bottom_nav(ctx);

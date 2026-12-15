@@ -1,0 +1,137 @@
+package com.saad1430.gitmirror;
+
+import android.view.View;
+import android.widget.TextView;
+
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
+
+import com.google.android.material.chip.Chip;
+import com.google.android.material.progressindicator.LinearProgressIndicator;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/** The home page: account prompt, what is happening now, and one card per mirror. */
+final class MirrorsPage {
+    final View root;
+    private final MainActivity activity;
+    private final View connectCard;
+    private final TextView connectTitle;
+    private final TextView connectBody;
+    private final TextView statusTitle;
+    private final TextView statusDetail;
+    private final LinearProgressIndicator statusProgress;
+    private final Chip meteredChip;
+    private final View empty;
+    private final MirrorAdapter adapter;
+    private String lastMirrors = "";
+
+    MirrorsPage(MainActivity activity, View root) {
+        this.activity = activity;
+        this.root = root;
+        connectCard = root.findViewById(R.id.connect_card);
+        connectTitle = root.findViewById(R.id.connect_title);
+        connectBody = root.findViewById(R.id.connect_body);
+        statusTitle = root.findViewById(R.id.status_title);
+        statusDetail = root.findViewById(R.id.status_detail);
+        statusProgress = root.findViewById(R.id.status_progress);
+        meteredChip = root.findViewById(R.id.status_metered);
+        empty = root.findViewById(R.id.mirror_empty);
+
+        root.findViewById(R.id.connect_sign_in).setOnClickListener(v -> activity.startSignIn());
+        root.findViewById(R.id.connect_token).setOnClickListener(v -> activity.showTokenDialog());
+
+        RecyclerView list = root.findViewById(R.id.mirror_list);
+        list.setLayoutManager(new LinearLayoutManager(activity));
+        list.setItemAnimator(null); // cards are rebound every second; animations would flicker
+        adapter = new MirrorAdapter(activity);
+        list.setAdapter(adapter);
+    }
+
+    void update(JSONObject s) {
+        updateConnect(s);
+        updateStatus(s);
+
+        JSONArray mirrors = s.optJSONArray("mirrors");
+        if (mirrors == null) {
+            mirrors = new JSONArray();
+        }
+        String raw = mirrors.toString();
+        if (!raw.equals(lastMirrors)) {
+            lastMirrors = raw;
+            adapter.set(mirrors);
+        }
+        empty.setVisibility(mirrors.length() == 0 ? View.VISIBLE : View.GONE);
+    }
+
+    private void updateConnect(JSONObject s) {
+        boolean tokenSet = s.optBoolean("token_set");
+        String account = s.optString("account", "none");
+        boolean signInAvailable = s.optBoolean("sign_in_available");
+        View signIn = root.findViewById(R.id.connect_sign_in);
+        signIn.setVisibility(signInAvailable ? View.VISIBLE : View.GONE);
+        TextView token = root.findViewById(R.id.connect_token);
+        token.setText(signInAvailable ? "Use a personal access token instead" : "Connect with a personal access token");
+
+        if (!tokenSet) {
+            connectCard.setVisibility(View.VISIBLE);
+            connectTitle.setText("Connect your GitHub account");
+            connectBody.setText("Git-Mirror copies releases into repositories you own, so it needs your permission on GitHub. It takes about a minute.");
+        } else if (account.equals("bad")) {
+            connectCard.setVisibility(View.VISIBLE);
+            connectTitle.setText("GitHub didn't accept your sign-in");
+            String why = MainActivity.optString(s, "account_message");
+            connectBody.setText(why != null ? why : "Connect again to keep your mirrors up to date.");
+        } else {
+            connectCard.setVisibility(View.GONE);
+        }
+    }
+
+    private void updateStatus(JSONObject s) {
+        boolean busy = s.optBoolean("busy");
+        String current = MainActivity.optString(s, "current");
+        String next = MainActivity.optString(s, "next_check");
+        JSONObject progress = s.optJSONObject("progress");
+        int count = s.optJSONArray("mirrors") == null ? 0 : s.optJSONArray("mirrors").length();
+
+        meteredChip.setVisibility(s.optBoolean("metered") ? View.VISIBLE : View.GONE);
+
+        if (busy) {
+            statusTitle.setText(current != null ? "Checking " + current : "Checking your mirrors");
+            String label = progress == null ? null : MainActivity.optString(progress, "label");
+            statusDetail.setText(label != null ? label : "Looking for new releases…");
+            statusProgress.setVisibility(View.VISIBLE);
+            if (progress != null && !progress.isNull("frac")) {
+                int pct = (int) Math.round(progress.optDouble("frac", 0) * 100);
+                if (statusProgress.isIndeterminate()) {
+                    statusProgress.setVisibility(View.INVISIBLE);
+                    statusProgress.setIndeterminate(false);
+                    statusProgress.setVisibility(View.VISIBLE);
+                }
+                statusProgress.setProgressCompat(pct, true);
+            } else if (!statusProgress.isIndeterminate()) {
+                statusProgress.setVisibility(View.INVISIBLE);
+                statusProgress.setIndeterminate(true);
+                statusProgress.setVisibility(View.VISIBLE);
+            }
+        } else {
+            statusProgress.setVisibility(View.GONE);
+            if (s.optBoolean("creating")) {
+                statusTitle.setText("Setting up your new repo");
+                statusDetail.setText("Creating it on GitHub…");
+            } else if (!s.optBoolean("token_set")) {
+                statusTitle.setText("Waiting for your GitHub account");
+                statusDetail.setText("Nothing is copied until you connect.");
+            } else if (count == 0) {
+                statusTitle.setText("Ready");
+                statusDetail.setText("Add a mirror to start copying releases.");
+            } else {
+                statusTitle.setText("Up to date");
+                statusDetail.setText(next != null
+                        ? "Next check at " + next + ". Tap a mirror's “Check now” to check sooner."
+                        : "Waiting for the first check…");
+            }
+        }
+    }
+}

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <item
+        android:id="@+id/action_check"
+        android:icon="@drawable/ic_sync"
+        android:title="Check now"
+        app:showAsAction="ifRoom" />
+    <item
+        android:id="@+id/action_stop"
+        android:icon="@drawable/ic_stop"
+        android:title="Stop the check"
+        android:visible="false"
+        app:showAsAction="ifRoom" />
+    <item
+        android:id="@+id/action_share_log"
+        android:icon="@drawable/ic_share"
+        android:title="Share the activity log"
+        android:visible="false"
+        app:showAsAction="ifRoom" />
+    <item
+        android:id="@+id/action_clear_log"
+        android:title="Clear the activity log"
+        android:visible="false"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_quit"
+        android:icon="@drawable/ic_power"
+        android:title="Quit Git-Mirror"
+        app:showAsAction="never" />
+</menu>
