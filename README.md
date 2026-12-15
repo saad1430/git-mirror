@@ -36,7 +36,8 @@ your download.
 | Tray icon and tray menu       | yes     | no (Minimize) | no (Minimize) | no |
 | Remember the token            | Credential Manager | Secret Service | Keychain | app-private storage |
 | Metered-connection detection  | yes     | yes (NetworkManager) | no | yes (mobile data, metered Wi-Fi) |
-| Backup export / import        | file dialogs | file dialogs (portal) | file dialogs | share sheet / paste |
+| Backup export / import        | file dialogs | file dialogs (portal) | file dialogs | JSON file, share sheet or paste |
+| Log file                      | logs folder | logs folder | logs folder | kept in the app; Save or Share it from Settings |
 | "Keep files" for a mirror     | yes     | yes   | yes   | no (no folder you could reach) |
 | Runs in the background        | tray    | window open | window open | foreground service |
 

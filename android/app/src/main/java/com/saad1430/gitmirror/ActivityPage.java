@@ -1,5 +1,7 @@
 package com.saad1430.gitmirror;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -8,6 +10,8 @@ import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+
+import com.google.android.material.checkbox.MaterialCheckBox;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -22,10 +26,12 @@ final class ActivityPage {
     final View root;
     private final MainActivity activity;
     private final RecyclerView list;
-    private final LinearLayoutManager layout;
     private final View empty;
+    private final TextView count;
+    private final SharedPreferences prefs;
     private final List<String> lines = new ArrayList<>();
     private final Adapter adapter = new Adapter();
+    private boolean autoScroll;
     private long next;
     private boolean fetching;
 
@@ -34,10 +40,24 @@ final class ActivityPage {
         this.root = root;
         list = root.findViewById(R.id.log_list);
         empty = root.findViewById(R.id.log_empty);
-        layout = new LinearLayoutManager(activity);
+        count = root.findViewById(R.id.log_count);
+        LinearLayoutManager layout = new LinearLayoutManager(activity);
         layout.setStackFromEnd(true);
         list.setLayoutManager(layout);
         list.setAdapter(adapter);
+
+        prefs = activity.getSharedPreferences("ui", Context.MODE_PRIVATE);
+        autoScroll = prefs.getBoolean("auto_scroll", true);
+        MaterialCheckBox box = root.findViewById(R.id.log_auto_scroll);
+        box.setChecked(autoScroll);
+        box.setOnCheckedChangeListener((b, on) -> {
+            autoScroll = on;
+            prefs.edit().putBoolean("auto_scroll", on).apply();
+            if (on) {
+                scrollToEnd();
+            }
+        });
+        root.findViewById(R.id.log_share).setOnClickListener(v -> share());
     }
 
     void update(JSONObject state) {
@@ -57,7 +77,6 @@ final class ActivityPage {
         JSONArray add = r.optJSONArray("lines");
         next = r.optLong("next", next);
         if (add != null && add.length() > 0) {
-            boolean atBottom = !list.canScrollVertically(1);
             for (int i = 0; i < add.length(); i++) {
                 lines.add(add.optString(i));
             }
@@ -66,11 +85,22 @@ final class ActivityPage {
                 lines.subList(0, over).clear();
             }
             adapter.notifyDataSetChanged();
-            if (atBottom) {
-                list.scrollToPosition(lines.size() - 1);
+            if (autoScroll) {
+                scrollToEnd();
             }
         }
+        showCount();
+    }
+
+    private void scrollToEnd() {
+        if (!lines.isEmpty()) {
+            list.scrollToPosition(lines.size() - 1);
+        }
+    }
+
+    private void showCount() {
         empty.setVisibility(lines.isEmpty() ? View.VISIBLE : View.GONE);
+        count.setText(lines.size() == 1 ? "1 line" : lines.size() + " lines");
     }
 
     void share() {
@@ -85,7 +115,7 @@ final class ActivityPage {
         activity.background(() -> Native.request("clear_log"), v -> {
             lines.clear();
             adapter.notifyDataSetChanged();
-            empty.setVisibility(View.VISIBLE);
+            showCount();
         });
     }
 

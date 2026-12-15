@@ -13,12 +13,6 @@
         android:visible="false"
         app:showAsAction="ifRoom" />
     <item
-        android:id="@+id/action_share_log"
-        android:icon="@drawable/ic_share"
-        android:title="Share the activity log"
-        android:visible="false"
-        app:showAsAction="ifRoom" />
-    <item
         android:id="@+id/action_clear_log"
         android:title="Clear the activity log"
         android:visible="false"

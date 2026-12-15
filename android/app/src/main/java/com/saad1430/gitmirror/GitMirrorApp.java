@@ -5,6 +5,7 @@ import android.app.Application;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
@@ -12,6 +13,8 @@ import android.os.Process;
 import androidx.appcompat.app.AppCompatDelegate;
 
 import com.google.android.material.color.DynamicColors;
+
+import org.json.JSONObject;
 
 import java.io.File;
 
@@ -35,9 +38,28 @@ public class GitMirrorApp extends Application {
         }
         if (startError == null) {
             try {
-                applyTheme(Native.requestObject("settings").optString("theme", "system"));
+                JSONObject settings = Native.requestObject("settings");
+                amoled = settings.optBoolean("amoled");
+                applyTheme(settings.optString("theme", "system"));
             } catch (Native.Failure ignored) {
             }
+        }
+    }
+
+    /** "Pure black (AMOLED)": applied by each screen when the dark theme is showing. */
+    static volatile boolean amoled;
+
+    /** Lays the pure-black overlay over a screen's theme. Call before the screen's super.onCreate. */
+    static void applyAmoled(Activity activity) {
+        if (!amoled) {
+            return;
+        }
+        int mode = AppCompatDelegate.getDefaultNightMode();
+        boolean systemDark = (activity.getApplicationContext().getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        boolean dark = mode == AppCompatDelegate.MODE_NIGHT_YES || (mode != AppCompatDelegate.MODE_NIGHT_NO && systemDark);
+        if (dark) {
+            activity.getTheme().applyStyle(R.style.ThemeOverlay_GitMirror_Amoled, true);
         }
     }
 

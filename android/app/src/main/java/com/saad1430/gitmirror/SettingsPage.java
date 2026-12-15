@@ -1,8 +1,10 @@
 package com.saad1430.gitmirror;
 
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.provider.Settings;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -10,7 +12,10 @@ import android.widget.ArrayAdapter;
 import android.widget.AutoCompleteTextView;
 import android.widget.TextView;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AlertDialog;
+import androidx.core.content.FileProvider;
 
 import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
@@ -20,8 +25,18 @@ import com.google.android.material.textfield.TextInputLayout;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 
 /** Account, schedule, appearance, background running, backups, troubleshooting and the kill switch. */
 final class SettingsPage {
@@ -38,7 +53,14 @@ final class SettingsPage {
     private final MaterialSwitch skipMetered;
     private final TextView meteredNow;
     private final MaterialButtonToggleGroup themeGroup;
+    private final MaterialSwitch amoled;
     private final MaterialSwitch logToFile;
+    private final ActivityResultLauncher<String> saveBackup;
+    private final ActivityResultLauncher<String[]> openBackup;
+    private final ActivityResultLauncher<String> saveLog;
+
+    private static final String NO_LOG_FILE =
+            "There is no log file yet. Turn on “Keep a log file”, and it fills up as Git-Mirror works.";
 
     private final List<Integer> intervalValues = new ArrayList<>();
     /** True while the controls are being filled in from saved settings, so that doesn't count as a change. */
@@ -56,6 +78,7 @@ final class SettingsPage {
         skipMetered = root.findViewById(R.id.skip_metered);
         meteredNow = root.findViewById(R.id.metered_now);
         themeGroup = root.findViewById(R.id.theme_group);
+        amoled = root.findViewById(R.id.amoled);
         logToFile = root.findViewById(R.id.log_to_file);
 
         signIn.setOnClickListener(v -> activity.startSignIn());
@@ -93,10 +116,39 @@ final class SettingsPage {
                 activity.startActivity(new Intent(Settings.ACTION_SETTINGS));
             }
         });
+        amoled.setOnCheckedChangeListener((b, on) -> {
+            if (binding) {
+                return;
+            }
+            activity.background(() -> Native.request("save_settings", Native.args("amoled", on)), v -> {
+                GitMirrorApp.amoled = on;
+                activity.recreate();
+            });
+        });
+
+        saveBackup = activity.registerForActivityResult(
+                new ActivityResultContracts.CreateDocument("application/json"), this::writeBackup);
+        openBackup = activity.registerForActivityResult(
+                new ActivityResultContracts.OpenDocument(), this::readBackup);
+        saveLog = activity.registerForActivityResult(
+                new ActivityResultContracts.CreateDocument("text/plain"), this::writeLog);
+
+        root.findViewById(R.id.backup_save).setOnClickListener(v ->
+                saveBackup.launch("git-mirror-backup-" + today() + ".json"));
+        root.findViewById(R.id.backup_open).setOnClickListener(v ->
+                openBackup.launch(new String[] {"application/json", "text/*", "application/octet-stream"}));
         root.findViewById(R.id.backup_share).setOnClickListener(v -> activity.background(
                 () -> (String) Native.request("export"),
                 text -> activity.share("Git-Mirror backup", text)));
         root.findViewById(R.id.backup_import).setOnClickListener(v -> showImport());
+        root.findViewById(R.id.log_save).setOnClickListener(v -> {
+            if (logFiles().isEmpty()) {
+                activity.message(NO_LOG_FILE);
+            } else {
+                saveLog.launch("git-mirror-log-" + today() + ".txt");
+            }
+        });
+        root.findViewById(R.id.log_share_file).setOnClickListener(v -> shareLogFile());
         root.findViewById(R.id.quit).setOnClickListener(v -> activity.confirmQuit());
 
         ((TextView) root.findViewById(R.id.about)).setText("Git-Mirror " + versionName());
@@ -129,6 +181,7 @@ final class SettingsPage {
 
         skipMetered.setChecked(s.optBoolean("skip_metered"));
         logToFile.setChecked(s.optBoolean("log_to_file"));
+        amoled.setChecked(s.optBoolean("amoled"));
         String theme = s.optString("theme", "system");
         themeGroup.check(theme.equals("light") ? R.id.theme_light : theme.equals("dark") ? R.id.theme_dark : R.id.theme_system);
         binding = false;
@@ -237,6 +290,118 @@ final class SettingsPage {
                 GitMirrorApp.applyTheme(s.optString("theme", "system"));
             });
         });
+    }
+
+    // ---------- files ----------
+
+    private static String today() {
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+    }
+
+    private void writeBackup(Uri uri) {
+        if (uri == null) {
+            return; // the user backed out of the file picker
+        }
+        activity.background(() -> {
+            String text = (String) Native.request("export");
+            writeText(uri, text);
+            return null;
+        }, v -> activity.message("Backup saved."));
+    }
+
+    private void readBackup(Uri uri) {
+        if (uri == null) {
+            return;
+        }
+        activity.background(() -> {
+            String text = readText(uri);
+            return new Object[] {text, Native.requestObject("import_preview", Native.args("text", text))};
+        }, r -> confirmImport((String) r[0], (JSONObject) r[1]));
+    }
+
+    /** The log file and, when it has been rotated, the previous one: oldest first. */
+    private List<File> logFiles() {
+        File dir = new File(activity.getFilesDir(), "Git-Mirror/logs");
+        List<File> files = new ArrayList<>();
+        for (String name : new String[] {"git-mirror.old.log", "git-mirror.log"}) {
+            File f = new File(dir, name);
+            if (f.isFile() && f.length() > 0) {
+                files.add(f);
+            }
+        }
+        return files;
+    }
+
+    private void writeLog(Uri uri) {
+        if (uri == null) {
+            return;
+        }
+        List<File> files = logFiles();
+        activity.background(() -> {
+            try (OutputStream out = activity.getContentResolver().openOutputStream(uri, "wt")) {
+                if (out == null) {
+                    throw new Native.Failure("Could not open the file you picked.");
+                }
+                byte[] buf = new byte[64 * 1024];
+                for (File f : files) {
+                    try (InputStream in = new FileInputStream(f)) {
+                        for (int n; (n = in.read(buf)) > 0; ) {
+                            out.write(buf, 0, n);
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                throw new Native.Failure("Could not save the log: " + e.getMessage());
+            }
+            return null;
+        }, v -> activity.message("Log file saved."));
+    }
+
+    private void shareLogFile() {
+        List<File> files = logFiles();
+        if (files.isEmpty()) {
+            activity.message(NO_LOG_FILE);
+            return;
+        }
+        File newest = files.get(files.size() - 1);
+        Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".files", newest);
+        Intent send = new Intent(Intent.ACTION_SEND)
+                .setType("text/plain")
+                .putExtra(Intent.EXTRA_SUBJECT, "Git-Mirror log")
+                .putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        send.setClipData(ClipData.newRawUri("Git-Mirror log", uri));
+        activity.startActivity(Intent.createChooser(send, "Share the log file"));
+    }
+
+    private void writeText(Uri uri, String text) throws Native.Failure {
+        try (OutputStream out = activity.getContentResolver().openOutputStream(uri, "wt")) {
+            if (out == null) {
+                throw new Native.Failure("Could not open the file you picked.");
+            }
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new Native.Failure("Could not save the file: " + e.getMessage());
+        }
+    }
+
+    private String readText(Uri uri) throws Native.Failure {
+        try (InputStream in = activity.getContentResolver().openInputStream(uri)) {
+            if (in == null) {
+                throw new Native.Failure("Could not open the file you picked.");
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[16 * 1024];
+            for (int n; (n = in.read(buf)) > 0; ) {
+                out.write(buf, 0, n);
+                if (out.size() > 10 * 1024 * 1024) {
+                    throw new Native.Failure("That file is too big to be a Git-Mirror backup.");
+                }
+            }
+            return out.toString("UTF-8");
+        } catch (IOException e) {
+            throw new Native.Failure("Could not read the file: " + e.getMessage());
+        }
     }
 
     private String versionName() {

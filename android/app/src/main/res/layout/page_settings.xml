@@ -164,6 +164,19 @@
                         android:layout_weight="1"
                         android:text="Dark" />
                 </com.google.android.material.button.MaterialButtonToggleGroup>
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/amoled"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Pure black (AMOLED)" />
+
+                <TextView
+                    style="@style/GitMirror.Hint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Used whenever the dark theme is showing. Saves battery on OLED screens." />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -222,7 +235,7 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Share your mirrors and settings as text (keep it in a note, a message or a cloud drive). Your GitHub sign-in is not included."
+                    android:text="Your mirrors and settings as a JSON file (the same format as the desktop app), or as text to share. Your GitHub sign-in is not included."
                     android:textAppearance="?attr/textAppearanceBodyMedium" />
 
                 <LinearLayout
@@ -232,13 +245,36 @@
                     android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
-                        android:id="@+id/backup_share"
+                        android:id="@+id/backup_save"
                         style="@style/Widget.Material3.Button.TonalButton"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="8dp"
                         android:layout_weight="1"
-                        android:text="Share a backup" />
+                        android:text="Save JSON file" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/backup_open"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Import JSON file" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/backup_share"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="8dp"
+                        android:layout_weight="1"
+                        android:text="Share as text" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/backup_import"
@@ -246,7 +282,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Import" />
+                        android:text="Paste text" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
@@ -279,7 +315,32 @@
                     style="@style/GitMirror.Hint"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Off by default. Logs list repo names and errors, never your GitHub sign-in." />
+                    android:text="Off by default. The file is kept inside the app (Android doesn't let apps write into shared folders as they go); save a copy wherever you like, or share it. Logs list repo names and errors, never your GitHub sign-in." />
+
+                <LinearLayout
+                    android:id="@+id/log_file_buttons"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/log_save"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="8dp"
+                        android:layout_weight="1"
+                        android:text="Save log file" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/log_share_file"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Share log file" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

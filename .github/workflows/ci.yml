@@ -137,6 +137,13 @@ jobs:
             echo "Added libc++_shared.so"
           fi
 
+      # A throwaway key differs on every build, so phones would refuse to update a published APK in place
+      - name: Require the signing key for published builds
+        if: env.HAVE_KEYSTORE != 'true' && (startsWith(github.ref, 'refs/tags/v') || github.ref_name == 'test' || github.ref_name == 'dev')
+        run: |
+          echo "::error::This build is published, but the ANDROID_KEYSTORE_* secrets are missing. Without them every APK gets a new throwaway key and Android makes users uninstall before updating. See 'Signing the Android app' in README.md."
+          exit 1
+
       - name: Signing key (only when the repository has one)
         if: env.HAVE_KEYSTORE == 'true'
         run: |

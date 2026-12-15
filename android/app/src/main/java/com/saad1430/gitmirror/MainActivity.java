@@ -90,6 +90,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        GitMirrorApp.applyAmoled(this);
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
@@ -296,7 +297,6 @@ public class MainActivity extends AppCompatActivity {
         boolean onActivity = page == R.id.nav_activity;
         menu.findItem(R.id.action_check).setVisible(!busy && (page == R.id.nav_mirrors || onActivity));
         menu.findItem(R.id.action_stop).setVisible(busy);
-        menu.findItem(R.id.action_share_log).setVisible(onActivity);
         menu.findItem(R.id.action_clear_log).setVisible(onActivity);
     }
 
@@ -306,8 +306,6 @@ public class MainActivity extends AppCompatActivity {
             checkNow(null);
         } else if (id == R.id.action_stop) {
             background(() -> Native.request("stop"), v -> message("Stopping after the current file…"));
-        } else if (id == R.id.action_share_log) {
-            activityPage.share();
         } else if (id == R.id.action_clear_log) {
             activityPage.clear();
         } else if (id == R.id.action_quit) {

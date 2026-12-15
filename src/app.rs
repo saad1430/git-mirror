@@ -74,6 +74,10 @@ pub struct App {
     mirrors: Vec<Mirror>,
     status: HashMap<String, String>,
     log: Vec<String>,
+    /// Jump to the newest line whenever one arrives.
+    auto_scroll: bool,
+    /// Lines in the log the last time the Activity tab was drawn, to notice new ones.
+    log_drawn: usize,
     busy: bool,
     current: Option<String>,
     copied: Option<(String, Instant)>,
@@ -155,6 +159,8 @@ impl App {
             mirrors,
             status: HashMap::new(),
             log: Vec::new(),
+            auto_scroll: true,
+            log_drawn: 0,
             busy: sync::is_busy(),
             current: None,
             copied: None,
@@ -1044,6 +1050,14 @@ impl App {
                 ui.ctx().copy_text(self.log.join("\n"));
             }
             if ui
+                .checkbox(&mut self.auto_scroll, "Auto-scroll")
+                .on_hover_text("Jump to the newest line as it arrives. Turn off to read older lines in peace.")
+                .changed()
+                && self.auto_scroll
+            {
+                self.log_drawn = usize::MAX; // jump down right away
+            }
+            if ui
                 .checkbox(&mut self.settings.log_to_file, "Keep logs")
                 .on_hover_text("Saves everything shown here to a file in the logs folder, for debugging. Off by default.")
                 .changed()
@@ -1060,9 +1074,14 @@ impl App {
         if self.log.is_empty() {
             ui.label(RichText::new("Nothing has happened yet. What Git-Mirror is doing shows up here while mirrors sync.").weak());
         }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+        let jump = self.auto_scroll && self.log.len() != self.log_drawn;
+        self.log_drawn = self.log.len();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(self.auto_scroll).show(ui, |ui| {
             for line in &self.log {
                 ui.label(RichText::new(line).monospace());
+            }
+            if jump {
+                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
             }
         });
     }

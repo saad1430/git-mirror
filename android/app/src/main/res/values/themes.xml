@@ -11,6 +11,19 @@
         <item name="android:navigationBarColor">?attr/colorSurfaceContainer</item>
     </style>
 
+    <!-- Laid over the dark theme when "Pure black (AMOLED)" is on -->
+    <style name="ThemeOverlay.GitMirror.Amoled" parent="">
+        <item name="android:colorBackground">@android:color/black</item>
+        <item name="colorSurface">@android:color/black</item>
+        <item name="colorSurfaceContainerLowest">@android:color/black</item>
+        <item name="colorSurfaceContainerLow">#FF080808</item>
+        <item name="colorSurfaceContainer">#FF0E0E0E</item>
+        <item name="colorSurfaceContainerHigh">#FF141414</item>
+        <item name="colorSurfaceContainerHighest">#FF1A1A1A</item>
+        <item name="android:statusBarColor">@android:color/black</item>
+        <item name="android:navigationBarColor">@android:color/black</item>
+    </style>
+
     <style name="GitMirror.SectionTitle" parent="">
         <item name="android:textAppearance">?attr/textAppearanceTitleMedium</item>
         <item name="android:textColor">?attr/colorPrimary</item>

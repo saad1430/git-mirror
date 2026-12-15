@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Only the logs folder can be shared, never the database or the saved sign-in -->
+    <files-path
+        name="logs"
+        path="Git-Mirror/logs/" />
+</paths>
