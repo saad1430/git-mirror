@@ -95,10 +95,14 @@ Without a signing key the APK is signed with Android's debug key, which is fine 
 ## Make a release (all systems)
 
 1. Raise `version` in `Cargo.toml` (the Android app takes its version from there too).
-2. Commit, then tag and push: `git tag v0.6.0 && git push --tags`.
-3. `.github/workflows/ci.yml` builds and tests Windows, Linux, macOS (Apple Silicon and Intel) and Android, checks
-   that the tag is `v` plus the version in `Cargo.toml` (a pre-release suffix such as `v0.6.1-rc1` is allowed), and
-   attaches everything, plus checksums, to a GitHub release. It also runs on every push to `main` and on pull
+2. For a stable release, commit on `main`, then tag and push: `git tag v0.6.1 && git push --tags`.
+   The tag must be `v` plus the version in `Cargo.toml`.
+3. For a pre-release, push the `test` or `dev` branch. The workflow publishes the next pre-release for that
+   version (`v0.6.1-rc1`, then `v0.6.1-rc2`, and so on) and marks it as a pre-release, so it does not replace
+   the latest stable release. A pre-release tag pushed by hand is accepted only when that commit is on `test` or
+   `dev` and not on `main`.
+4. `.github/workflows/ci.yml` builds and tests Windows, Linux, macOS (Apple Silicon and Intel) and Android, and
+   attaches everything, plus checksums, to the GitHub release. It also runs on every push to `main` and on pull
    requests, without publishing anything.
 
 ### Signing the Android app
