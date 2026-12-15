@@ -93,7 +93,7 @@ final class MirrorsPage {
             return;
         }
         updateCard.setVisibility(View.VISIBLE);
-        updateTitle.setText("Git-Mirror " + version + (update.optBoolean("prerelease") ? " (pre-release)" : "") + " is available");
+        updateTitle.setText("Git Mirror " + version + (update.optBoolean("prerelease") ? " (pre-release)" : "") + " is available");
         updateBody.setText("You have " + s.optString("version") + ". Install the new version over this one; your mirrors, settings and sign-in are kept.");
     }
 
@@ -109,7 +109,7 @@ final class MirrorsPage {
         if (!tokenSet) {
             connectCard.setVisibility(View.VISIBLE);
             connectTitle.setText("Connect your GitHub account");
-            connectBody.setText("Git-Mirror copies releases into repositories you own, so it needs your permission on GitHub. It takes about a minute.");
+            connectBody.setText("Git Mirror copies releases into repositories you own, so it needs your permission on GitHub. It takes about a minute.");
         } else if (account.equals("bad")) {
             connectCard.setVisibility(View.VISIBLE);
             connectTitle.setText("GitHub didn't accept your sign-in");

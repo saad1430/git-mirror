@@ -15,7 +15,7 @@
             android:id="@+id/toolbar"
             android:layout_width="match_parent"
             android:layout_height="?attr/actionBarSize"
-            app:title="Git-Mirror" />
+            app:title="Git Mirror" />
 
         <com.google.android.material.progressindicator.LinearProgressIndicator
             android:id="@+id/top_progress"

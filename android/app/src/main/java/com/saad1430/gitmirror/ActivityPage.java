@@ -108,7 +108,7 @@ final class ActivityPage {
             activity.message("The log is empty.");
             return;
         }
-        activity.share("Git-Mirror activity", String.join("\n", lines));
+        activity.share("Git Mirror activity", String.join("\n", lines));
     }
 
     void clear() {

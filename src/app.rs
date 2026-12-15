@@ -462,7 +462,7 @@ impl App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Git-Mirror").strong().size(19.0));
+                ui.label(RichText::new("Git Mirror").strong().size(19.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.busy {
                         if ui.button("Stop").clicked() {
@@ -522,8 +522,8 @@ impl App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Git-Mirror").strong().size(17.0));
-                ui.label(RichText::new("by Saad1430").weak());
+                ui.label(RichText::new("Git Mirror").strong().size(17.0));
+                ui.hyperlink_to(RichText::new("built with <3 by Saad1430").weak(), "https://github.com/saad1430");
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Mirrors, "Mirrors");
                 ui.selectable_value(&mut self.tab, Tab::Log, "Console");
@@ -876,7 +876,7 @@ impl App {
                 Change::KeepFiles(d, v) => self.store.set_keep_files(&d, v),
                 Change::Issues(d, v) => {
                     if v {
-                        self.notice = "Issues and pull requests are copied slowly, about one per second, because GitHub limits how fast new content can be created. Big repos can take hours. You can stop and carry on later.".into();
+                        self.notice = "Issues and pull requests are copied slowly (at most 20 a minute and 300 an hour, comments included) so GitHub doesn't block your account. Big repos take several checks; each one carries on where the last stopped.".into();
                     }
                     self.store.set_issues(&d, v)
                 }

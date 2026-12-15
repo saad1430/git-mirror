@@ -14,6 +14,17 @@ pub const CURRENT: &str = match option_env!("GIT_MIRROR_VERSION") {
     None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
 };
 
+/// The desktop window title: "Git Mirror - 0.6.2 - stable", "Git Mirror - 0.6.2 - rc3", "Git Mirror - 0.6.2 - dev".
+pub fn window_title() -> String {
+    title_for(CURRENT)
+}
+
+fn title_for(version: &str) -> String {
+    let version = version.trim_start_matches('v');
+    let (base, channel) = version.split_once('-').unwrap_or((version, "stable"));
+    format!("Git Mirror - {base} - {channel}")
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Release {
     pub version: String,
@@ -170,6 +181,14 @@ mod tests {
         let agent = ureq::AgentBuilder::new().user_agent("git-mirror").build();
         let list: Vec<ApiRelease> = agent.get(RELEASES_API).call().unwrap().into_json().unwrap();
         pick(list, "0.0.1-dev", include_pre, asset_suffix())
+    }
+
+    #[test]
+    fn window_titles() {
+        assert_eq!(title_for("0.6.2"), "Git Mirror - 0.6.2 - stable");
+        assert_eq!(title_for("0.6.2-rc3"), "Git Mirror - 0.6.2 - rc3");
+        assert_eq!(title_for("0.7.0-beta1"), "Git Mirror - 0.7.0 - beta1");
+        assert_eq!(title_for("0.6.2-dev"), "Git Mirror - 0.6.2 - dev");
     }
 
     #[test]

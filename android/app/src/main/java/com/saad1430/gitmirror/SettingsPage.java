@@ -67,7 +67,7 @@ final class SettingsPage {
     private JSONObject update;
 
     private static final String NO_LOG_FILE =
-            "There is no log file yet. Turn on “Keep a log file”, and it fills up as Git-Mirror works.";
+            "There is no log file yet. Turn on “Keep a log file”, and it fills up as Git Mirror works.";
 
     private final List<Integer> intervalValues = new ArrayList<>();
     /** True while the controls are being filled in from saved settings, so that doesn't count as a change. */
@@ -170,7 +170,7 @@ final class SettingsPage {
                 openBackup.launch(new String[] {"application/json", "text/*", "application/octet-stream"}));
         root.findViewById(R.id.backup_share).setOnClickListener(v -> activity.background(
                 () -> (String) Native.request("export"),
-                text -> activity.share("Git-Mirror backup", text)));
+                text -> activity.share("Git Mirror backup", text)));
         root.findViewById(R.id.backup_import).setOnClickListener(v -> showImport());
         root.findViewById(R.id.log_save).setOnClickListener(v -> {
             if (logFiles().isEmpty()) {
@@ -182,7 +182,7 @@ final class SettingsPage {
         root.findViewById(R.id.log_share_file).setOnClickListener(v -> shareLogFile());
         root.findViewById(R.id.quit).setOnClickListener(v -> activity.confirmQuit());
 
-        ((TextView) root.findViewById(R.id.about)).setText("Git-Mirror " + versionName());
+        ((TextView) root.findViewById(R.id.about)).setText("Git Mirror " + versionName());
     }
 
     /** Fills the controls from the saved settings. */
@@ -282,7 +282,7 @@ final class SettingsPage {
         if (version != null) {
             boolean pre = update.optBoolean("prerelease");
             String published = MainActivity.optString(update, "published");
-            updateStatus.setText("Git-Mirror " + version + (pre ? " (pre-release)" : "") + " is available"
+            updateStatus.setText("Git Mirror " + version + (pre ? " (pre-release)" : "") + " is available"
                     + (published != null ? ", released " + published : "") + ".");
             updateDownload.setVisibility(View.VISIBLE);
             updateDownload.setText(update.isNull("download") ? "Open the release page" : "Download " + version);
@@ -431,10 +431,10 @@ final class SettingsPage {
         Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".files", newest);
         Intent send = new Intent(Intent.ACTION_SEND)
                 .setType("text/plain")
-                .putExtra(Intent.EXTRA_SUBJECT, "Git-Mirror log")
+                .putExtra(Intent.EXTRA_SUBJECT, "Git Mirror log")
                 .putExtra(Intent.EXTRA_STREAM, uri)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        send.setClipData(ClipData.newRawUri("Git-Mirror log", uri));
+        send.setClipData(ClipData.newRawUri("Git Mirror log", uri));
         activity.startActivity(Intent.createChooser(send, "Share the log file"));
     }
 
@@ -459,7 +459,7 @@ final class SettingsPage {
             for (int n; (n = in.read(buf)) > 0; ) {
                 out.write(buf, 0, n);
                 if (out.size() > 10 * 1024 * 1024) {
-                    throw new Native.Failure("That file is too big to be a Git-Mirror backup.");
+                    throw new Native.Failure("That file is too big to be a Git Mirror backup.");
                 }
             }
             return out.toString("UTF-8");

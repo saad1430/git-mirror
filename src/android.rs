@@ -43,22 +43,30 @@ pub fn init(env: &mut JNIEnv, context: &JObject, data_dir: PathBuf) -> Result<()
     Ok(())
 }
 
-const PEM_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-const PEM_END: &str = "-----END CERTIFICATE-----";
-
-/// libgit2 uses a bundled OpenSSL, which has no idea where Android keeps its trusted certificates. Writes one
-/// PEM file with the phone's certificates (when they can be read) plus Mozilla's built-in set, and points libgit2
-/// at it. Rewritten on every start, so certificate updates on the phone are picked up.
+/// libgit2 uses a bundled OpenSSL, which has no idea where Android keeps its trusted certificates, and is built
+/// without file access (`no-stdio`), so it can't load a certificate file either. Each certificate is parsed here
+/// and handed to libgit2's trust store in memory: Mozilla's built-in set, plus the phone's own (when readable),
+/// which also brings in certificates added by system updates.
 fn trust_certificates(data_dir: &Path) -> Result<String, String> {
-    let mut bundle = String::new();
-    let mut from_phone = String::from("none from the phone");
+    std::fs::remove_file(data_dir.join("cacert.pem")).ok(); // left by an earlier version
+    libgit2_sys::init();
+
+    let mut built_in = 0;
+    let mut last_error = None;
+    for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        match openssl::x509::X509::from_der(der.as_ref()).map_err(|e| e.to_string()).and_then(|c| add_to_libgit2(&c)) {
+            Ok(()) => built_in += 1,
+            Err(e) => last_error = Some(e),
+        }
+    }
+
     // Android 14+ ships updatable certificates in the Conscrypt APEX, where listing may be refused; older
     // versions (and 14+ as a fallback) have /system
+    let mut from_phone = String::from("none from the phone");
     let mut problems = Vec::new();
     for dir in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {
-        match read_pem_dir(Path::new(dir)) {
-            Ok((pem, n)) if n > 0 => {
-                bundle.push_str(&pem);
+        match add_dir(Path::new(dir)) {
+            Ok(n) if n > 0 => {
                 from_phone = format!("{n} from {dir}");
                 break;
             }
@@ -66,51 +74,41 @@ fn trust_certificates(data_dir: &Path) -> Result<String, String> {
             Err(e) => problems.push(format!("{dir}: {e}")),
         }
     }
-    let built_in = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
-    for der in built_in {
-        bundle.push_str(&to_pem(der.as_ref()));
+
+    if built_in == 0 && from_phone.starts_with("none") {
+        return Err(format!(
+            "no certificate could be added ({}; {})",
+            last_error.unwrap_or_else(|| "no built-in certificates".into()),
+            problems.join("; ")
+        ));
     }
-
-    let path = data_dir.join("cacert.pem");
-    std::fs::write(&path, bundle).map_err(|e| format!("{}: {e}", path.display()))?;
-    unsafe { git2::opts::set_ssl_cert_file(&path) }.map_err(|e| format!("libgit2 refused {}: {e}", path.display()))?;
-
-    let mut msg = format!("HTTPS: trusting {} built-in root certificates and {from_phone}.", built_in.len());
+    let mut msg = format!("HTTPS: trusting {built_in} built-in root certificates and {from_phone}.");
     if from_phone.starts_with("none") && !problems.is_empty() {
         msg.push_str(&format!(" ({})", problems.join("; ")));
     }
     Ok(msg)
 }
 
-/// The certificates in one of Android's cacerts folders. Each file holds a certificate in PEM followed by a
-/// human-readable dump; only the PEM part is kept.
-fn read_pem_dir(dir: &Path) -> std::io::Result<(String, usize)> {
-    let mut out = String::new();
+/// Adds the certificates in one of Android's cacerts folders. Each file holds a certificate in PEM followed by
+/// a human-readable dump, which the PEM reader skips.
+fn add_dir(dir: &Path) -> Result<usize, String> {
     let mut count = 0;
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-        if let (Some(start), Some(end)) = (text.find(PEM_BEGIN), text.find(PEM_END)) {
-            if start < end {
-                out.push_str(&text[start..end + PEM_END.len()]);
-                out.push('\n');
-                count += 1;
-            }
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        let Ok(cert) = openssl::x509::X509::from_pem(&bytes) else { continue };
+        if add_to_libgit2(&cert).is_ok() {
+            count += 1;
         }
     }
-    Ok((out, count))
+    Ok(count)
 }
 
-fn to_pem(der: &[u8]) -> String {
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
-    let mut out = String::with_capacity(b64.len() + b64.len() / 64 + 64);
-    out.push_str(PEM_BEGIN);
-    out.push('\n');
-    for line in b64.as_bytes().chunks(64) {
-        out.push_str(std::str::from_utf8(line).unwrap_or_default());
-        out.push('\n');
+/// Puts one certificate into libgit2's trust store. The store keeps its own reference, so `cert` can be dropped.
+fn add_to_libgit2(cert: &openssl::x509::X509Ref) -> Result<(), String> {
+    use foreign_types::ForeignTypeRef;
+    let rc = unsafe { libgit2_sys::git_libgit2_opts(libgit2_sys::GIT_OPT_ADD_SSL_X509_CERT as std::ffi::c_int, cert.as_ptr()) };
+    if rc < 0 {
+        return Err(git2::Error::last_error(rc).message().to_string());
     }
-    out.push_str(PEM_END);
-    out.push('\n');
-    out
+    Ok(())
 }

@@ -81,7 +81,7 @@ mod imp {
         }
         let rgba = include_bytes!("../assets/icon_32.rgba").to_vec();
         let Ok(icon) = Icon::from_rgba(rgba, 32, 32) else { return };
-        let Ok(tray) = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Git-Mirror by Saad1430").with_icon(icon).build() else {
+        let Ok(tray) = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(crate::update::window_title()).with_icon(icon).build() else {
             return;
         };
         TRAY.with(|t| *t.borrow_mut() = Some((tray, force)));

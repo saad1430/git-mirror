@@ -130,7 +130,7 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
     private void confirmRemove(String dst) {
         View view = LayoutInflater.from(activity).inflate(R.layout.dialog_remove, null);
         ((TextView) view.findViewById(R.id.remove_message)).setText(
-                "Git-Mirror stops copying into " + dst + ". Nothing is deleted on GitHub.");
+                "Git Mirror stops copying into " + dst + ". Nothing is deleted on GitHub.");
         MaterialCheckBox forget = view.findViewById(R.id.remove_forget);
         new MaterialAlertDialogBuilder(activity)
                 .setTitle("Remove this mirror?")

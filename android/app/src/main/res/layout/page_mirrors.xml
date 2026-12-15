@@ -33,7 +33,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="Git-Mirror copies releases into repositories you own, so it needs your permission on GitHub. It takes about a minute."
+                android:text="Git Mirror copies releases into repositories you own, so it needs your permission on GitHub. It takes about a minute."
                 android:textAppearance="?attr/textAppearanceBodyMedium"
                 android:textColor="?attr/colorOnPrimaryContainer" />
 
@@ -53,7 +53,7 @@
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 
-    <!-- A newer Git-Mirror was found -->
+    <!-- A newer Git Mirror was found -->
     <com.google.android.material.card.MaterialCardView
         android:id="@+id/update_card"
         style="@style/GitMirror.Card"
@@ -108,7 +108,7 @@
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 
-    <!-- What Git-Mirror is doing right now -->
+    <!-- What Git Mirror is doing right now -->
     <com.google.android.material.card.MaterialCardView
         android:id="@+id/status_card"
         style="@style/GitMirror.Card"

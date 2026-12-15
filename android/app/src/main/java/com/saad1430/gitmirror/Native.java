@@ -38,7 +38,7 @@ final class Native {
             }
             return out.opt("value");
         } catch (JSONException e) {
-            throw new Failure("Unexpected answer from Git-Mirror: " + e.getMessage());
+            throw new Failure("Unexpected answer from Git Mirror: " + e.getMessage());
         }
     }
 
@@ -51,7 +51,7 @@ final class Native {
         if (value instanceof JSONObject) {
             return (JSONObject) value;
         }
-        throw new Failure("Unexpected answer from Git-Mirror for " + method + ".");
+        throw new Failure("Unexpected answer from Git Mirror for " + method + ".");
     }
 
     static JSONObject requestObject(String method) throws Failure {

@@ -289,7 +289,7 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             let on = args["on"].as_bool().unwrap_or(false);
             c.store.set_issues(str_arg(args, "dst")?, on)?;
             if on {
-                notify("Issues and pull requests are copied slowly, about one per second, because GitHub limits how fast new content can be created.");
+                notify("Issues and pull requests are copied slowly (at most 20 a minute and 300 an hour, comments included) so GitHub doesn't block your account. Big repos take several checks; each one carries on where the last stopped.");
             }
             Ok(Value::Null)
         }

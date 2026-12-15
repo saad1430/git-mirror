@@ -11,7 +11,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** What Git-Mirror has done: this session, all time, and per mirror. */
+/** What Git Mirror has done: this session, all time, and per mirror. */
 final class StatsPage {
     private static final long REFRESH_MS = 3000;
 
@@ -31,7 +31,7 @@ final class StatsPage {
 
         root.findViewById(R.id.stats_share).setOnClickListener(v -> activity.background(
                 () -> (String) Native.request("stats_summary"),
-                text -> activity.share("Git-Mirror statistics", text)));
+                text -> activity.share("Git Mirror statistics", text)));
         root.findViewById(R.id.stats_reset).setOnClickListener(v -> new MaterialAlertDialogBuilder(activity)
                 .setTitle("Reset statistics?")
                 .setMessage("All counters go back to zero. Your mirrors and what was already copied are kept.")

@@ -83,7 +83,7 @@ public class GitMirrorApp extends Application {
     /**
      * The kill switch: stops the running check (giving it a few seconds to finish the file it is on),
      * ends the background service, clears the notification, closes the screen and ends the process.
-     * Nothing runs again until the user opens Git-Mirror.
+     * Nothing runs again until the user opens Git Mirror.
      */
     static void quit(Context context, Activity activity) {
         if (quitting) {

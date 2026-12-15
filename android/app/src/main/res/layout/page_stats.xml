@@ -27,7 +27,7 @@
                     style="@style/GitMirror.SectionTitle"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Since Git-Mirror started" />
+                    android:text="Since Git Mirror started" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -98,6 +98,6 @@
             android:layout_marginStart="24dp"
             android:layout_marginTop="8dp"
             android:layout_marginEnd="24dp"
-            android:text="Numbers are close estimates of what Git-Mirror sent and received. Your mobile provider may count a little more." />
+            android:text="Numbers are close estimates of what Git Mirror sent and received. Your mobile provider may count a little more." />
     </LinearLayout>
 </androidx.core.widget.NestedScrollView>

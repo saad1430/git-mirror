@@ -2,18 +2,51 @@
 //!
 //! Pull requests can't be recreated as real pull requests without their branches, so they
 //! become issues titled "[PR #n] ...". Authors can't be impersonated, so each item and comment
-//! starts with a short "originally by" line. Everything is written slowly, because GitHub
-//! throttles bursts of new content.
+//! starts with a short "originally by" line.
+//!
+//! GitHub allows at most 80 new issues/comments a minute and 500 an hour per account, and blocks
+//! accounts that keep pushing past that. So writes are spaced out, there is an hourly budget shared
+//! by all mirrors, and issues are read a page at a time as they are copied. When the budget runs out
+//! (or GitHub asks for a long pause) copying stops cleanly and carries on at the next check.
 use crate::stats;
 use crate::sync::{api_err, cancelled, emit, with_retry, Counted, Ctx, Event, API};
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const THROTTLE: Duration = Duration::from_millis(1100);
+/// At most 20 writes a minute: a quarter of GitHub's per-minute limit.
+const WRITE_GAP: Duration = Duration::from_secs(3);
+/// Writes allowed in any 60 minutes, for all mirrors together. GitHub's limit is 500, and release
+/// uploads from the same account count against it too.
+const HOURLY_WRITES: usize = 300;
+/// Pauses GitHub asks for that are longer than this end the run instead of holding up every other mirror.
+const MAX_INLINE_WAIT: u64 = 120;
+/// A short breather between pages of reads.
+const READ_GAP: Duration = Duration::from_millis(300);
 const MAX_BODY: usize = 60_000;
+
+/// Times of recent writes (for the hourly budget) and of the last one (for spacing).
+static WRITES: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
+
+/// Copying stopped on purpose for now (budget used up, or GitHub asked for a long pause); not a failure.
+#[derive(Debug)]
+struct Paused(String);
+
+impl std::fmt::Display for Paused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Paused {}
+
+fn is_paused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Paused>().is_some()
+}
 
 #[derive(Deserialize)]
 struct User {
@@ -138,72 +171,99 @@ fn nap(secs: u64) -> Result<()> {
     Ok(())
 }
 
-/// A write call that waits and retries when GitHub says "slow down", and pauses after every success.
-fn write(ctx: &Ctx, method: &str, url: &str, body: &Value) -> Result<Value> {
-    for _ in 0..8 {
+/// Waits for a free write slot: at least WRITE_GAP after the previous write, and within the hourly budget.
+fn take_write_slot() -> Result<()> {
+    loop {
         if cancelled() {
             bail!("stopped by user");
         }
+        let wait = {
+            let mut q = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            while q.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(3600)) {
+                q.pop_front();
+            }
+            if q.len() >= HOURLY_WRITES {
+                let free_in = q.front().map(|t| 3600u64.saturating_sub(now.duration_since(*t).as_secs())).unwrap_or(0) / 60 + 1;
+                return Err(Paused(format!(
+                    "Reached this hour's limit of {HOURLY_WRITES} new issues/comments (GitHub blocks accounts that write faster). More can be written in about {free_in} min."
+                ))
+                .into());
+            }
+            let since_last = q.back().map(|t| now.duration_since(*t)).unwrap_or(WRITE_GAP);
+            if since_last >= WRITE_GAP {
+                q.push_back(now);
+                return Ok(());
+            }
+            WRITE_GAP - since_last
+        };
+        thread::sleep(wait.min(Duration::from_millis(500)));
+    }
+}
+
+/// One write, spaced out and counted against the hourly budget. Short "slow down" answers are waited out;
+/// long ones end this run (Paused) so the other mirrors aren't held up.
+fn write(ctx: &Ctx, method: &str, url: &str, body: &Value) -> Result<Value> {
+    for _ in 0..4 {
+        take_write_slot()?;
         match ctx.req(method, url).timeout(Duration::from_secs(60)).send_json(body.clone()) {
             Ok(r) => {
                 stats::add_up(body.to_string().len() as u64 + 400);
-                let v = r.json_counted().unwrap_or(Value::Null);
-                thread::sleep(THROTTLE);
-                return Ok(v);
+                return Ok(r.json_counted().unwrap_or(Value::Null));
             }
             Err(ureq::Error::Status(code, resp)) if code == 403 || code == 429 => {
                 let retry_after = resp.header("retry-after").and_then(|v| v.parse::<u64>().ok());
+                let reset_in = resp
+                    .header("x-ratelimit-reset")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .map(|reset| (reset - chrono::Utc::now().timestamp()).max(0) as u64);
                 let exhausted = resp.header("x-ratelimit-remaining") == Some("0");
                 let text = resp.into_string().unwrap_or_default().to_lowercase();
-                if retry_after.is_some() || exhausted || text.contains("rate limit") || text.contains("abuse") || text.contains("secondary") {
-                    let wait = retry_after.unwrap_or(60).clamp(5, 3600);
-                    logln!("  GitHub asked us to slow down. Waiting {wait}s...");
-                    nap(wait)?;
-                } else {
+                let limited = retry_after.is_some() || exhausted || text.contains("rate limit") || text.contains("abuse") || text.contains("secondary");
+                if !limited {
                     bail!("GitHub said {code}: {}", text.trim());
                 }
+                // Secondary limits without Retry-After: GitHub asks for at least a minute
+                let wait = retry_after.or(if exhausted { reset_in } else { None }).unwrap_or(60).max(5);
+                if wait > MAX_INLINE_WAIT {
+                    return Err(Paused(format!("GitHub asked for a pause of about {} min.", wait / 60 + 1)).into());
+                }
+                logln!("  GitHub asked us to slow down. Waiting {wait}s...");
+                nap(wait)?;
             }
             Err(e) => return Err(api_err(e)),
         }
     }
-    bail!("GitHub kept asking us to wait. Try again later.")
+    Err(Paused("GitHub kept asking us to slow down.".into()).into())
 }
 
-fn list_items(ctx: &Ctx, since: Option<&str>) -> Result<Vec<Item>> {
+/// One page (up to 100) of issues and pull requests, oldest first.
+fn list_page(ctx: &Ctx, since: Option<&str>, page: usize) -> Result<Vec<Item>> {
     let url = format!("{API}/repos/{}/issues", ctx.src);
-    let mut all = Vec::new();
-    for page in 1.. {
-        if cancelled() {
-            bail!("stopped by user");
+    let mut batch: Vec<Item> = with_retry(|| {
+        let mut r = ctx
+            .req("GET", &url)
+            .query("state", "all")
+            .query("sort", "created")
+            .query("direction", "asc")
+            .query("per_page", "100")
+            .query("page", &page.to_string());
+        if let Some(s) = since {
+            r = r.query("since", s);
         }
-        emit(Event::Progress { label: format!("Reading issues from the source (page {page})"), frac: None });
-        let batch: Vec<Item> = with_retry(|| {
-            let mut r = ctx
-                .req("GET", &url)
-                .query("state", "all")
-                .query("sort", "created")
-                .query("direction", "asc")
-                .query("per_page", "100")
-                .query("page", &page.to_string());
-            if let Some(s) = since {
-                r = r.query("since", s);
-            }
-            Ok(r.timeout(Duration::from_secs(60)).call().map_err(api_err)?.json_counted()?)
-        })?;
-        let n = batch.len();
-        all.extend(batch);
-        if n < 100 {
-            break;
-        }
-    }
-    all.sort_by_key(|i| i.number);
-    Ok(all)
+        Ok(r.timeout(Duration::from_secs(60)).call().map_err(api_err)?.json_counted()?)
+    })?;
+    batch.sort_by_key(|i| i.number);
+    Ok(batch)
 }
 
 fn list_comments(ctx: &Ctx, number: i64, since: Option<&str>) -> Result<Vec<Comment>> {
     let url = format!("{API}/repos/{}/issues/{number}/comments", ctx.src);
     let mut all = Vec::new();
     for page in 1.. {
+        if page > 1 {
+            thread::sleep(READ_GAP);
+        }
         let batch: Vec<Comment> = with_retry(|| {
             let mut r = ctx.req("GET", &url).query("per_page", "100").query("page", &page.to_string());
             if let Some(s) = since {
@@ -233,7 +293,9 @@ fn create(ctx: &Ctx, title: &str, body: &str, labels: &[String]) -> Result<i64> 
     let v = match write(ctx, "POST", &url, &json!({ "title": title, "body": body, "labels": labels })) {
         Ok(v) => v,
         // Labels can be refused (for example on repos that restrict them): retry without
-        Err(_) if !labels.is_empty() => write(ctx, "POST", &url, &json!({ "title": title, "body": body }))?,
+        Err(e) if !labels.is_empty() && !is_paused(&e) && e.to_string() != "stopped by user" => {
+            write(ctx, "POST", &url, &json!({ "title": title, "body": body }))?
+        }
         Err(e) => return Err(e),
     };
     stats::ISSUES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -267,77 +329,125 @@ pub(crate) fn sync_issues(ctx: &Ctx) -> Result<()> {
         return Ok(());
     }
     logln!("\nChecking issues and pull requests...");
+    let mut done = 0usize;
+    let result = copy_items(ctx, &mut done);
+    emit(Event::ProgressClear);
+    match result {
+        Ok(()) => {
+            logln!("  issues and pull requests are up to date ({done} copied or updated this time)");
+            Ok(())
+        }
+        // Not a failure: what was copied is saved, and the next check carries on from there
+        Err(e) if is_paused(&e) => {
+            logln!("  {e}\n  Paused after {done} issues/pull requests; the rest continues on the next check.");
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn copy_items(ctx: &Ctx, done: &mut usize) -> Result<()> {
     let started = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    // Only set once everything up to `started` was copied, so a paused run is picked up again in full
     let since = ctx.store.issue_since(&ctx.dst);
     let mut map = ctx.store.issue_map(&ctx.dst)?;
     let mut seen = ctx.store.comment_ids(&ctx.dst)?;
-    let items = list_items(ctx, since.as_deref())?;
-    logln!("  {} issues/pull requests to look at", items.len());
 
     // Numbers line up with the source only while the destination started out empty
     let mut identity = if map.is_empty() { !dst_has_issues(ctx)? } else { map.iter().all(|(s, (d, _))| s == d) };
     let mut last_src = map.keys().max().copied().unwrap_or(0);
-    let total = items.len().max(1);
 
-    for (i, item) in items.iter().enumerate() {
+    for page in 1.. {
         if cancelled() {
             bail!("stopped by user");
         }
-        emit(Event::Status { dst: ctx.dst.clone(), text: format!("Issues and pull requests {}/{}", i + 1, items.len()) });
-        emit(Event::Progress { label: format!("Issues and pull requests: #{} ({}/{})", item.number, i + 1, items.len()), frac: Some((i + 1) as f32 / total as f32) });
-        let labels: Vec<String> = item.labels.iter().map(|l| l.name.clone()).collect();
+        if page > 1 {
+            thread::sleep(READ_GAP);
+        }
+        emit(Event::Progress { label: format!("Issues and pull requests: reading page {page}"), frac: None });
+        let items = list_page(ctx, since.as_deref(), page)?;
+        let full_page = items.len() == 100;
 
-        if let Some((dst_n, old_updated)) = map.get(&item.number).cloned() {
-            if old_updated == item.updated_at {
-                continue;
+        for item in &items {
+            if cancelled() {
+                bail!("stopped by user");
             }
-            logln!("  updating #{} -> #{dst_n}", item.number);
-            patch(ctx, dst_n, &json!({
-                "title": title_for(item),
-                "body": body_for(item),
-                "state": if item.state == "closed" { "closed" } else { "open" },
-                "labels": labels,
-            }))?;
-            copy_comments(ctx, item, dst_n, Some(&old_updated), &mut seen)?;
-            ctx.store.set_issue_map(&ctx.dst, item.number, dst_n, &item.updated_at)?;
-            map.insert(item.number, (dst_n, item.updated_at.clone()));
-            continue;
-        }
-
-        // New item. Fill holes (deleted items) so the numbers stay the same as at the source.
-        if identity && item.number > last_src + 1 {
-            for n in (last_src + 1)..item.number {
-                if cancelled() {
-                    bail!("stopped by user");
-                }
-                let made = create(ctx, &format!("(placeholder for missing item #{n})"), "Keeps the numbering the same as the source.", &[])?;
-                patch(ctx, made, &json!({ "state": "closed" }))?;
-                ctx.store.set_issue_map(&ctx.dst, n, made, "placeholder")?;
-                map.insert(n, (made, "placeholder".into()));
-                if made != n {
-                    identity = false;
-                    break;
-                }
+            if map.get(&item.number).is_some_and(|(_, updated)| *updated == item.updated_at) {
+                continue; // already copied and unchanged: costs nothing
             }
+            emit(Event::Status { dst: ctx.dst.clone(), text: format!("Issues and pull requests: #{}", item.number) });
+            emit(Event::Progress { label: format!("Issues and pull requests: #{} ({} this time)", item.number, *done + 1), frac: None });
+            copy_item(ctx, item, &mut map, &mut seen, &mut identity, &mut last_src)?;
+            *done += 1;
         }
-        logln!("  copying #{}: {}", item.number, item.title.chars().take(70).collect::<String>());
-        let made = create(ctx, &title_for(item), &body_for(item), &labels)?;
-        if made != item.number && identity {
-            logln!("  note: numbers in the destination no longer match the source (#{} became #{made}).", item.number);
-            identity = false;
+        if !full_page {
+            break;
         }
-        copy_comments(ctx, item, made, None, &mut seen)?;
-        if item.state == "closed" {
-            patch(ctx, made, &json!({ "state": "closed" }))?;
-        }
-        ctx.store.set_issue_map(&ctx.dst, item.number, made, &item.updated_at)?;
-        map.insert(item.number, (made, item.updated_at.clone()));
-        last_src = last_src.max(item.number);
     }
 
     ctx.store.set_issue_since(&ctx.dst, &started)?;
-    emit(Event::ProgressClear);
-    logln!("  issues and pull requests are up to date");
+    Ok(())
+}
+
+fn copy_item(
+    ctx: &Ctx,
+    item: &Item,
+    map: &mut std::collections::HashMap<i64, (i64, String)>,
+    seen: &mut std::collections::HashSet<i64>,
+    identity: &mut bool,
+    last_src: &mut i64,
+) -> Result<()> {
+    let labels: Vec<String> = item.labels.iter().map(|l| l.name.clone()).collect();
+
+    if let Some((dst_n, old_updated)) = map.get(&item.number).cloned() {
+        logln!("  updating #{} -> #{dst_n}", item.number);
+        patch(ctx, dst_n, &json!({
+            "title": title_for(item),
+            "body": body_for(item),
+            "state": if item.state == "closed" { "closed" } else { "open" },
+            "labels": labels,
+        }))?;
+        // "" (copying was interrupted) or "placeholder" is not a date: look at every comment, skipping copied ones
+        let since = old_updated.starts_with(|c: char| c.is_ascii_digit()).then_some(old_updated.as_str());
+        copy_comments(ctx, item, dst_n, since, seen)?;
+        ctx.store.set_issue_map(&ctx.dst, item.number, dst_n, &item.updated_at)?;
+        map.insert(item.number, (dst_n, item.updated_at.clone()));
+        return Ok(());
+    }
+
+    // New item. Fill holes (deleted items) so the numbers stay the same as at the source.
+    if *identity && item.number > *last_src + 1 {
+        for n in (*last_src + 1)..item.number {
+            if cancelled() {
+                bail!("stopped by user");
+            }
+            let made = create(ctx, &format!("(placeholder for missing item #{n})"), "Keeps the numbering the same as the source.", &[])?;
+            ctx.store.set_issue_map(&ctx.dst, n, made, "placeholder")?;
+            map.insert(n, (made, "placeholder".into()));
+            *last_src = (*last_src).max(n);
+            patch(ctx, made, &json!({ "state": "closed" }))?;
+            if made != n {
+                *identity = false;
+                break;
+            }
+        }
+    }
+    logln!("  copying #{}: {}", item.number, item.title.chars().take(70).collect::<String>());
+    let made = create(ctx, &title_for(item), &body_for(item), &labels)?;
+    if made != item.number && *identity {
+        logln!("  note: numbers in the destination no longer match the source (#{} became #{made}).", item.number);
+        *identity = false;
+    }
+    // Recorded straight away (as not finished) so a pause can't create the same issue twice
+    ctx.store.set_issue_map(&ctx.dst, item.number, made, "")?;
+    map.insert(item.number, (made, String::new()));
+    *last_src = (*last_src).max(item.number);
+    copy_comments(ctx, item, made, None, seen)?;
+    if item.state == "closed" {
+        patch(ctx, made, &json!({ "state": "closed" }))?;
+    }
+    ctx.store.set_issue_map(&ctx.dst, item.number, made, &item.updated_at)?;
+    map.insert(item.number, (made, item.updated_at.clone()));
     Ok(())
 }
 

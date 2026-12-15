@@ -64,7 +64,7 @@
             android:layout_gravity="center"
             android:gravity="center"
             android:padding="32dp"
-            android:text="Nothing has happened yet. What Git-Mirror is doing shows up here while mirrors sync."
+            android:text="Nothing has happened yet. What Git Mirror is doing shows up here while mirrors sync."
             android:textAppearance="?attr/textAppearanceBodyMedium"
             android:textColor="?attr/colorOnSurfaceVariant" />
     </FrameLayout>

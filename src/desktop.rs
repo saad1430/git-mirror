@@ -1,5 +1,5 @@
 //! Starting the program on Windows, macOS and Linux.
-use crate::{app, gitops, tray};
+use crate::{app, gitops, tray, update};
 use std::path::{Path, PathBuf};
 
 /// Where the database, git cache and log live: %LOCALAPPDATA%\Git-Mirror by default. A database
@@ -25,7 +25,7 @@ pub fn run_desktop() -> eframe::Result<()> {
     let data = data_dir(&exe_dir);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Git-Mirror by Saad1430")
+            .with_title(update::window_title())
             .with_app_id("git-mirror")
             .with_icon(icon())
             .with_inner_size([1040.0, 680.0])

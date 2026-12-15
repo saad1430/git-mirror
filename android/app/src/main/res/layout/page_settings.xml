@@ -201,7 +201,7 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="The “Git-Mirror is running” notification lets your phone keep checking with the screen off. If checks stop on their own, let Git-Mirror ignore battery optimisation."
+                    android:text="The “Git Mirror is running” notification lets your phone keep checking with the screen off. If checks stop on their own, let Git Mirror ignore battery optimisation."
                     android:textAppearance="?attr/textAppearanceBodyMedium" />
 
                 <com.google.android.material.button.MaterialButton
@@ -316,7 +316,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="Check for a new Git-Mirror on start and once a day" />
+                    android:text="Check for a new Git Mirror on start and once a day" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/update_prerelease"
@@ -442,7 +442,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Stop Git-Mirror completely"
+                    android:text="Stop Git Mirror completely"
                     android:textAppearance="?attr/textAppearanceTitleMedium"
                     android:textColor="?attr/colorOnErrorContainer" />
 
@@ -450,7 +450,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="Stops any running check, ends the background service, removes the notification and closes the app. Nothing is checked until you open Git-Mirror again."
+                    android:text="Stops any running check, ends the background service, removes the notification and closes the app. Nothing is checked until you open Git Mirror again."
                     android:textAppearance="?attr/textAppearanceBodyMedium"
                     android:textColor="?attr/colorOnErrorContainer" />
 
@@ -460,7 +460,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
                     android:backgroundTint="?attr/colorError"
-                    android:text="Quit Git-Mirror"
+                    android:text="Quit Git Mirror"
                     android:textColor="?attr/colorOnError"
                     app:icon="@drawable/ic_power"
                     app:iconTint="?attr/colorOnError" />

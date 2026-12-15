@@ -20,6 +20,6 @@
     <item
         android:id="@+id/action_quit"
         android:icon="@drawable/ic_power"
-        android:title="Quit Git-Mirror"
+        android:title="Quit Git Mirror"
         app:showAsAction="never" />
 </menu>

@@ -46,12 +46,12 @@ public class MirrorService extends Service {
 
         Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_mirror)
-                .setContentTitle("Git-Mirror is running")
+                .setContentTitle("Git Mirror is running")
                 .setContentText("Checking your mirrors on schedule")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .addAction(R.drawable.ic_power, "Quit Git-Mirror", stop)
+                .addAction(R.drawable.ic_power, "Quit Git Mirror", stop)
                 .build();
 
         if (Build.VERSION.SDK_INT >= 34) {

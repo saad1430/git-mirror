@@ -102,7 +102,7 @@ public class MainActivity extends AppCompatActivity {
 
         if (GitMirrorApp.startError != null) {
             new MaterialAlertDialogBuilder(this)
-                    .setTitle("Git-Mirror could not start")
+                    .setTitle("Git Mirror could not start")
                     .setMessage(GitMirrorApp.startError)
                     .setCancelable(false)
                     .setPositiveButton("Close", (d, w) -> GitMirrorApp.quit(this, this))
@@ -466,7 +466,7 @@ public class MainActivity extends AppCompatActivity {
     void signOut() {
         new MaterialAlertDialogBuilder(this)
                 .setTitle("Sign out?")
-                .setMessage("Git-Mirror forgets your GitHub sign-in on this device and stops copying until you connect again. Your mirrors stay in the list.")
+                .setMessage("Git Mirror forgets your GitHub sign-in on this device and stops copying until you connect again. Your mirrors stay in the list.")
                 .setPositiveButton("Sign out", (d, w) -> background(() -> Native.request("sign_out"), v -> refresh()))
                 .setNegativeButton("Cancel", null)
                 .show();
@@ -586,10 +586,10 @@ public class MainActivity extends AppCompatActivity {
     void confirmQuit() {
         new MaterialAlertDialogBuilder(this)
                 .setIcon(R.drawable.ic_power)
-                .setTitle("Quit Git-Mirror?")
-                .setMessage("This stops any running check, ends the background service and closes the app. Nothing is checked until you open Git-Mirror again.")
+                .setTitle("Quit Git Mirror?")
+                .setMessage("This stops any running check, ends the background service and closes the app. Nothing is checked until you open Git Mirror again.")
                 .setPositiveButton("Quit", (d, w) -> {
-                    message("Stopping Git-Mirror…");
+                    message("Stopping Git Mirror…");
                     GitMirrorApp.quit(this, this);
                 })
                 .setNegativeButton("Cancel", null)
