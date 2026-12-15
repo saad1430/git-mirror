@@ -25,6 +25,10 @@ final class MirrorsPage {
     private final Chip meteredChip;
     private final View empty;
     private final MirrorAdapter adapter;
+    private final View updateCard;
+    private final TextView updateTitle;
+    private final TextView updateBody;
+    private JSONObject update;
     private String lastMirrors = "";
 
     MirrorsPage(MainActivity activity, View root) {
@@ -39,6 +43,21 @@ final class MirrorsPage {
         meteredChip = root.findViewById(R.id.status_metered);
         empty = root.findViewById(R.id.mirror_empty);
 
+        updateCard = root.findViewById(R.id.update_card);
+        updateTitle = root.findViewById(R.id.update_title);
+        updateBody = root.findViewById(R.id.update_body);
+        root.findViewById(R.id.update_get).setOnClickListener(v -> {
+            if (update != null) {
+                activity.downloadUpdate(update);
+            }
+        });
+        root.findViewById(R.id.update_later).setOnClickListener(v -> {
+            if (update != null) {
+                activity.dismissUpdate(update.optString("version"));
+                updateCard.setVisibility(View.GONE);
+            }
+        });
+
         root.findViewById(R.id.connect_sign_in).setOnClickListener(v -> activity.startSignIn());
         root.findViewById(R.id.connect_token).setOnClickListener(v -> activity.showTokenDialog());
 
@@ -52,6 +71,7 @@ final class MirrorsPage {
     void update(JSONObject s) {
         updateConnect(s);
         updateStatus(s);
+        showUpdate(s);
 
         JSONArray mirrors = s.optJSONArray("mirrors");
         if (mirrors == null) {
@@ -63,6 +83,18 @@ final class MirrorsPage {
             adapter.set(mirrors);
         }
         empty.setVisibility(mirrors.length() == 0 ? View.VISIBLE : View.GONE);
+    }
+
+    private void showUpdate(JSONObject s) {
+        update = s.optJSONObject("update");
+        String version = update == null ? null : MainActivity.optString(update, "version");
+        if (version == null || activity.isUpdateDismissed(version)) {
+            updateCard.setVisibility(View.GONE);
+            return;
+        }
+        updateCard.setVisibility(View.VISIBLE);
+        updateTitle.setText("Git-Mirror " + version + (update.optBoolean("prerelease") ? " (pre-release)" : "") + " is available");
+        updateBody.setText("You have " + s.optString("version") + ". Install the new version over this one; your mirrors, settings and sign-in are kept.");
     }
 
     private void updateConnect(JSONObject s) {

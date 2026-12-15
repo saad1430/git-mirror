@@ -4,6 +4,7 @@ use crate::config::{forget_token, initial_token, parse_src, save_token, validate
 use crate::stats::{self, fmt_bytes, Snapshot};
 use crate::store::{parse_backup, Export, Run, Settings, Store, Totals, Usage};
 use crate::sync::{self, Cmd, Event};
+use crate::update::{self, Release};
 use crate::{metered, platform, tray};
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
@@ -42,6 +43,8 @@ enum Note {
     SignInFailed(String),
     Folder(PathBuf),
     Moved(std::result::Result<String, String>),
+    /// Ok(None) means this is the newest version. `manual` checks always report back.
+    Update { result: std::result::Result<Option<Release>, String>, manual: bool },
 }
 
 enum Change {
@@ -122,6 +125,15 @@ pub struct App {
     restart_needed: Option<String>,
     confirm_quit: bool,
     allow_close: bool,
+
+    /// A newer Git-Mirror, once a check found one.
+    update: Option<Release>,
+    update_checking: bool,
+    /// The result of the last check, in words ("Checked at 14:05", or what went wrong).
+    update_status: Option<String>,
+    update_last: Option<Instant>,
+    /// The version whose banner was closed with "Later".
+    update_dismissed: Option<String>,
 }
 
 impl App {
@@ -201,6 +213,11 @@ impl App {
             restart_needed: None,
             confirm_quit: false,
             allow_close: false,
+            update: None,
+            update_checking: false,
+            update_status: None,
+            update_last: None,
+            update_dismissed: None,
         };
         app.refresh_stats();
         let t = app.token_value();
@@ -350,7 +367,76 @@ impl App {
                     Ok(msg) => self.restart_needed = Some(msg),
                     Err(e) => self.notice = format!("Could not move the data: {e}"),
                 },
+                Note::Update { result, manual } => {
+                    self.update_checking = false;
+                    let at = chrono::Local::now().format("%H:%M");
+                    match result {
+                        Ok(found) => {
+                            self.update_status = Some(match &found {
+                                Some(r) => format!("Git-Mirror {} is available (checked at {at}).", r.version),
+                                None => format!("You have the newest version (checked at {at})."),
+                            });
+                            if manual {
+                                self.update_dismissed = None; // asked on purpose: show the banner again
+                            }
+                            self.update = found;
+                        }
+                        Err(e) => self.update_status = Some(format!("Could not check at {at}: {e}")),
+                    }
+                }
             }
+        }
+        let due = self.update_last.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600));
+        if self.settings.update_check && due && !self.update_checking {
+            self.start_update_check(false);
+        }
+    }
+
+    /// Looks for a newer Git-Mirror in the background. Runs on start, once a day, and from "Check for updates".
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_last = Some(Instant::now());
+        let (tx, include_pre) = (self.note_tx.clone(), self.settings.update_prerelease);
+        std::thread::spawn(move || {
+            let result = update::check(include_pre).map_err(|e| format!("{e:#}"));
+            tx.send(Note::Update { result, manual }).ok();
+        });
+    }
+
+    /// "A new version is available" at the top of the Mirrors tab, until it is closed with "Later".
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(r) = self.update.clone() else { return };
+        if self.update_dismissed.as_deref() == Some(r.version.as_str()) {
+            return;
+        }
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let kind = if r.prerelease { " (pre-release)" } else { "" };
+            ui.strong(format!("Git-Mirror {}{kind} is available", r.version));
+            ui.label(RichText::new(format!("You have {}.", update::CURRENT)).weak());
+            ui.horizontal_wrapped(|ui| {
+                self.update_buttons(ui, &r);
+                if ui.button("Later").clicked() {
+                    self.update_dismissed = Some(r.version.clone());
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    fn update_buttons(&mut self, ui: &mut egui::Ui, r: &Release) {
+        if let (Some(url), Some(file)) = (&r.download, &r.file) {
+            if ui.button(format!("Download {file}")).on_hover_text("Opens the download in your browser. Install it over this version; your mirrors and settings are kept.").clicked()
+                && platform::open_url(url).is_err()
+            {
+                self.notice = format!("Could not open your browser. Download it from {url}");
+            }
+        }
+        if ui.button("What's new").clicked() && platform::open_url(&r.page).is_err() {
+            self.notice = format!("Could not open your browser. The release is at {}", r.page);
         }
     }
 
@@ -519,6 +605,7 @@ impl App {
                 });
                 ui.add_space(6.0);
             }
+            self.update_banner(ui);
 
             if !self.token_set() {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1382,8 +1469,39 @@ impl App {
                     .checkbox(&mut self.settings.close_to_tray, "The close button hides Git-Mirror to the tray instead of quitting")
                     .changed();
             }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.strong(format!("Updates (this is version {})", update::CURRENT));
+            changed |= ui
+                .checkbox(&mut self.settings.update_check, "Check for a new Git-Mirror on start and once a day")
+                .on_hover_text("Asks GitHub for the latest release. Nothing is downloaded or installed without you.")
+                .changed();
+            let pre_changed = ui
+                .checkbox(&mut self.settings.update_prerelease, "Include pre-releases (release candidates such as 0.7.0-rc1)")
+                .on_hover_text("Earlier access to new features, but they may still have bugs.")
+                .changed();
+            changed |= pre_changed;
+            ui.horizontal_wrapped(|ui| {
+                if self.update_checking {
+                    ui.spinner();
+                    ui.label("Checking...");
+                } else if ui.button("Check for updates").clicked() {
+                    self.start_update_check(true);
+                }
+                if let Some(r) = self.update.clone() {
+                    self.update_buttons(ui, &r);
+                }
+            });
+            if let Some(s) = &self.update_status {
+                ui.label(RichText::new(s).small().weak());
+            }
             if changed {
                 self.save_settings();
+            }
+            if pre_changed {
+                self.start_update_check(true);
             }
         });
     }

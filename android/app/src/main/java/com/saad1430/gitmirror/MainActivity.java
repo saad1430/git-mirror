@@ -552,6 +552,35 @@ public class MainActivity extends AppCompatActivity {
         return name.matches("[A-Za-z0-9._-]+") ? name : null;
     }
 
+    // ---------- updates ----------
+
+    static final String RELEASES_PAGE = "https://github.com/saad1430/git-mirror/releases";
+
+    /** Opens the APK of a newer version in the browser (or its release page when it has no APK). */
+    void downloadUpdate(JSONObject update) {
+        String url = optString(update, "download");
+        if (url == null) {
+            String page = optString(update, "page");
+            openUrl(page != null ? page : RELEASES_PAGE);
+            return;
+        }
+        openUrl(url);
+        message("When the download finishes, tap it to install. Your mirrors, settings and sign-in are kept.");
+    }
+
+    boolean isUpdateDismissed(String version) {
+        return version.equals(getSharedPreferences("ui", MODE_PRIVATE).getString("update_dismissed", null));
+    }
+
+    void dismissUpdate(String version) {
+        getSharedPreferences("ui", MODE_PRIVATE).edit().putString("update_dismissed", version).apply();
+    }
+
+    void checkForUpdate() {
+        getSharedPreferences("ui", MODE_PRIVATE).edit().remove("update_dismissed").apply();
+        background(() -> Native.request("check_update"), v -> refresh());
+    }
+
     // ---------- the kill switch ----------
 
     void confirmQuit() {

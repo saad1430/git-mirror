@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AlertDialog;
 import androidx.core.content.FileProvider;
 
+import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
@@ -58,6 +59,12 @@ final class SettingsPage {
     private final ActivityResultLauncher<String> saveBackup;
     private final ActivityResultLauncher<String[]> openBackup;
     private final ActivityResultLauncher<String> saveLog;
+    private final MaterialSwitch updateCheck;
+    private final MaterialSwitch updatePre;
+    private final TextView updateStatus;
+    private final MaterialButton updateDownload;
+    private final MaterialButton updateNow;
+    private JSONObject update;
 
     private static final String NO_LOG_FILE =
             "There is no log file yet. Turn on “Keep a log file”, and it fills up as Git-Mirror works.";
@@ -116,6 +123,30 @@ final class SettingsPage {
                 activity.startActivity(new Intent(Settings.ACTION_SETTINGS));
             }
         });
+        updateCheck = root.findViewById(R.id.update_check);
+        updatePre = root.findViewById(R.id.update_prerelease);
+        updateStatus = root.findViewById(R.id.update_status);
+        updateDownload = root.findViewById(R.id.update_download);
+        updateNow = root.findViewById(R.id.update_now);
+        updateCheck.setOnCheckedChangeListener((b, on) -> {
+            if (!binding) {
+                save(Native.args("update_check", on));
+            }
+        });
+        updatePre.setOnCheckedChangeListener((b, on) -> {
+            if (!binding) {
+                activity.background(() -> Native.request("save_settings", Native.args("update_prerelease", on)),
+                        v -> activity.checkForUpdate());
+            }
+        });
+        updateNow.setOnClickListener(v -> activity.checkForUpdate());
+        root.findViewById(R.id.update_notes).setOnClickListener(v -> activity.openUrl(MainActivity.RELEASES_PAGE));
+        updateDownload.setOnClickListener(v -> {
+            if (update != null) {
+                activity.downloadUpdate(update);
+            }
+        });
+
         amoled.setOnCheckedChangeListener((b, on) -> {
             if (binding) {
                 return;
@@ -182,6 +213,8 @@ final class SettingsPage {
         skipMetered.setChecked(s.optBoolean("skip_metered"));
         logToFile.setChecked(s.optBoolean("log_to_file"));
         amoled.setChecked(s.optBoolean("amoled"));
+        updateCheck.setChecked(s.optBoolean("update_check", true));
+        updatePre.setChecked(s.optBoolean("update_prerelease"));
         String theme = s.optString("theme", "system");
         themeGroup.check(theme.equals("light") ? R.id.theme_light : theme.equals("dark") ? R.id.theme_dark : R.id.theme_system);
         binding = false;
@@ -232,6 +265,37 @@ final class SettingsPage {
         meteredNow.setText(s.optBoolean("metered")
                 ? "Right now you're on a metered connection."
                 : "Right now you're on an unmetered connection.");
+
+        showUpdate(s);
+    }
+
+    private void showUpdate(JSONObject s) {
+        ((TextView) root.findViewById(R.id.update_version)).setText("You have version " + s.optString("version"));
+        update = s.optJSONObject("update");
+        boolean checking = s.optBoolean("update_checking");
+        String checked = MainActivity.optString(s, "update_checked");
+        String error = MainActivity.optString(s, "update_error");
+        String version = update == null ? null : MainActivity.optString(update, "version");
+
+        updateNow.setEnabled(!checking);
+        updateNow.setText(checking ? "Checking…" : "Check for updates");
+        if (version != null) {
+            boolean pre = update.optBoolean("prerelease");
+            String published = MainActivity.optString(update, "published");
+            updateStatus.setText("Git-Mirror " + version + (pre ? " (pre-release)" : "") + " is available"
+                    + (published != null ? ", released " + published : "") + ".");
+            updateDownload.setVisibility(View.VISIBLE);
+            updateDownload.setText(update.isNull("download") ? "Open the release page" : "Download " + version);
+        } else {
+            updateDownload.setVisibility(View.GONE);
+            if (error != null) {
+                updateStatus.setText("Could not check" + (checked != null ? " at " + checked : "") + ": " + error);
+            } else if (checked != null) {
+                updateStatus.setText("You have the newest version (checked at " + checked + ").");
+            } else {
+                updateStatus.setText(checking ? "Checking…" : "Not checked yet.");
+            }
+        }
     }
 
     private void showImport() {

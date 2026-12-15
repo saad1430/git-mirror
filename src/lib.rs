@@ -12,6 +12,7 @@ pub mod stats;
 pub mod store;
 #[cfg(not(target_os = "android"))]
 pub mod tray;
+pub mod update;
 #[macro_use]
 pub mod sync;
 pub mod gitops;

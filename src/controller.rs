@@ -5,6 +5,7 @@ use crate::config::{self, parse_src, validate_dst, Mirror};
 use crate::stats::{self, fmt_bytes, Snapshot};
 use crate::store::{self, Settings, Store};
 use crate::sync::{self, Cmd, Event};
+use crate::update;
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -47,6 +48,10 @@ struct Shared {
     creating: bool,
     notice: Option<(u64, String)>,
     base: Snapshot,
+    update: Option<update::Release>,
+    update_checking: bool,
+    update_error: Option<String>,
+    update_checked: Option<String>,
 }
 
 static CONTROLLER: OnceLock<Controller> = OnceLock::new();
@@ -102,7 +107,53 @@ fn start_with(data_dir: PathBuf, initial: String) -> Result<()> {
     if !initial.is_empty() {
         verify_in_background(initial);
     }
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(5)); // let start-up finish first
+        if ctl().map(|c| c.store.load_settings().update_check).unwrap_or(false) {
+            check_for_update(false);
+        }
+        std::thread::sleep(Duration::from_secs(24 * 3600));
+    });
     Ok(())
+}
+
+/// Looks for a newer Git-Mirror. A manual check always reports its result; the daily one only speaks up
+/// about a version it hasn't mentioned before.
+fn check_for_update(manual: bool) {
+    let Ok(c) = ctl() else { return };
+    let include_pre = c.store.load_settings().update_prerelease;
+    let already = with_shared(|s| std::mem::replace(&mut s.update_checking, true)).unwrap_or(true);
+    if already {
+        return;
+    }
+    let result = update::check(include_pre);
+    let mut message = None;
+    with_shared(|s| {
+        s.update_checking = false;
+        s.update_checked = Some(chrono::Local::now().format("%H:%M").to_string());
+        match result {
+            Ok(found) => {
+                let is_new = found.as_ref().map(|r| r.version.clone()) != s.update.as_ref().map(|r| r.version.clone());
+                message = match &found {
+                    Some(r) if manual || is_new => Some(format!("Git-Mirror {} is available. See Settings to download it.", r.version)),
+                    None if manual => Some(format!("You have the newest version ({}).", update::CURRENT)),
+                    _ => None,
+                };
+                s.update = found;
+                s.update_error = None;
+            }
+            Err(e) => {
+                if manual {
+                    message = Some(format!("Could not check for updates: {e:#}"));
+                }
+                s.update_error = Some(format!("{e:#}"));
+            }
+        }
+    })
+    .ok();
+    if let Some(m) = message {
+        notify(m);
+    }
 }
 
 fn apply_event(s: &mut Shared, e: Event) {
@@ -306,6 +357,10 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             shutdown();
             Ok(Value::Null)
         }
+        "check_update" => {
+            std::thread::spawn(|| check_for_update(true));
+            Ok(Value::Null)
+        }
         _ => Err(anyhow!("unknown request: {method}")),
     }
 }
@@ -373,6 +428,11 @@ fn state() -> Result<Value> {
             "notice": s.notice.as_ref().map(|(id, text)| json!({ "id": id, "text": text })),
             "log_end": s.log_start + s.log.len() as u64,
             "mirrors": list,
+            "version": update::CURRENT,
+            "update": s.update,
+            "update_checking": s.update_checking,
+            "update_error": s.update_error,
+            "update_checked": s.update_checked,
         })
     })
 }

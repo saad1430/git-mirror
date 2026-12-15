@@ -59,6 +59,10 @@ pub struct Settings {
     pub skip_metered: bool,
     /// The window's close button hides it to the tray instead of quitting.
     pub close_to_tray: bool,
+    /// Look for a newer Git-Mirror on start and once a day.
+    pub update_check: bool,
+    /// Also offer pre-releases (release candidates such as 0.7.0-rc1).
+    pub update_prerelease: bool,
     /// Where kept files go. Empty means the "downloads" folder inside the data folder.
     #[serde(skip_serializing)]
     pub downloads_dir: String,
@@ -66,7 +70,17 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: "system".into(), log_to_file: false, check_minutes: 30, amoled: false, skip_metered: false, close_to_tray: false, downloads_dir: String::new() }
+        Self {
+            theme: "system".into(),
+            log_to_file: false,
+            check_minutes: 30,
+            amoled: false,
+            skip_metered: false,
+            close_to_tray: false,
+            update_check: true,
+            update_prerelease: false,
+            downloads_dir: String::new(),
+        }
     }
 }
 
@@ -273,6 +287,8 @@ impl Store {
             skip_metered: self.get("skip_metered").map(|v| v == "1").unwrap_or(d.skip_metered),
             close_to_tray: self.get("close_to_tray").map(|v| v == "1").unwrap_or(d.close_to_tray),
             amoled: self.get("amoled").map(|v| v == "1").unwrap_or(d.amoled),
+            update_check: self.get("update_check").map(|v| v == "1").unwrap_or(d.update_check),
+            update_prerelease: self.get("update_prerelease").map(|v| v == "1").unwrap_or(d.update_prerelease),
             downloads_dir: self.get("downloads_dir").unwrap_or(d.downloads_dir),
         }
     }
@@ -284,6 +300,8 @@ impl Store {
         self.set("amoled", if s.amoled { "1" } else { "0" })?;
         self.set("skip_metered", if s.skip_metered { "1" } else { "0" })?;
         self.set("close_to_tray", if s.close_to_tray { "1" } else { "0" })?;
+        self.set("update_check", if s.update_check { "1" } else { "0" })?;
+        self.set("update_prerelease", if s.update_prerelease { "1" } else { "0" })?;
         self.set("downloads_dir", s.downloads_dir.trim())?;
         Ok(())
     }
@@ -534,7 +552,17 @@ mod tests {
     #[test]
     fn settings_and_history_persist() {
         let s = temp_store("persist");
-        let st = Settings { theme: "dark".into(), log_to_file: true, check_minutes: 90, amoled: true, skip_metered: true, close_to_tray: true, downloads_dir: String::new() };
+        let st = Settings {
+            theme: "dark".into(),
+            log_to_file: true,
+            check_minutes: 90,
+            amoled: true,
+            skip_metered: true,
+            close_to_tray: true,
+            update_check: false,
+            update_prerelease: true,
+            downloads_dir: String::new(),
+        };
         s.save_settings(&st).unwrap();
         assert_eq!(s.load_settings(), st);
         let sig: Signature = [("f.zip".to_string(), 5u64)].into();

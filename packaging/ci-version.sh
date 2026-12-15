@@ -91,5 +91,7 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   {
     echo "VERSION=$VERSION"
     echo "VERSION_CODE=$VERSION_CODE"
+    # Compiled into the program (src/update.rs), so an rc build knows it is an rc when looking for updates
+    echo "GIT_MIRROR_VERSION=$VERSION"
   } >> "$GITHUB_ENV"
 fi

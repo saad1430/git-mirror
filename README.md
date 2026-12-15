@@ -20,6 +20,10 @@ the **Mirrors** tab. If you prefer, you can paste a personal access token instea
 scopes); the app links to a pre-filled GitHub page for that. Every release also publishes `SHA256SUMS.txt` to check
 your download.
 
+**Updates:** every version looks for a newer release on start and once a day (Settings, "Updates"; it can be turned
+off). It shows what is new and opens the right download for your system; nothing is installed without you. Tick
+"Include pre-releases" to also be offered release candidates (such as `0.7.0-rc1`).
+
 ### What each system needs
 
 - **Windows:** 10 or newer.
