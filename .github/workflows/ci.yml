@@ -76,7 +76,7 @@ jobs:
       # ---------- macOS ----------
       - name: Package (macOS)
         if: runner.os == 'macOS'
-        run: packaging/macos/bundle.sh target/release/git-mirror "$VERSION" dist
+        run: bash packaging/macos/bundle.sh target/release/git-mirror "$VERSION" dist
 
       - uses: actions/upload-artifact@v7
         with:
