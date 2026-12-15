@@ -151,7 +151,20 @@ jobs:
           gradle-version: "8.11.1"
 
       - name: Build the app
-        run: gradle -p android assembleRelease -PversionName="$VERSION" -PversionCode="$VERSION_CODE" --no-daemon
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            log="$(mktemp)"
+            if gradle -p android assembleRelease -PversionName="$VERSION" -PversionCode="$VERSION_CODE" --no-daemon 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            if ! grep -q "status code 429" "$log"; then
+              exit 1
+            fi
+            echo "Maven Central rate limit, attempt ${attempt}. Waiting before retry."
+            sleep $((attempt * 20))
+          done
+          exit 1
 
       - name: Name the file
         run: |
