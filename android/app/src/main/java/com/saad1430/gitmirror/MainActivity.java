@@ -123,6 +123,10 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
+        // An installed update leaves its file behind in the cache; remove it
+        Context appContext = getApplicationContext();
+        new Thread(() -> ApkUpdater.cleanup(appContext), "git-mirror-update-cleanup").start();
+
         mirrorsPage = new MirrorsPage(this, findViewById(R.id.page_mirrors));
         activityPage = new ActivityPage(this, findViewById(R.id.page_activity));
         statsPage = new StatsPage(this, findViewById(R.id.page_stats));
@@ -188,6 +192,11 @@ public class MainActivity extends AppCompatActivity {
         polling = true;
         main.removeCallbacks(poll);
         main.post(poll);
+        if (pendingInstallVersion != null && Build.VERSION.SDK_INT >= 26 && getPackageManager().canRequestPackageInstalls()) {
+            String version = pendingInstallVersion;
+            pendingInstallVersion = null;
+            installUpdate(version);
+        }
     }
 
     @Override
@@ -269,6 +278,7 @@ public class MainActivity extends AppCompatActivity {
 
         mirrorsPage.update(s);
         settingsPage.updateAccount(s);
+        followUpdateDownload(s);
         if (page == R.id.nav_activity) {
             activityPage.update(s);
         } else if (page == R.id.nav_stats) {
@@ -577,23 +587,108 @@ public class MainActivity extends AppCompatActivity {
 
     static final String RELEASES_PAGE = "https://github.com/saad1430/git-mirror/releases";
 
-    /** Opens the APK of a newer version in the browser (or its release page when it has no APK). */
-    void downloadUpdate(JSONObject update) {
+    /** Set when the user taps Update: once the download is done the install prompt opens by itself. */
+    private String autoInstallVersion;
+    /** Set while the user is in Android's "allow installs" screen; the install continues when they come back. */
+    private String pendingInstallVersion;
+
+    /**
+     * The update button. Downloads the APK inside the app, or, when it was downloaded before and the user
+     * skipped the install, installs that same file again without downloading it twice.
+     */
+    void updateAction(JSONObject update) {
+        String version = optString(update, "version");
         String url = optString(update, "download");
+        if (version == null) {
+            return;
+        }
         if (url == null) {
             String page = optString(update, "page");
             openUrl(page != null ? page : RELEASES_PAGE);
             return;
         }
-        openUrl(url);
-        message("When the download finishes, tap it to install. Your mirrors, settings and sign-in are kept.");
+        switch (ApkUpdater.state(this, version)) {
+            case DOWNLOADING:
+                return;
+            case READY:
+                installUpdate(version);
+                return;
+            default:
+                autoInstallVersion = version;
+                ApkUpdater.download(this, version, url);
+                message("Downloading Git Mirror " + version + "…");
+                refresh();
+        }
+    }
+
+    /** Called with every state update: opens the installer as soon as a requested download has finished. */
+    private void followUpdateDownload(JSONObject s) {
+        JSONObject update = s.optJSONObject("update");
+        String version = update == null ? null : optString(update, "version");
+        if (autoInstallVersion == null || version == null || !version.equals(autoInstallVersion)) {
+            return;
+        }
+        switch (ApkUpdater.state(this, version)) {
+            case READY:
+                autoInstallVersion = null;
+                installUpdate(version);
+                break;
+            case FAILED:
+                autoInstallVersion = null;
+                message(ApkUpdater.failure());
+                break;
+            default:
+        }
+    }
+
+    /** Opens Android's installer for the downloaded file. */
+    void installUpdate(String version) {
+        java.io.File apk = ApkUpdater.readyFile(this, version);
+        if (apk == null) {
+            message("The downloaded file is gone. Tap Update to download it again.");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallVersion = version;
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("Allow installing updates")
+                    .setMessage("Android needs your permission before Git Mirror can install its own updates. On the next screen "
+                            + "allow it for Git Mirror, then come back; the install continues from there. The downloaded file is kept.")
+                    .setPositiveButton("Open settings", (d, w) -> {
+                        try {
+                            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName())));
+                        } catch (ActivityNotFoundException e) {
+                            pendingInstallVersion = null;
+                            message("Allow Git Mirror to install unknown apps in system settings, then tap Install again.");
+                        }
+                    })
+                    .setNegativeButton("Not now", (d, w) -> pendingInstallVersion = null)
+                    .show();
+            return;
+        }
+        Uri uri = androidx.core.content.FileProvider.getUriForFile(this, getPackageName() + ".files", apk);
+        Intent install = new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        // The URI has to be in the clip data as well, or the installer is not granted permission to read the file.
+        install.setClipData(ClipData.newRawUri("", uri));
+        try {
+            startActivity(install);
+        } catch (ActivityNotFoundException e) {
+            message("This phone has no installer for the update file.");
+        }
     }
 
     boolean isUpdateDismissed(String version) {
         return version.equals(getSharedPreferences("ui", MODE_PRIVATE).getString("update_dismissed", null));
     }
 
+    /** Hides the update for good (until a newer version or a manual check) and removes the downloaded file. */
     void dismissUpdate(String version) {
+        autoInstallVersion = null;
+        pendingInstallVersion = null;
+        ApkUpdater.discard(this);
         getSharedPreferences("ui", MODE_PRIVATE).edit().putString("update_dismissed", version).apply();
     }
 
