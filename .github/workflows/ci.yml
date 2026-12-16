@@ -141,7 +141,7 @@ jobs:
       - name: Require the signing key for published builds
         if: env.HAVE_KEYSTORE != 'true' && (startsWith(github.ref, 'refs/tags/v') || github.ref_name == 'test' || github.ref_name == 'dev')
         run: |
-          echo "::error::This build is published, but the ANDROID_KEYSTORE_* secrets are missing. Without them every APK gets a new throwaway key and Android makes users uninstall before updating. See 'Signing the Android app' in README.md."
+          echo "::error::This build is published, but the ANDROID_KEYSTORE_* secrets are missing. Without them every APK gets a new throwaway key and Android makes users uninstall before updating. Create a keystore as described in 'Build the Android app yourself' in README.md, then store it in the ANDROID_KEYSTORE_* secrets."
           exit 1
 
       - name: Signing key (only when the repository has one)

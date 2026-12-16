@@ -1,10 +1,19 @@
-# Git-Mirror by Saad1430
+<h1 align="center">Git Mirror</h1>
+
+<p align="center">
+  <img alt="Latest stable release" src="https://img.shields.io/github/v/release/saad1430/git-mirror?label=stable"> 
+  <img alt="Windows" src="https://img.shields.io/github/check-runs/saad1430/git-mirror/main?nameFilter=Build%20and%20test%20%28windows-x64%29&label=Windows"> 
+  <img alt="Linux" src="https://img.shields.io/github/check-runs/saad1430/git-mirror/main?nameFilter=Build%20and%20test%20%28linux-x64%29&label=Linux"> 
+  <img alt="macOS" src="https://img.shields.io/github/check-runs/saad1430/git-mirror/main?nameFilter=Build%20and%20test%20%28macos-arm64%29&label=macOS"> 
+  <img alt="macOS Intel" src="https://img.shields.io/github/check-runs/saad1430/git-mirror/main?nameFilter=Build%20and%20test%20%28macos-x64%29&label=macOS%20Intel"> 
+  <img alt="Android" src="https://img.shields.io/github/check-runs/saad1430/git-mirror/main?nameFilter=Build%20Android%20app&label=Android">
+</p>
 
 Git-Mirror copies the releases of a repository (files, notes, tags, code, and optionally issues and
 pull requests) from GitHub, Codeberg or another Forgejo/Gitea server into a repository of your own,
 and keeps it up to date.
 
-Runs on **Windows**, **Linux**, **macOS** and **Android**. It does not need Git to be installed.
+Runs on **Windows**, **Linux**, **macOS** and **Android**.
 
 ## Install
 
@@ -16,15 +25,19 @@ Runs on **Windows**, **Linux**, **macOS** and **Android**. It does not need Git 
 | Android | `Git-Mirror-<version>-android-arm64.apk` | Android 8.0 or newer, 64-bit. Open the file and allow installing from that source. |
 
 First run: press **Sign in with GitHub**, enter the code shown on the GitHub page that opens, then add a mirror on
-the **Mirrors** tab. If you prefer, you can paste a personal access token instead (with the `repo` and `workflow`
-scopes); the app links to a pre-filled GitHub page for that.
+the **Mirrors** tab. Sign-in, and a classic personal access token, uses the `repo` and `workflow` scopes. Copying
+issues and pull requests needs `repo`. On a fine-grained token that is **Issues** and **Pull requests**, both set to
+read and write. Mirrored workflow files need `workflow` (fine-grained: **Workflows**, read and write). Without those
+permissions the mirror still copies code and releases, and issues and pull requests are skipped. If you prefer a
+token, the app links to a pre-filled GitHub page for a classic one.
 
 **Tip: use the narrowest token you can.** Both "Sign in with GitHub" and a classic token with `repo` can write to *every*
 repository you own, private ones included. A fine-grained personal access token limited to just your mirror
-repositories (Contents and Workflows: read and write; add Issues and Pull requests if you mirror those) can only touch those
-repositories. Create the destination repositories first, because a fine-grained token may not be allowed to create
-them for you. Every release also publishes `SHA256SUMS.txt` to check
-your download.
+repositories (Contents and Workflows: read and write; Issues and Pull requests: read and write if you mirror those)
+can only touch those repositories. Create the destination repositories first, because a fine-grained token may not be
+allowed to create them for you.
+
+Every release also publishes `SHA256SUMS.txt` so you can check your download.
 
 **Updates:** every version looks for a newer release on start and once a day (Settings, "Updates"; it can be turned
 off). It shows what is new and opens the right download for your system; nothing is installed without you. Tick
@@ -43,12 +56,12 @@ off). It shows what is new and opens the right download for your system; nothing
 
 | Feature                       | Windows | Linux | macOS | Android |
 |-------------------------------|:-------:|:-----:|:-----:|:-------:|
-| Tray icon and tray menu       | yes     | no (Minimize) | no (Minimize) | no |
+| Tray icon and tray menu       | <abbr title="yes">✅</abbr> | <abbr title="no">❌</abbr> (Minimize) | <abbr title="no">❌</abbr> (Minimize) | <abbr title="no">❌</abbr> |
 | Remember the token            | Credential Manager | Secret Service | Keychain | app-private storage |
-| Metered-connection detection  | yes     | yes (NetworkManager) | no | yes (mobile data, metered Wi-Fi) |
+| Metered-connection detection  | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> (NetworkManager) | <abbr title="no">❌</abbr> | <abbr title="yes">✅</abbr> (mobile data, metered Wi-Fi) |
 | Backup export / import        | file dialogs | file dialogs (portal) | file dialogs | JSON file, share sheet or paste |
 | Log file                      | logs folder | logs folder | logs folder | kept in the app; Save or Share it from Settings |
-| "Keep files" for a mirror     | yes     | yes   | yes   | no (no folder you could reach) |
+| "Keep files" for a mirror     | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> | <abbr title="no">❌</abbr> (no folder you could reach) |
 | Runs in the background        | tray    | window open | window open | foreground service |
 
 ### Android notes
@@ -65,7 +78,7 @@ off). It shows what is new and opens the right download for your system; nothing
 - **The token** is kept in the app's private storage, which other apps cannot read. Android cloud backup is
   switched off for the app so the token is never copied off the phone.
 - **Updating:** install a newer APK over the old one. This only works if both were signed with the same key
-  (see "Signing the Android app").
+  (see "Build the Android app yourself").
 
 ## Where your data lives
 
@@ -91,6 +104,9 @@ cargo build --release     # optimized build, in target/release
 cargo test                # tests
 ```
 
+A `.deb` can be built with `cargo install cargo-deb && cargo deb -p git-mirror`. On a Mac,
+`packaging/macos/bundle.sh target/release/git-mirror <version>` builds the app.
+
 The project is a library (`src/lib.rs`) shared by the desktop program (`src/main.rs`) and the Android app.
 On Android the screens are native Material 3 (Java, `android/app`); they talk to the Rust engine
 (`android/native`, `src/controller.rs`) through two JNI calls with JSON requests and answers.
@@ -101,50 +117,73 @@ Flow** ticked (no client secret is used). It is set in `src/account.rs`, or at b
 
 ### Build the Android app yourself
 
-You need the Android SDK and NDK (Android Studio installs both), Java 17, Gradle 8.11+, and:
+You need the Android SDK and NDK (Android Studio installs both), Java 17, and Gradle 8.11+.
 
 ```sh
 rustup target add aarch64-linux-android
 cargo install cargo-ndk
-export ANDROID_NDK_HOME=/path/to/sdk/ndk/27.2.12479018
-cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release -p git-mirror-android
-cd android && gradle assembleRelease      # the APK appears in app/build/outputs/apk/release/
 ```
 
-Without a signing key the APK is signed with Android's debug key, which is fine for your own phone.
+#### Without a keystore (warning: this APK cannot be updated; uninstall and reinstall for every new build)
 
-## Make a release (all systems)
+Leave the signing variables unset. The APK is signed with Android's debug key and installs once. A later build
+cannot replace it. Uninstall Git-Mirror, then install the new APK.
 
-1. Raise `version` in `Cargo.toml` (the Android app takes its version from there too).
-2. For a stable release, commit on `main`, then tag and push: `git tag v0.6.1 && git push --tags`.
-   The tag must be `v` plus the version in `Cargo.toml`.
-3. For a pre-release, push the `test` or `dev` branch. The workflow publishes the next pre-release for that
-   version (`v0.6.1-rc1`, then `v0.6.1-rc2`, and so on) and marks it as a pre-release, so it does not replace
-   the latest stable release. A pre-release tag pushed by hand is accepted only when that commit is on `test` or
-   `dev` and not on `main`.
-4. `.github/workflows/ci.yml` builds and tests Windows, Linux, macOS (Apple Silicon and Intel) and Android, and
-   attaches everything, plus checksums, to the GitHub release. It also runs on every push to `main` and on pull
-   requests, without publishing anything.
+On macOS and Linux:
 
-### Signing the Android app
+```sh
+export ANDROID_NDK_HOME=/path/to/sdk/ndk/27.2.12479018
+cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release -p git-mirror-android
+gradle -p android assembleRelease -PversionName=0.6.3 -PversionCode=1
+```
 
-Android only updates an app in place when the new APK is signed with the same key as the old one. Without a key in
-the repository, every build gets a different throwaway key. To get a stable one:
+On Windows PowerShell:
+
+```powershell
+$env:ANDROID_NDK_HOME = "C:\path\to\sdk\ndk\27.2.12479018"
+cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release -p git-mirror-android
+gradle -p android assembleRelease -PversionName=0.6.3 -PversionCode=1
+```
+
+`-PversionName` should match `version` in `Cargo.toml`. The APK is written to
+`android/app/build/outputs/apk/release/`.
+
+#### With a keystore, so a later APK can update the installed app
+
+Android installs an update over the copy already on the phone only when the new APK is signed with the same key.
+Create one keystore and reuse it for every build you want to install as an update. `keytool` comes with Java and
+asks for your name, a keystore password, and a key password:
 
 ```sh
 keytool -genkeypair -v -keystore git-mirror.jks -alias git-mirror -keyalg RSA -keysize 4096 -validity 36500
-base64 -w0 git-mirror.jks        # on macOS: base64 -i git-mirror.jks
 ```
 
-Keep `git-mirror.jks` and its passwords somewhere safe (losing them means users must uninstall first). Then add
-these four **repository secrets** (Settings, Secrets and variables, Actions) and the next build uses them:
+Keep `git-mirror.jks` and both passwords somewhere safe. The file is ignored by git. If you lose it, Android will
+not accept a later APK as an update, and the phone will ask you to uninstall first.
 
-| Secret | Value |
-|--------|-------|
-| `ANDROID_KEYSTORE_BASE64` | the base64 text from the command above |
-| `ANDROID_KEYSTORE_PASSWORD` | the keystore password |
-| `ANDROID_KEY_ALIAS` | `git-mirror` |
-| `ANDROID_KEY_PASSWORD` | the key password |
+In the same terminal, point the build at that keystore. Use the full path. On macOS and Linux:
 
-Other packages can also be made by hand: `.deb` with `cargo install cargo-deb && cargo deb -p git-mirror`, and the
-macOS app with `packaging/macos/bundle.sh target/release/git-mirror <version>` (on a Mac).
+```sh
+export ANDROID_KEYSTORE_FILE="/full/path/git-mirror.jks"
+export ANDROID_KEYSTORE_PASSWORD="the keystore password"
+export ANDROID_KEY_ALIAS="git-mirror"
+export ANDROID_KEY_PASSWORD="the key password"
+export ANDROID_NDK_HOME=/path/to/sdk/ndk/27.2.12479018
+
+cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release -p git-mirror-android
+gradle -p android assembleRelease -PversionName=0.6.3 -PversionCode=1
+```
+
+On Windows PowerShell, set the same names before those two build commands:
+
+```powershell
+$env:ANDROID_KEYSTORE_FILE = "C:\full\path\git-mirror.jks"
+$env:ANDROID_KEYSTORE_PASSWORD = "the keystore password"
+$env:ANDROID_KEY_ALIAS = "git-mirror"
+$env:ANDROID_KEY_PASSWORD = "the key password"
+$env:ANDROID_NDK_HOME = "C:\path\to\sdk\ndk\27.2.12479018"
+```
+
+`-PversionName` should match `version` in `Cargo.toml`. Each APK you install over an older one needs a higher
+`-PversionCode` than the build already on the phone, and the same keystore. The APK is written to
+`android/app/build/outputs/apk/release/`.

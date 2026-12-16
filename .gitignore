@@ -9,3 +9,5 @@ android/.gradle/
 android/local.properties
 *.jks
 *.keystore
+logs/
+patches/
