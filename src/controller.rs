@@ -58,6 +58,28 @@ static CONTROLLER: OnceLock<Controller> = OnceLock::new();
 static NOTICE_ID: AtomicU64 = AtomicU64::new(0);
 static SIGN_IN_CANCEL: AtomicBool = AtomicBool::new(false);
 
+/// Where the database lives. On Android it sits in `state/` so the data folder is tidy (downloads, logs, cache,
+/// state, stats, backup); an older database in the folder's top level is moved there once. Desktop keeps it at
+/// the top level, which is also what "portable mode" looks for.
+fn db_path(data_dir: &std::path::Path) -> PathBuf {
+    if !cfg!(target_os = "android") {
+        return data_dir.join("git-mirror.db");
+    }
+    let state = data_dir.join("state");
+    let new = state.join("git-mirror.db");
+    let old = data_dir.join("git-mirror.db");
+    if !new.exists() && old.exists() && std::fs::create_dir_all(&state).is_ok() {
+        for ext in ["", "-journal", "-wal", "-shm"] {
+            let from = data_dir.join(format!("git-mirror.db{ext}"));
+            if from.exists() {
+                std::fs::rename(&from, state.join(format!("git-mirror.db{ext}"))).ok();
+            }
+        }
+    }
+    std::fs::create_dir_all(&state).ok();
+    new
+}
+
 /// Starts the engine once per process. Calling it again does nothing.
 pub fn start(data_dir: PathBuf) -> Result<()> {
     start_with(data_dir, config::initial_token())
@@ -67,7 +89,7 @@ fn start_with(data_dir: PathBuf, initial: String) -> Result<()> {
     if CONTROLLER.get().is_some() {
         return Ok(());
     }
-    let store = Store::open(data_dir.join("git-mirror.db")).context("could not open the database")?;
+    let store = Store::open(db_path(&data_dir)).context("could not open the database")?;
     let settings = store.load_settings();
     if settings.log_to_file {
         sync::set_log_file(Some(data_dir.join("logs").join("git-mirror.log")));

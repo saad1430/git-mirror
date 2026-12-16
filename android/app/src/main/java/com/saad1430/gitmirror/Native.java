@@ -17,7 +17,7 @@ final class Native {
     private Native() {}
 
     /** Starts the engine once per process. Returns "" on success, otherwise what went wrong. */
-    static native String init(Context context, String dataDir);
+    static native String init(Context context, String dataDir, String privateDir);
 
     private static native String call(String method, String argsJson);
 

@@ -857,9 +857,13 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
             status("Stopped".into());
         }
         Err(e) => {
-            logln!("Failed for {}: {e:#}", ctx.src);
+            let plain = crate::errors::friendly(&e);
+            logln!("Failed for {}: {plain}", ctx.src);
+            if crate::errors::explain(&e).is_some() {
+                logln!("  Technical details: {e:#}");
+            }
             logln!("Other mirrors continue; this one retries on the next check.");
-            status(format!("Failed: {e:#}"));
+            status(format!("Failed: {plain}"));
         }
     }
     true

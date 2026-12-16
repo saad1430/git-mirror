@@ -6,6 +6,7 @@ pub mod account;
 pub mod app;
 pub mod config;
 pub mod controller;
+pub mod errors;
 pub mod metered;
 pub mod platform;
 pub mod stats;

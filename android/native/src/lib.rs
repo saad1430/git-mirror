@@ -13,10 +13,12 @@ pub extern "system" fn Java_com_saad1430_gitmirror_Native_init<'local>(
     _class: JClass<'local>,
     context: JObject<'local>,
     data_dir: JString<'local>,
+    private_dir: JString<'local>,
 ) -> jstring {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
         let dir: String = env.get_string(&data_dir).map_err(|e| e.to_string())?.into();
-        git_mirror::android::init(&mut env, &context, dir.into())
+        let private: String = env.get_string(&private_dir).map_err(|e| e.to_string())?.into();
+        git_mirror::android::init(&mut env, &context, dir.into(), private.into())
     }));
     let text = match result {
         Ok(Ok(())) => String::new(),

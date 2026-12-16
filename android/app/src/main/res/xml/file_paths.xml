@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <!-- Only the logs folder can be shared, never the database or the saved sign-in -->
+    <!-- Only log files are ever shared, never the database or the saved sign-in. The second entry covers a logs
+         folder inside a storage folder the user picked (internal storage or SD card). -->
     <files-path
         name="logs"
         path="Git-Mirror/logs/" />
+    <root-path
+        name="storage"
+        path="storage/" />
 </paths>

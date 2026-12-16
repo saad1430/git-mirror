@@ -66,6 +66,7 @@ public class MainActivity extends AppCompatActivity {
     private ActivityPage activityPage;
     private StatsPage statsPage;
     private SettingsPage settingsPage;
+    StorageSetup storageSetup;
     private int page = R.id.nav_mirrors;
 
     /** The last state from the engine; null until the first answer. */
@@ -100,6 +101,18 @@ public class MainActivity extends AppCompatActivity {
         fab = findViewById(R.id.fab_add);
         nav = findViewById(R.id.bottom_nav);
 
+        storageSetup = new StorageSetup(this);
+        if (!StorageLocation.setupDone(this)) {
+            // First launch: nothing runs until the user has said where to keep the files (or skipped)
+            // The screen is rebuilt afterwards, because its pages register result handlers that only work during onCreate
+            storageSetup.showFirstRun(this::recreate);
+            return;
+        }
+        begin(savedInstanceState);
+    }
+
+    /** Everything after the storage question: shows the pages and starts the background service. */
+    private void begin(Bundle savedInstanceState) {
         if (GitMirrorApp.startError != null) {
             new MaterialAlertDialogBuilder(this)
                     .setTitle("Git Mirror could not start")
@@ -146,6 +159,14 @@ public class MainActivity extends AppCompatActivity {
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                         != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
+        String notice = StorageLocation.takeNotice(this);
+        if (notice != null) {
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("Storage folder not available")
+                    .setMessage(notice)
+                    .setPositiveButton("OK", null)
+                    .show();
         }
         if (!GitMirrorApp.isQuitting()) {
             MirrorService.start(this);

@@ -10,7 +10,11 @@ static APP_CONTEXT: OnceLock<GlobalRef> = OnceLock::new();
 static CONTEXT_SET: Once = Once::new();
 
 /// `context` must be the application context: it is kept for the whole life of the process.
-pub fn init(env: &mut JNIEnv, context: &JObject, data_dir: PathBuf) -> Result<(), String> {
+///
+/// `data_dir` is where downloads, logs, cache, state, stats and backups go: the folder the user picked, or the
+/// app's own folder. `private_dir` is always inside the app's private storage and holds the saved sign-in token,
+/// which must never end up in a folder that other apps can read.
+pub fn init(env: &mut JNIEnv, context: &JObject, data_dir: PathBuf, private_dir: PathBuf) -> Result<(), String> {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("git-mirror"));
 
     let vm = env.get_java_vm().map_err(|e| e.to_string())?;
@@ -24,7 +28,8 @@ pub fn init(env: &mut JNIEnv, context: &JObject, data_dir: PathBuf) -> Result<()
     gitops::init();
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("could not create {}: {e}", data_dir.display()))?;
     let certs = trust_certificates(&data_dir);
-    config::set_private_dir(data_dir.clone());
+    std::fs::create_dir_all(&private_dir).map_err(|e| format!("could not create {}: {e}", private_dir.display()))?;
+    config::set_private_dir(private_dir);
     controller::start(data_dir).map_err(|e| {
         log::error!("Git-Mirror could not start: {e:#}");
         format!("{e:#}")
