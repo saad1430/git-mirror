@@ -6,7 +6,7 @@ resolver = "2"
 
 [package]
 name = "git-mirror"
-version = "0.6.3"
+version = "0.7.0"
 description = "Mirror releases from GitHub and other Git servers into your own repositories"
 authors = ["Saad1430"]
 edition = "2021"
