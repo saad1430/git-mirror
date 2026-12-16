@@ -143,7 +143,7 @@ final class SettingsPage {
         root.findViewById(R.id.update_notes).setOnClickListener(v -> activity.openUrl(MainActivity.RELEASES_PAGE));
         updateDownload.setOnClickListener(v -> {
             if (update != null) {
-                activity.downloadUpdate(update);
+                activity.updateAction(update);
             }
         });
 
@@ -303,7 +303,25 @@ final class SettingsPage {
             updateStatus.setText("Git Mirror " + version + (pre ? " (pre-release)" : "") + " is available"
                     + (published != null ? ", released " + published : "") + ".");
             updateDownload.setVisibility(View.VISIBLE);
-            updateDownload.setText(update.isNull("download") ? "Open the release page" : "Download " + version);
+            updateDownload.setEnabled(true);
+            if (update.isNull("download")) {
+                updateDownload.setText("Open the release page");
+            } else {
+                switch (ApkUpdater.state(activity, version)) {
+                    case DOWNLOADING:
+                        updateDownload.setText("Downloading… " + Math.max(0, ApkUpdater.percent()) + "%");
+                        updateDownload.setEnabled(false);
+                        break;
+                    case READY:
+                        updateDownload.setText("Install " + version);
+                        break;
+                    case FAILED:
+                        updateDownload.setText("Retry download");
+                        break;
+                    default:
+                        updateDownload.setText("Update to " + version);
+                }
+            }
         } else {
             updateDownload.setVisibility(View.GONE);
             if (error != null) {

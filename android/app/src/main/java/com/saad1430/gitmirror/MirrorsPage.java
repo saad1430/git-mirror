@@ -28,6 +28,8 @@ final class MirrorsPage {
     private final View updateCard;
     private final TextView updateTitle;
     private final TextView updateBody;
+    private final LinearProgressIndicator updateProgress;
+    private final com.google.android.material.button.MaterialButton updateGet;
     private JSONObject update;
     private String lastMirrors = "";
 
@@ -46,9 +48,11 @@ final class MirrorsPage {
         updateCard = root.findViewById(R.id.update_card);
         updateTitle = root.findViewById(R.id.update_title);
         updateBody = root.findViewById(R.id.update_body);
+        updateProgress = root.findViewById(R.id.update_progress);
+        updateGet = root.findViewById(R.id.update_get);
         root.findViewById(R.id.update_get).setOnClickListener(v -> {
             if (update != null) {
-                activity.downloadUpdate(update);
+                activity.updateAction(update);
             }
         });
         root.findViewById(R.id.update_later).setOnClickListener(v -> {
@@ -93,8 +97,50 @@ final class MirrorsPage {
             return;
         }
         updateCard.setVisibility(View.VISIBLE);
-        updateTitle.setText("Git Mirror " + version + (update.optBoolean("prerelease") ? " (pre-release)" : "") + " is available");
-        updateBody.setText("You have " + s.optString("version") + ". Install the new version over this one; your mirrors, settings and sign-in are kept.");
+        boolean hasApk = !update.isNull("download");
+        ApkUpdater.State st = hasApk ? ApkUpdater.state(activity, version) : ApkUpdater.State.AVAILABLE;
+        String title = "Git Mirror " + version + (update.optBoolean("prerelease") ? " (pre-release)" : "");
+        updateProgress.setVisibility(st == ApkUpdater.State.DOWNLOADING ? View.VISIBLE : View.GONE);
+        updateGet.setEnabled(true);
+        switch (st) {
+            case DOWNLOADING: {
+                int pct = ApkUpdater.percent();
+                title += " is downloading";
+                if (pct < 0) {
+                    updateProgress.setIndeterminate(true);
+                    updateBody.setText("Downloading…");
+                } else {
+                    updateProgress.setIndeterminate(false);
+                    updateProgress.setProgress(pct);
+                    updateBody.setText("Downloading… " + pct + "% (" + megabytes(ApkUpdater.downloadedBytes()) + " of "
+                            + megabytes(ApkUpdater.totalBytes()) + ")");
+                }
+                updateGet.setText("Downloading…");
+                updateGet.setEnabled(false);
+                break;
+            }
+            case READY:
+                title += " is ready to install";
+                updateBody.setText("The update is downloaded. Install it whenever you like; it stays here until you do. "
+                        + "Your mirrors, settings and sign-in are kept.");
+                updateGet.setText("Install");
+                break;
+            case FAILED:
+                title += " could not be downloaded";
+                updateBody.setText(ApkUpdater.failure());
+                updateGet.setText("Retry");
+                break;
+            default:
+                title += " is available";
+                updateBody.setText("You have " + s.optString("version") + ". The update downloads here in the app, then Android asks "
+                        + "you to install it. Your mirrors, settings and sign-in are kept.");
+                updateGet.setText(hasApk ? "Update" : "Release page");
+        }
+        updateTitle.setText(title);
+    }
+
+    private static String megabytes(long bytes) {
+        return bytes < 0 ? "?" : String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0);
     }
 
     private void updateConnect(JSONObject s) {

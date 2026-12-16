@@ -5,6 +5,10 @@
     <files-path
         name="logs"
         path="Git-Mirror/logs/" />
+    <!-- The downloaded update APK, handed to Android's installer -->
+    <cache-path
+        name="updates"
+        path="updates/" />
     <root-path
         name="storage"
         path="storage/" />
