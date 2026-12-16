@@ -1839,12 +1839,12 @@ fn copy_icon_button(ui: &mut egui::Ui, copied: bool) -> egui::Response {
         } else {
             ui.visuals().text_color()
         };
-        let stroke = egui::Stroke::new(1.5, ink);
+        let stroke = egui::Stroke::new(1.5_f32, ink);
         let o = rect.min;
         if copied {
             let pts = [egui::pos2(o.x + 6.0, o.y + 12.5), egui::pos2(o.x + 10.5, o.y + 17.0), egui::pos2(o.x + 18.0, o.y + 7.5)];
-            painter.line_segment([pts[0], pts[1]], egui::Stroke::new(2.2, ink));
-            painter.line_segment([pts[1], pts[2]], egui::Stroke::new(2.2, ink));
+            painter.line_segment([pts[0], pts[1]], egui::Stroke::new(2.2_f32, ink));
+            painter.line_segment([pts[1], pts[2]], egui::Stroke::new(2.2_f32, ink));
         } else {
             let radius = egui::CornerRadius::same(2);
             let back = egui::Rect::from_min_size(o + egui::vec2(8.0, 4.0), egui::vec2(10.0, 12.0));
