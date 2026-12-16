@@ -17,7 +17,13 @@ Runs on **Windows**, **Linux**, **macOS** and **Android**. It does not need Git 
 
 First run: press **Sign in with GitHub**, enter the code shown on the GitHub page that opens, then add a mirror on
 the **Mirrors** tab. If you prefer, you can paste a personal access token instead (with the `repo` and `workflow`
-scopes); the app links to a pre-filled GitHub page for that. Every release also publishes `SHA256SUMS.txt` to check
+scopes); the app links to a pre-filled GitHub page for that.
+
+**Tip: use the narrowest token you can.** Both "Sign in with GitHub" and a classic token with `repo` can write to *every*
+repository you own, private ones included. A fine-grained personal access token limited to just your mirror
+repositories (Contents and Workflows: read and write; add Issues and Pull requests if you mirror those) can only touch those
+repositories. Create the destination repositories first, because a fine-grained token may not be allowed to create
+them for you. Every release also publishes `SHA256SUMS.txt` to check
 your download.
 
 **Updates:** every version looks for a newer release on start and once a day (Settings, "Updates"; it can be turned
