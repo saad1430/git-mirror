@@ -55,7 +55,7 @@ openssl = { version = "0.10", features = ["vendored"] }
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
 log = "0.4"
-jni = "0.21"
+jni = "0.22"
 ndk-context = "0.1"
 openssl = { version = "0.10", features = ["vendored"] }
 # Mozilla's root certificates, so HTTPS fetches work even where Android's own store can't be read
