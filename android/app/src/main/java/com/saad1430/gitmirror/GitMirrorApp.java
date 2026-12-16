@@ -29,9 +29,32 @@ public class GitMirrorApp extends Application {
     public void onCreate() {
         super.onCreate();
         DynamicColors.applyToActivitiesIfAvailable(this);
+        // On the very first launch the engine waits until the user has said where to keep the files
+        if (StorageLocation.setupDone(this)) {
+            startEngine(this);
+        }
+    }
+
+    private static boolean engineStarted;
+
+    /** True once the engine has been started (successfully or not); until then there is nothing to talk to. */
+    static synchronized boolean engineStarted() {
+        return engineStarted;
+    }
+
+    /**
+     * Starts the Rust engine once per process, in the folder the user chose (or the app's own folder).
+     * Called from onCreate, or from the first-run screen once the folder question has been answered.
+     */
+    static synchronized void startEngine(Application app) {
+        if (engineStarted) {
+            return;
+        }
+        engineStarted = true;
         try {
-            // Same folder the previous (egui) version used, so mirrors and history carry over
-            String err = Native.init(this, new File(getFilesDir(), "Git-Mirror").getAbsolutePath());
+            // The default folder is the one the previous versions used, so mirrors and history carry over
+            File data = StorageLocation.resolve(app);
+            String err = Native.init(app, data.getAbsolutePath(), StorageLocation.privateDir(app).getAbsolutePath());
             startError = err == null || err.isEmpty() ? null : err;
         } catch (Throwable t) {
             startError = String.valueOf(t.getMessage());

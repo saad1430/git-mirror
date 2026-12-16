@@ -164,8 +164,26 @@ final class SettingsPage {
         saveLog = activity.registerForActivityResult(
                 new ActivityResultContracts.CreateDocument("text/plain"), this::writeLog);
 
-        root.findViewById(R.id.backup_save).setOnClickListener(v ->
-                saveBackup.launch("git-mirror-backup-" + today() + ".json"));
+        MaterialButton backupSave = root.findViewById(R.id.backup_save);
+        backupSave.setText(StorageLocation.usesCustomFolder(activity) ? "Save to backup folder" : "Save JSON file");
+        backupSave.setOnClickListener(v -> {
+            if (StorageLocation.usesCustomFolder(activity)) {
+                saveBackupToFolder();
+            } else {
+                saveBackup.launch("git-mirror-backup-" + today() + ".json");
+            }
+        });
+
+        // Storage
+        TextView storagePath = root.findViewById(R.id.storage_path);
+        MaterialButton storageDefault = root.findViewById(R.id.storage_default);
+        boolean custom = StorageLocation.usesCustomFolder(activity);
+        storagePath.setText(custom
+                ? StorageLocation.active(activity).getAbsolutePath()
+                : "App's own storage (the default)");
+        storageDefault.setEnabled(custom);
+        root.findViewById(R.id.storage_change).setOnClickListener(v -> activity.storageSetup.chooseFolder());
+        storageDefault.setOnClickListener(v -> activity.storageSetup.useDefault());
         root.findViewById(R.id.backup_open).setOnClickListener(v ->
                 openBackup.launch(new String[] {"application/json", "text/*", "application/octet-stream"}));
         root.findViewById(R.id.backup_share).setOnClickListener(v -> activity.background(
@@ -373,6 +391,25 @@ final class SettingsPage {
         }, v -> activity.message("Backup saved."));
     }
 
+    /** With a storage folder chosen, backups go straight into its backup folder, one file per backup. */
+    private void saveBackupToFolder() {
+        activity.background(() -> {
+            String text = (String) Native.request("export");
+            File dir = new File(StorageLocation.active(activity), "backup");
+            if (!dir.isDirectory() && !dir.mkdirs()) {
+                throw new Native.Failure("Could not create the backup folder " + dir.getAbsolutePath());
+            }
+            String stamp = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(new Date());
+            File file = new File(dir, "git-mirror-backup-" + stamp + ".json");
+            try (OutputStream out = new java.io.FileOutputStream(file)) {
+                out.write(text.getBytes(StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                throw new Native.Failure("Could not save the backup: " + e.getMessage());
+            }
+            return file;
+        }, file -> activity.message("Backup saved to " + file.getAbsolutePath()));
+    }
+
     private void readBackup(Uri uri) {
         if (uri == null) {
             return;
@@ -385,7 +422,7 @@ final class SettingsPage {
 
     /** The log file and, when it has been rotated, the previous one: oldest first. */
     private List<File> logFiles() {
-        File dir = new File(activity.getFilesDir(), "Git-Mirror/logs");
+        File dir = new File(StorageLocation.active(activity), "logs");
         List<File> files = new ArrayList<>();
         for (String name : new String[] {"git-mirror.old.log", "git-mirror.log"}) {
             File f = new File(dir, name);

@@ -161,7 +161,9 @@ impl Store {
     fn conn(&self) -> Result<Connection> {
         let c = Connection::open(&self.path).with_context(|| format!("opening {}", self.path.display()))?;
         c.busy_timeout(Duration::from_secs(5))?;
-        c.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // WAL keeps a memory-mapped side file, which phone shared storage (where the user may put the data
+        // folder) does not handle reliably, so Android uses the plain rollback journal.
+        c.execute_batch(if cfg!(target_os = "android") { "PRAGMA journal_mode=DELETE;" } else { "PRAGMA journal_mode=WAL;" })?;
         Ok(c)
     }
 

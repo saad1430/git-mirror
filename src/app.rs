@@ -671,9 +671,8 @@ impl App {
                 ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
             });
             let fresh = matches!(&self.copied, Some((k, t)) if k == key && t.elapsed() < Duration::from_millis(1500));
-            let icon = RichText::new("\u{1F4CB}").size(15.0).color(if fresh { GREEN } else { ui.visuals().text_color() });
             let tip = if fresh { "Copied!".to_string() } else { format!("Copy {link}") };
-            if ui.add(egui::Button::new(icon).frame(false)).on_hover_text(tip).clicked() {
+            if copy_icon_button(ui, fresh).on_hover_text(tip).clicked() {
                 ui.ctx().copy_text(link);
                 self.copied = Some((key.to_string(), Instant::now()));
             }
@@ -1824,6 +1823,40 @@ fn paint_status(ui: &mut egui::Ui, ok: bool) {
 }
 
 /// A small icon-only button with a tooltip.
+/// A copy icon (two overlapping pages) drawn directly, so it looks the same on every system and does not
+/// depend on the emoji font. Turns into a green tick for a moment after a copy.
+fn copy_icon_button(ui: &mut egui::Ui, copied: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if resp.hovered() {
+            painter.rect_filled(rect, egui::CornerRadius::same(4), ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        let ink = if copied {
+            GREEN
+        } else if resp.hovered() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().text_color()
+        };
+        let stroke = egui::Stroke::new(1.5, ink);
+        let o = rect.min;
+        if copied {
+            let pts = [egui::pos2(o.x + 6.0, o.y + 12.5), egui::pos2(o.x + 10.5, o.y + 17.0), egui::pos2(o.x + 18.0, o.y + 7.5)];
+            painter.line_segment([pts[0], pts[1]], egui::Stroke::new(2.2, ink));
+            painter.line_segment([pts[1], pts[2]], egui::Stroke::new(2.2, ink));
+        } else {
+            let radius = egui::CornerRadius::same(2);
+            let back = egui::Rect::from_min_size(o + egui::vec2(8.0, 4.0), egui::vec2(10.0, 12.0));
+            let front = egui::Rect::from_min_size(o + egui::vec2(5.0, 8.0), egui::vec2(10.0, 12.0));
+            painter.rect_stroke(back, radius, stroke, egui::StrokeKind::Inside);
+            // The front page is filled so it hides the part of the back page behind it
+            painter.rect(front, radius, ui.visuals().panel_fill, stroke, egui::StrokeKind::Inside);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn icon_btn(ui: &mut egui::Ui, glyph: &str, tip: &str, enabled: bool) -> bool {
     ui.add_enabled(enabled, egui::Button::new(RichText::new(glyph).size(16.0)).min_size(egui::vec2(30.0, 26.0)))
         .on_hover_text(tip)
