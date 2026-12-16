@@ -6,11 +6,27 @@ use git2::{AutotagOption, Cred, FetchOptions, FetchPrune, PushOptions, RemoteCal
 use std::cell::Cell;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 
-/// Makes libgit2 accept cache folders owned by another user (a copied or portable data folder).
-pub fn init() {
-    unsafe {
-        git2::opts::set_verify_owner_validation(false).ok();
+/// Nothing to set up. libgit2's "dubious ownership" check stays on; see `open_cache`.
+pub fn init() {}
+
+/// Serializes the short window in which the ownership check is switched off (it is a process-wide setting).
+static OWNER_CHECK: Mutex<()> = Mutex::new(());
+
+/// Opens the local copy of a source repo. The cache folder is created by this program, but it can be owned by
+/// another user after the data folder was copied or made portable. Only in that case, and only while opening
+/// this folder, libgit2's ownership check is switched off.
+fn open_cache(path: &Path) -> Result<Repository> {
+    match Repository::open_bare(path) {
+        Err(e) if e.code() == git2::ErrorCode::Owner => {
+            let _guard = OWNER_CHECK.lock().unwrap_or_else(|p| p.into_inner());
+            unsafe { git2::opts::set_verify_owner_validation(false).ok() };
+            let repo = Repository::open_bare(path);
+            unsafe { git2::opts::set_verify_owner_validation(true).ok() };
+            Ok(repo?)
+        }
+        other => Ok(other?),
     }
 }
 
@@ -35,7 +51,7 @@ fn auth(cb: &mut RemoteCallbacks<'_>, token: Option<String>) {
 /// `token` is only for GitHub sources (it lets private repos the token can read be mirrored).
 pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Result<()> {
     let repo = if cache.join("HEAD").exists() {
-        Repository::open_bare(cache).context("opening the local copy of the source")?
+        open_cache(cache).context("opening the local copy of the source")?
     } else {
         fs::create_dir_all(cache)?;
         Repository::init_bare(cache).context("creating the local copy of the source")?
@@ -83,13 +99,15 @@ pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Resul
 
 /// Sends the default branch and all tags to the destination. Anything the server refuses is reported.
 pub fn push_destination(cache: &Path, dst_url: &str, token: &str, branch: &str) -> Result<()> {
-    let repo = Repository::open_bare(cache).context("opening the local copy of the source")?;
+    let repo = open_cache(cache).context("opening the local copy of the source")?;
     if repo.find_reference(&format!("refs/heads/{branch}")).is_err() {
         bail!("the source has no branch called \"{branch}\"");
     }
+    // The branch is never forced, so different history at the destination is refused instead of overwritten.
+    // Tags are forced: the source is the truth, and a tag moved upstream must move here too, not fail the sync.
     let mut specs = vec![format!("refs/heads/{branch}:refs/heads/{branch}")];
     for tag in repo.tag_names(None)?.iter().flatten() {
-        specs.push(format!("refs/tags/{tag}:refs/tags/{tag}"));
+        specs.push(format!("+refs/tags/{tag}:refs/tags/{tag}"));
     }
     let mut remote = repo.remote_anonymous(dst_url)?;
 
@@ -252,6 +270,30 @@ mod tests {
         fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
         let err = push_destination(&cache, base.join("nowhere").to_str().unwrap(), "t", "does-not-exist").unwrap_err();
         assert!(format!("{err}").contains("no branch"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_tag_moved_upstream_is_moved_at_the_destination_too() {
+        let base = temp("movedtag");
+        let src = base.join("src");
+        let dst = base.join("dst.git");
+        let cache = base.join("cache.git");
+        let repo = Repository::init(&src).unwrap();
+        let first = commit(&repo, "a.txt", "one", "first");
+        let second = commit(&repo, "a.txt", "two", "second");
+        let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.tag_lightweight("v1", &repo.find_object(second, None).unwrap(), false).unwrap();
+        Repository::init_bare(&dst).unwrap();
+        fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
+        push_destination(&cache, dst.to_str().unwrap(), "unused", &branch).unwrap();
+
+        // the tag is moved back to an older commit upstream: not a fast-forward, so a plain push would be refused
+        repo.tag_lightweight("v1", &repo.find_object(first, None).unwrap(), true).unwrap();
+        fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
+        push_destination(&cache, dst.to_str().unwrap(), "unused", &branch).unwrap();
+        let out = Repository::open_bare(&dst).unwrap();
+        assert_eq!(out.find_reference("refs/tags/v1").unwrap().target(), Some(first));
         let _ = fs::remove_dir_all(&base);
     }
 }

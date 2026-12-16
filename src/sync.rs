@@ -141,6 +141,12 @@ pub(crate) struct Asset {
     state: String,
     #[serde(default)]
     content_type: Option<String>,
+    /// GitHub's content hash ("sha256:..."), when the API gives one.
+    #[serde(default)]
+    digest: Option<String>,
+    /// When this asset object was created. A replaced asset is a new object, so this changes with it.
+    #[serde(default)]
+    created_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -164,8 +170,36 @@ struct Release {
     assets: Vec<Asset>,
 }
 
+/// What identifies one version of an asset: its size, plus its hash or creation time when the source gives one,
+/// so a file replaced upstream by another of the same name and size is noticed. With neither available this is
+/// just the size, which is what older versions stored.
+fn fingerprint(a: &Asset) -> u64 {
+    let stamp = a
+        .digest
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .or(a.created_at.as_deref().filter(|c| !c.is_empty()));
+    let Some(stamp) = stamp else { return a.size };
+    // FNV-1a: stable across Rust versions, unlike DefaultHasher, because the value is stored in the database
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in a.size.to_le_bytes().iter().chain(std::iter::once(&0u8)).chain(stamp.as_bytes()) {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 fn signature(rel: &Release) -> Signature {
-    rel.assets.iter().map(|a| (a.name.clone(), a.size)).collect()
+    rel.assets.iter().map(|a| (a.name.clone(), fingerprint(a))).collect()
+}
+
+/// True when an asset that was mirrored earlier has since been replaced upstream. Entries stored by older versions
+/// hold only the size: when that still matches, the asset counts as unchanged and is simply re-recorded.
+fn replaced_upstream(prev: Option<&Signature>, a: &Asset) -> bool {
+    match prev.and_then(|p| p.get(&a.name)) {
+        Some(&old) => old != fingerprint(a) && old != a.size,
+        None => false,
+    }
 }
 
 struct State {
@@ -220,11 +254,22 @@ impl Ctx {
     }
 }
 
-/// Makes a release tag or asset name safe to use as a file or folder name.
+/// Makes a release tag or asset name safe to use as a file or folder name, on every system (kept files may be
+/// copied between them): no path separators or characters Windows forbids, no trailing dots or spaces, and no
+/// reserved Windows device names such as `CON` or `NUL.txt`.
 fn safe_name(s: &str) -> String {
     let cleaned: String = s.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
-    let cleaned = cleaned.trim().trim_matches('.').to_string();
-    if cleaned.is_empty() { "_".into() } else { cleaned }
+    let cleaned = cleaned.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    let cleaned = cleaned.trim_end_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    if cleaned.is_empty() {
+        return "_".into();
+    }
+    let stem = cleaned.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if reserved { format!("_{cleaned}") } else { cleaned }
 }
 
 fn fmt_size(n: u64) -> String {
@@ -444,7 +489,7 @@ fn upload(ctx: &Ctx, rel_id: u64, upload_url: &str, a: &Asset, path: &Path) -> R
     Ok(())
 }
 
-fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path) -> Result<()> {
+fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path, prev: Option<&Signature>) -> Result<()> {
     let dst = &ctx.dst;
     let tag = &rel.tag_name;
     let kind = if rel.prerelease { "pre-release" } else { "stable" };
@@ -492,7 +537,16 @@ fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path) -> Result<()> {
     };
 
     for a in &rel.assets {
-        if new.assets.iter().any(|h| h.name == a.name && h.state == "uploaded") {
+        let replaced = replaced_upstream(prev, a);
+        if replaced {
+            logln!("  {} was replaced on the source, updating it...", a.name);
+            for old in new.assets.iter().filter(|h| h.name == a.name) {
+                with_retry(|| {
+                    ctx.req("DELETE", &old.url).timeout(Duration::from_secs(60)).call()?;
+                    Ok(())
+                })?;
+            }
+        } else if new.assets.iter().any(|h| h.name == a.name && h.state == "uploaded") {
             logln!("  skip {} (already uploaded)", a.name);
             continue;
         }
@@ -501,7 +555,7 @@ fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path) -> Result<()> {
             None => workdir.join(safe_name(&a.name)),
         };
         let on_disk = fs::metadata(&path).map(|m| m.len() == a.size && a.size > 0).unwrap_or(false);
-        if keep_dir.is_some() && on_disk {
+        if keep_dir.is_some() && on_disk && !replaced {
             logln!("  using the copy already on this PC: {}", a.name);
         } else {
             with_retry(|| download(ctx, a, &path))?;
@@ -545,7 +599,7 @@ fn run_cycle(ctx: &Ctx, state: &mut State) -> Result<()> {
         }
         emit(Event::Status { dst: ctx.dst.clone(), text: format!("Syncing release {}/{}", i + 1, pending.len()) });
         logln!("\n--- {}/{} ---", i + 1, pending.len());
-        copy_release(ctx, rel, &workdir)?;
+        copy_release(ctx, rel, &workdir, state.done.get(&rel.tag_name))?;
         state.done.insert(rel.tag_name.clone(), signature(rel));
         ctx.store.mark_done(&ctx.dst, &rel.tag_name, &signature(rel))?; // remembered only after the release fully finished
     }
@@ -910,5 +964,59 @@ mod tests {
         let a: Asset =
             serde_json::from_str(r#"{"id":1,"name":"f.zip","size":5,"browser_download_url":"https://h/f.zip","uuid":"x"}"#).unwrap();
         assert_eq!(a.browser_download_url, "https://h/f.zip");
+    }
+
+    fn asset(name: &str, size: u64, digest: Option<&str>, created: Option<&str>) -> Asset {
+        Asset {
+            name: name.into(),
+            size,
+            url: String::new(),
+            browser_download_url: String::new(),
+            state: String::new(),
+            content_type: None,
+            digest: digest.map(Into::into),
+            created_at: created.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn same_name_and_size_but_new_content_is_noticed() {
+        let before = asset("app.zip", 100, Some("sha256:aaa"), Some("2026-01-01T00:00:00Z"));
+        let after = asset("app.zip", 100, Some("sha256:bbb"), Some("2026-01-02T00:00:00Z"));
+        let prev: Signature = [(before.name.clone(), fingerprint(&before))].into();
+        assert!(replaced_upstream(Some(&prev), &after));
+        assert!(!replaced_upstream(Some(&prev), &before));
+        // Forgejo gives no digest: the creation time tells replaced files apart
+        let a = asset("f", 5, None, Some("2026-01-01T00:00:00Z"));
+        let b = asset("f", 5, None, Some("2026-02-01T00:00:00Z"));
+        let prev: Signature = [("f".to_string(), fingerprint(&a))].into();
+        assert!(replaced_upstream(Some(&prev), &b));
+    }
+
+    #[test]
+    fn entries_from_older_versions_do_not_trigger_re_uploads() {
+        let a = asset("app.zip", 100, Some("sha256:aaa"), None);
+        let legacy: Signature = [("app.zip".to_string(), 100u64)].into(); // older versions stored only the size
+        assert!(!replaced_upstream(Some(&legacy), &a));
+        // ...but a different size still counts as a change
+        let smaller: Signature = [("app.zip".to_string(), 90u64)].into();
+        assert!(replaced_upstream(Some(&smaller), &a));
+        assert!(!replaced_upstream(None, &a));
+        // no hash and no timestamp: the fingerprint is the plain size, as before
+        assert_eq!(fingerprint(&asset("x", 7, None, None)), 7);
+    }
+
+    #[test]
+    fn file_names_are_safe_everywhere() {
+        assert_eq!(safe_name("v1.0/rc:1"), "v1.0_rc_1");
+        assert_eq!(safe_name("..\\..\\evil"), "_.._evil");
+        assert_eq!(safe_name("CON"), "_CON");
+        assert_eq!(safe_name("nul.txt"), "_nul.txt");
+        assert_eq!(safe_name("com1.log"), "_com1.log");
+        assert_eq!(safe_name("COM0"), "COM0");
+        assert_eq!(safe_name("console.log"), "console.log");
+        assert_eq!(safe_name("name. ."), "name");
+        assert_eq!(safe_name("..."), "_");
+        assert_eq!(safe_name(""), "_");
     }
 }
