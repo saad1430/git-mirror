@@ -9,7 +9,8 @@ def appVersionName = (project.findProperty('versionName') ?: '0.0.0').toString()
 
 android {
     namespace 'com.saad1430.gitmirror'
-    compileSdk 35
+    // androidx.core 1.20 compiles against API 37. The SDK platform package is android-37.0.
+    compileSdk 37
 
     defaultConfig {
         applicationId 'com.saad1430.gitmirror'
@@ -45,18 +46,25 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    lint {
+        // targetSdk stays at 34 so the window layout stays classic. AGP 9's release
+        // lint otherwise reports that target as expired for Play.
+        disable.add('ExpiredTargetSdkVersion')
+        disable.add('OldTargetApi')
+    }
 }
 
 dependencies {
-    // Kotlin 1.8 folded jdk7/jdk8 into kotlin-stdlib. An older jdk7/jdk8 jar
-    // still on the classpath duplicates those classes.
+    // AGP 9.5 brings Kotlin 2.2.10. These artifacts are empty redirects onto
+    // kotlin-stdlib; an older copy still on the classpath duplicates those classes.
     constraints {
-        implementation 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22'
-        implementation 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22'
+        implementation 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:2.2.10'
+        implementation 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.2.10'
     }
-    implementation 'androidx.appcompat:appcompat:1.7.0'
-    implementation 'androidx.core:core:1.13.1'
-    implementation 'com.google.android.material:material:1.12.0'
-    implementation 'androidx.recyclerview:recyclerview:1.3.2'
-    implementation 'androidx.coordinatorlayout:coordinatorlayout:1.2.0'
+    implementation 'androidx.appcompat:appcompat:1.8.0'
+    implementation 'androidx.core:core:1.20.0'
+    implementation 'com.google.android.material:material:1.14.0'
+    implementation 'androidx.recyclerview:recyclerview:1.4.0'
+    implementation 'androidx.coordinatorlayout:coordinatorlayout:1.4.0'
 }

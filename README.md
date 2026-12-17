@@ -117,7 +117,7 @@ Flow** ticked (no client secret is used). It is set in `src/account.rs`, or at b
 
 ### Build the Android app yourself
 
-You need the Android SDK and NDK (Android Studio installs both), Java 17, and Gradle 8.14.9.
+You need the Android SDK and NDK (Android Studio installs both), Java 17, and Gradle 9.9.4.
 
 ```sh
 rustup target add aarch64-linux-android

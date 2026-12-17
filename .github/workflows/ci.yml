@@ -18,8 +18,8 @@ env:
   CARGO_TERM_COLOR: always
   # Versions used for the Android build
   NDK_VERSION: "27.2.12479018"
-  ANDROID_PLATFORM: "35"
-  BUILD_TOOLS: "35.0.0"
+  ANDROID_PLATFORM: "37.0"
+  BUILD_TOOLS: "36.0.0"
 
 jobs:
   # ------------------------------------------------------------------ desktop
@@ -155,7 +155,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
-          gradle-version: "8.14.9"
+          gradle-version: "9.9.4"
 
       - name: Build the app
         run: |
