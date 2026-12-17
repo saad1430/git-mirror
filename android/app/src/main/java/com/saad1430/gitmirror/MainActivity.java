@@ -208,10 +208,19 @@ public class MainActivity extends AppCompatActivity {
         polling = true;
         main.removeCallbacks(poll);
         main.post(poll);
-        if (pendingInstallVersion != null && Build.VERSION.SDK_INT >= 26 && getPackageManager().canRequestPackageInstalls()) {
+        if (pendingInstallVersion != null && ApkUpdater.canInstall(this)) {
             String version = pendingInstallVersion;
+            String url = pendingInstallUrl;
             pendingInstallVersion = null;
-            installUpdate(version);
+            pendingInstallUrl = null;
+            if (url != null) {
+                autoInstallVersion = version;
+                ApkUpdater.download(this, version, url);
+                message("Downloading Git Mirror " + version + "…");
+                refresh();
+            } else {
+                installUpdate(version);
+            }
         }
     }
 
@@ -702,8 +711,9 @@ public class MainActivity extends AppCompatActivity {
 
     /** Set when the user taps Update: once the download is done the install prompt opens by itself. */
     private String autoInstallVersion;
-    /** Set while the user is in Android's "allow installs" screen; the install continues when they come back. */
+    /** Set while the user is in Android's "allow installs" screen; the download starts when they come back. */
     private String pendingInstallVersion;
+    private String pendingInstallUrl;
 
     /**
      * The update button. Downloads the APK inside the app, or, when it was downloaded before and the user
@@ -727,6 +737,10 @@ public class MainActivity extends AppCompatActivity {
                 installUpdate(version);
                 return;
             default:
+                if (!ApkUpdater.canInstall(this)) {
+                    askInstallPermission(version, url);
+                    return;
+                }
                 autoInstallVersion = version;
                 ApkUpdater.download(this, version, url);
                 message("Downloading Git Mirror " + version + "…");
@@ -738,6 +752,11 @@ public class MainActivity extends AppCompatActivity {
     private void followUpdateDownload(JSONObject s) {
         JSONObject update = s.optJSONObject("update");
         String version = update == null ? null : optString(update, "version");
+        if (version != null && ApkUpdater.takeInstallPrompt(version)) {
+            autoInstallVersion = null;
+            message("Confirm the update on the screen Android just opened. Your mirrors, settings and sign-in are kept.");
+            return;
+        }
         if (autoInstallVersion == null || version == null || !version.equals(autoInstallVersion)) {
             return;
         }
@@ -754,30 +773,15 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** Opens Android's installer for the downloaded file. */
+    /** Opens Android's installer for a file saved by an older build. */
     void installUpdate(String version) {
         java.io.File apk = ApkUpdater.readyFile(this, version);
         if (apk == null) {
             message("The downloaded file is gone. Tap Update to download it again.");
             return;
         }
-        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            pendingInstallVersion = version;
-            new MaterialAlertDialogBuilder(this)
-                    .setTitle("Allow installing updates")
-                    .setMessage("Android needs your permission before Git Mirror can install its own updates. On the next screen "
-                            + "allow it for Git Mirror, then come back; the install continues from there. The downloaded file is kept.")
-                    .setPositiveButton("Open settings", (d, w) -> {
-                        try {
-                            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                    Uri.parse("package:" + getPackageName())));
-                        } catch (ActivityNotFoundException e) {
-                            pendingInstallVersion = null;
-                            message("Allow Git Mirror to install unknown apps in system settings, then tap Install again.");
-                        }
-                    })
-                    .setNegativeButton("Not now", (d, w) -> pendingInstallVersion = null)
-                    .show();
+        if (!ApkUpdater.canInstall(this)) {
+            askInstallPermission(version, null);
             return;
         }
         Uri uri = androidx.core.content.FileProvider.getUriForFile(this, getPackageName() + ".files", apk);
@@ -793,6 +797,29 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void askInstallPermission(String version, String url) {
+        pendingInstallVersion = version;
+        pendingInstallUrl = url;
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Allow installing updates")
+                .setMessage("Android needs your permission before Git Mirror can install its own updates. On the next screen "
+                        + "allow it for Git Mirror, then come back; the update continues from there.")
+                .setPositiveButton("Open settings", (d, w) -> {
+                    try {
+                        ApkUpdater.openInstallPermissionSettings(this);
+                    } catch (ActivityNotFoundException e) {
+                        pendingInstallVersion = null;
+                        pendingInstallUrl = null;
+                        message("Allow Git Mirror to install unknown apps in system settings, then tap Install again.");
+                    }
+                })
+                .setNegativeButton("Not now", (d, w) -> {
+                    pendingInstallVersion = null;
+                    pendingInstallUrl = null;
+                })
+                .show();
+    }
+
     boolean isUpdateDismissed(String version) {
         return version.equals(getSharedPreferences("ui", MODE_PRIVATE).getString("update_dismissed", null));
     }
@@ -801,6 +828,7 @@ public class MainActivity extends AppCompatActivity {
     void dismissUpdate(String version) {
         autoInstallVersion = null;
         pendingInstallVersion = null;
+        pendingInstallUrl = null;
         ApkUpdater.discard(this);
         getSharedPreferences("ui", MODE_PRIVATE).edit().putString("update_dismissed", version).apply();
     }

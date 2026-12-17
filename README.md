@@ -141,7 +141,7 @@ On macOS and Linux:
 ```sh
 export ANDROID_NDK_HOME=/path/to/sdk/ndk/27.2.12479018
 cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release -p git-mirror-android
-gradle -p android assembleRelease -PversionName=0.8.0 -PversionCode=1
+gradle -p android assembleRelease -PversionName=0.8.1 -PversionCode=1
 ```
 
 On Windows PowerShell:
@@ -149,7 +149,7 @@ On Windows PowerShell:
 ```powershell
 $env:ANDROID_NDK_HOME = "C:\path\to\sdk\ndk\27.2.12479018"
 cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release -p git-mirror-android
-gradle -p android assembleRelease -PversionName=0.8.0 -PversionCode=1
+gradle -p android assembleRelease -PversionName=0.8.1 -PversionCode=1
 ```
 
 `-PversionName` should match `version` in `Cargo.toml`. The APK is written to
@@ -178,7 +178,7 @@ export ANDROID_KEY_PASSWORD="the key password"
 export ANDROID_NDK_HOME=/path/to/sdk/ndk/27.2.12479018
 
 cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release -p git-mirror-android
-gradle -p android assembleRelease -PversionName=0.8.0 -PversionCode=1
+gradle -p android assembleRelease -PversionName=0.8.1 -PversionCode=1
 ```
 
 On Windows PowerShell, set the same names before those two build commands:

@@ -58,6 +58,10 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <receiver
+            android:name=".InstallResultReceiver"
+            android:exported="false" />
+
         <service
             android:name=".MirrorService"
             android:exported="false"

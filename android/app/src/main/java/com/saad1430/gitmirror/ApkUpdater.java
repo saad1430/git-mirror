@@ -1,31 +1,46 @@
 package com.saad1430.gitmirror;
 
+import android.app.Activity;
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
 
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.security.MessageDigest;
 import java.util.Arrays;
 
 /**
- * Downloads the APK of a newer version inside the app and remembers it, so the update button can offer
- * "Install" again later without downloading the file a second time. The state lives in statics and
- * preferences, so it survives the screen being recreated and the app being closed.
- *
- * Life cycle of one version: AVAILABLE -> DOWNLOADING -> READY (-> installed, file removed on next start)
- * with FAILED as a side branch (retry) and "dismiss" removing the file and hiding the button.
+ * Downloads a release APK straight into a PackageInstaller session and verifies its SHA-256.
+ * The screens still ask {@link #state} for progress. A file left by an older build can still be
+ * installed from the cache; a new download is not kept, because the session hands it to Android.
  */
-final class ApkUpdater {
+public final class ApkUpdater {
+
+    public interface Listener {
+        /** total may be -1 when the server sends no length. */
+        void onProgress(long done, long total);
+        /** Session committed; Android's install confirmation is next. */
+        void onInstallPrompted();
+        void onError(String message);
+    }
+
     enum State { AVAILABLE, DOWNLOADING, READY, FAILED }
 
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final String PREFS = "updater";
     private static final String KEY_VERSION = "ready_version";
     private static final String KEY_PATH = "ready_path";
@@ -35,23 +50,180 @@ final class ApkUpdater {
     private static boolean downloading;
     private static boolean cancelled;
     private static String downloadingVersion;
-    private static long done;
-    private static long total = -1;
+    private static long doneBytes;
+    private static long totalBytes = -1;
     private static String failedVersion;
     private static String failure;
+    private static String promptedVersion;
 
     private ApkUpdater() {}
 
-    private static SharedPreferences prefs(Context c) {
-        return c.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    public static boolean canInstall(Context c) {
+        return Build.VERSION.SDK_INT < 26 || c.getPackageManager().canRequestPackageInstalls();
     }
 
-    /** Cache folder; covered by the FileProvider paths so the installer can read the file. */
-    private static File dir(Context c) {
-        return new File(c.getApplicationContext().getCacheDir(), "updates");
+    /** Call when canInstall() is false; re-check in onResume() when the user returns. */
+    public static void openInstallPermissionSettings(Activity a) {
+        a.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + a.getPackageName())));
     }
 
-    // ---------- state ----------
+    /**
+     * @param size           expected APK size in bytes, or &lt;= 0 if unknown
+     * @param expectedSha256 hex digest from SHA256SUMS.txt, or null to skip the check
+     */
+    public static void downloadAndInstall(Context ctx, String apkUrl, long size,
+                                          String expectedSha256, Listener l) {
+        final Context app = ctx.getApplicationContext();
+        new Thread(() -> {
+            PackageInstallerSession sessionHolder = new PackageInstallerSession();
+            HttpURLConnection conn = null;
+            File copy = null;
+            try {
+                android.content.pm.PackageInstaller installer = app.getPackageManager().getPackageInstaller();
+                android.content.pm.PackageInstaller.SessionParams params =
+                        new android.content.pm.PackageInstaller.SessionParams(
+                                android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                if (size > 0) {
+                    params.setSize(size);
+                }
+                int sessionId = installer.createSession(params);
+                android.content.pm.PackageInstaller.Session session = installer.openSession(sessionId);
+                sessionHolder.session = session;
+
+                conn = (HttpURLConnection) new URL(apkUrl).openConnection();
+                conn.setConnectTimeout(15_000);
+                conn.setReadTimeout(30_000);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestProperty("User-Agent", "Git-Mirror-Updater");
+                conn.connect();
+                if (conn.getResponseCode() != 200) {
+                    throw new Exception("Download failed: HTTP " + conn.getResponseCode());
+                }
+                final long total = conn.getContentLengthLong();
+                MessageDigest sha = MessageDigest.getInstance("SHA-256");
+                copy = File.createTempFile("update", ".apk", app.getCacheDir());
+
+                try (InputStream in = conn.getInputStream();
+                     OutputStream out = session.openWrite("base.apk", 0, total > 0 ? total : -1);
+                     FileOutputStream check = new FileOutputStream(copy)) {
+                    byte[] buf = new byte[64 * 1024];
+                    long transferred = 0, lastReport = 0;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (isCancelled()) {
+                            throw new Exception("cancelled");
+                        }
+                        out.write(buf, 0, n);
+                        check.write(buf, 0, n);
+                        sha.update(buf, 0, n);
+                        transferred += n;
+                        if (transferred - lastReport > 256 * 1024 || transferred == total) {
+                            lastReport = transferred;
+                            final long reported = transferred;
+                            MAIN.post(() -> l.onProgress(reported, total));
+                        }
+                    }
+                    session.fsync(out);
+                }
+
+                String actual = toHex(sha.digest());
+                if (expectedSha256 != null && !expectedSha256.equalsIgnoreCase(actual)) {
+                    throw new Exception("Checksum mismatch, update aborted");
+                }
+                String problem = verify(app, copy);
+                if (problem != null) {
+                    throw new Exception(problem);
+                }
+
+                Intent cb = new Intent(app, InstallResultReceiver.class).setPackage(app.getPackageName());
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                        | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+                PendingIntent pi = PendingIntent.getBroadcast(app, sessionId, cb, flags);
+
+                session.commit(pi.getIntentSender());
+                session.close();
+                sessionHolder.session = null;
+                MAIN.post(l::onInstallPrompted);
+            } catch (Exception e) {
+                if (sessionHolder.session != null) {
+                    try {
+                        sessionHolder.session.abandon();
+                    } catch (Exception ignored) {
+                    }
+                }
+                final String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+                MAIN.post(() -> l.onError(msg));
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+                if (copy != null) {
+                    copy.delete();
+                }
+            }
+        }, "apk-updater").start();
+    }
+
+    /** Starts a download the screens can follow through {@link #state}. */
+    static void download(Context context, String version, String url) {
+        Context app = context.getApplicationContext();
+        synchronized (LOCK) {
+            if (downloading) {
+                return;
+            }
+            downloading = true;
+            cancelled = false;
+            downloadingVersion = version;
+            failure = null;
+            failedVersion = null;
+            promptedVersion = null;
+            doneBytes = 0;
+            totalBytes = -1;
+        }
+        forget(app);
+        downloadAndInstall(app, url, 0, null, new Listener() {
+            @Override
+            public void onProgress(long done, long total) {
+                synchronized (LOCK) {
+                    doneBytes = done;
+                    totalBytes = total;
+                }
+            }
+
+            @Override
+            public void onInstallPrompted() {
+                synchronized (LOCK) {
+                    downloading = false;
+                    promptedVersion = version;
+                }
+            }
+
+            @Override
+            public void onError(String message) {
+                synchronized (LOCK) {
+                    downloading = false;
+                    if (!"cancelled".equals(message)) {
+                        failure = message == null || message.isEmpty()
+                                ? "The download failed. Check your connection and try again."
+                                : message;
+                        failedVersion = version;
+                    }
+                }
+            }
+        });
+    }
+
+    /** True once, when this version's installer screen has just been opened. */
+    static boolean takeInstallPrompt(String version) {
+        synchronized (LOCK) {
+            if (version != null && version.equals(promptedVersion)) {
+                promptedVersion = null;
+                return true;
+            }
+            return false;
+        }
+    }
 
     static State state(Context c, String version) {
         synchronized (LOCK) {
@@ -73,19 +245,19 @@ final class ApkUpdater {
     /** 0-100, or -1 while the size is not known yet. */
     static int percent() {
         synchronized (LOCK) {
-            return total > 0 ? (int) Math.min(100, done * 100 / total) : -1;
+            return totalBytes > 0 ? (int) Math.min(100, doneBytes * 100 / totalBytes) : -1;
         }
     }
 
     static long downloadedBytes() {
         synchronized (LOCK) {
-            return done;
+            return doneBytes;
         }
     }
 
     static long totalBytes() {
         synchronized (LOCK) {
-            return total;
+            return totalBytes;
         }
     }
 
@@ -95,7 +267,7 @@ final class ApkUpdater {
         }
     }
 
-    /** The downloaded file for this version, or null when there is none or it no longer looks intact. */
+    /** A file saved by an older build, or null. New downloads are not kept here. */
     static File readyFile(Context c, String version) {
         SharedPreferences p = prefs(c);
         if (!version.equals(p.getString(KEY_VERSION, null))) {
@@ -109,96 +281,64 @@ final class ApkUpdater {
         return f;
     }
 
-    // ---------- download ----------
+    static void discard(Context c) {
+        synchronized (LOCK) {
+            cancelled = true;
+            failure = null;
+            failedVersion = null;
+            promptedVersion = null;
+        }
+        forget(c);
+    }
 
-    static void download(Context context, String version, String url) {
-        Context app = context.getApplicationContext();
+    /** At start-up: a file that is no longer newer than the installed app goes away. */
+    static void cleanup(Context c) {
         synchronized (LOCK) {
             if (downloading) {
                 return;
             }
-            downloading = true;
-            cancelled = false;
-            downloadingVersion = version;
-            failure = null;
-            failedVersion = null;
-            done = 0;
-            total = -1;
         }
-        new Thread(() -> run(app, version, url), "git-mirror-update-download").start();
+        String path = prefs(c).getString(KEY_PATH, null);
+        if (path == null) {
+            return;
+        }
+        File f = new File(path);
+        boolean stale = !f.isFile();
+        if (!stale) {
+            try {
+                PackageManager pm = c.getPackageManager();
+                PackageInfo archive = pm.getPackageArchiveInfo(path, 0);
+                PackageInfo mine = pm.getPackageInfo(c.getPackageName(), 0);
+                stale = archive == null || versionCode(archive) <= versionCode(mine);
+            } catch (PackageManager.NameNotFoundException e) {
+                stale = false;
+            }
+        }
+        if (stale) {
+            forget(c);
+        }
     }
 
-    static void cancel() {
+    private static boolean isCancelled() {
         synchronized (LOCK) {
-            cancelled = true;
+            return cancelled;
         }
     }
 
-    private static void run(Context app, String version, String url) {
-        String error = null;
-        File dir = dir(app);
-        File part = new File(dir, "update.apk.part");
-        try {
-            forget(app); // an older download is of no use any more
-            if (!dir.isDirectory() && !dir.mkdirs()) {
-                throw new IOException("Could not create a folder for the download.");
-            }
-            HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
-            con.setConnectTimeout(30_000);
-            con.setReadTimeout(30_000);
-            con.setInstanceFollowRedirects(true); // GitHub hands the file over from another host
-            con.setRequestProperty("User-Agent", "Git-Mirror-Android");
-            int code = con.getResponseCode();
-            if (code / 100 != 2) {
-                throw new IOException("The download server answered with error " + code + ".");
-            }
-            long length = con.getContentLengthLong();
-            synchronized (LOCK) {
-                total = length;
-            }
-            try (InputStream in = con.getInputStream(); FileOutputStream out = new FileOutputStream(part)) {
-                byte[] buf = new byte[64 * 1024];
-                for (int n; (n = in.read(buf)) > 0; ) {
-                    synchronized (LOCK) {
-                        if (cancelled) {
-                            throw new IOException("cancelled");
-                        }
-                        done += n;
-                    }
-                    out.write(buf, 0, n);
-                }
-            }
-            if (length > 0 && part.length() != length) {
-                throw new IOException("The download was cut short. Please try again.");
-            }
-            String problem = verify(app, part);
-            if (problem != null) {
-                throw new IOException(problem);
-            }
-            File apk = new File(dir, "update-" + version.replaceAll("[^A-Za-z0-9._-]", "_") + ".apk");
-            apk.delete();
-            if (!part.renameTo(apk)) {
-                throw new IOException("Could not save the downloaded file.");
-            }
-            prefs(app).edit().putString(KEY_VERSION, version).putString(KEY_PATH, apk.getAbsolutePath())
-                    .putLong(KEY_SIZE, apk.length()).apply();
-        } catch (IOException | RuntimeException e) {
-            part.delete();
-            boolean wasCancelled;
-            synchronized (LOCK) {
-                wasCancelled = cancelled;
-            }
-            error = wasCancelled ? null : String.valueOf(e.getMessage());
-            if (!wasCancelled && (error == null || error.equals("null"))) {
-                error = "The download failed. Check your connection and try again.";
-            }
-        } finally {
-            synchronized (LOCK) {
-                downloading = false;
-                if (error != null) {
-                    failure = error;
-                    failedVersion = version;
-                }
+    private static SharedPreferences prefs(Context c) {
+        return c.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    private static File dir(Context c) {
+        return new File(c.getApplicationContext().getCacheDir(), "updates");
+    }
+
+    private static void forget(Context c) {
+        prefs(c).edit().clear().apply();
+        File[] files = dir(c).listFiles();
+        if (files != null) {
+            for (File f : files) {
+                f.delete();
             }
         }
     }
@@ -244,54 +384,16 @@ final class ApkUpdater {
         return info.signatures;
     }
 
-    // ---------- clean-up ----------
-
-    /** Deletes the downloaded file and forgets it. */
-    static void forget(Context c) {
-        prefs(c).edit().clear().apply();
-        File[] files = dir(c).listFiles();
-        if (files != null) {
-            for (File f : files) {
-                f.delete();
-            }
+    private static String toHex(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte x : b) {
+            sb.append(String.format("%02x", x));
         }
+        return sb.toString();
     }
 
-    /** Dismissing: stop a running download, delete the file and clear a failure. */
-    static void discard(Context c) {
-        cancel();
-        synchronized (LOCK) {
-            failure = null;
-            failedVersion = null;
-        }
-        forget(c);
-    }
-
-    /** At start-up: a file that is no longer newer than the installed app (the update was installed) goes away. */
-    static void cleanup(Context c) {
-        synchronized (LOCK) {
-            if (downloading) {
-                return;
-            }
-        }
-        String path = prefs(c).getString(KEY_PATH, null);
-        if (path == null) {
-            return;
-        }
-        File f = new File(path);
-        boolean stale = !f.isFile();
-        if (!stale) {
-            try {
-                PackageManager pm = c.getPackageManager();
-                PackageInfo archive = pm.getPackageArchiveInfo(path, 0);
-                PackageInfo mine = pm.getPackageInfo(c.getPackageName(), 0);
-                stale = archive == null || versionCode(archive) <= versionCode(mine);
-            } catch (PackageManager.NameNotFoundException e) {
-                stale = false;
-            }
-        }
-        if (stale) {
-            forget(c);
-        }
+    /** Holds the session so a failure can abandon it after the try-with-resources block. */
+    private static final class PackageInstallerSession {
+        android.content.pm.PackageInstaller.Session session;
     }
 }
