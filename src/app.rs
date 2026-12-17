@@ -3,13 +3,13 @@ use crate::account::{self, DeviceCode, TOKEN_PAGE};
 use crate::config::{forget_token, initial_token, parse_src, save_token, validate_dst, Mirror, CRED_STORE_NAME, HAS_CRED_STORE};
 use crate::stats::{self, fmt_bytes, Snapshot};
 use crate::store::{parse_backup, Export, Run, Settings, Store, Totals, Usage};
-use crate::sync::{self, Cmd, Event};
+use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::update::{self, Release};
 use crate::{metered, platform, tray};
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -53,10 +53,13 @@ enum Change {
     Enabled(String, bool),
     KeepFiles(String, bool),
     Issues(String, bool),
+    /// Ticks or unticks a mirror while picking several to remove.
+    Select(String, bool),
 }
 
 struct PendingRemove {
-    dst: String,
+    /// What to remove (one or several mirrors, by destination), in list order.
+    dsts: Vec<String>,
     label: String,
     forget: bool,
 }
@@ -68,7 +71,7 @@ pub struct App {
     settings: Settings,
     applied_theme: Option<String>,
     token: Arc<Mutex<String>>,
-    cmd_tx: Sender<Cmd>,
+    cmd_tx: CmdSender,
     ev_rx: Receiver<Event>,
     note_tx: Sender<Note>,
     note_rx: Receiver<Note>,
@@ -95,6 +98,12 @@ pub struct App {
     new_issues: bool,
     show_add: bool,
     reorder: bool,
+    /// Picking several mirrors to remove together.
+    select_mode: bool,
+    selected: HashSet<String>,
+    /// Size of the local git cache, measured when the Settings tab first needs it and after every check.
+    cache_size: Option<u64>,
+    confirm_clear_cache: bool,
     metered: bool,
     pending_metered: Option<Cmd>,
     totals: Totals,
@@ -186,6 +195,10 @@ impl App {
             new_issues: false,
             show_add: false,
             reorder: false,
+            select_mode: false,
+            selected: HashSet::new(),
+            cache_size: None,
+            confirm_clear_cache: false,
             metered: sync::is_metered_now(),
             pending_metered: None,
             totals: Totals::default(),
@@ -303,7 +316,10 @@ impl App {
                 }
                 Event::Busy(b) => self.busy = b,
                 Event::Current(c) => self.current = c,
-                Event::RunFinished => self.refresh_stats(),
+                Event::RunFinished => {
+                    self.refresh_stats();
+                    self.cache_size = None;
+                }
                 Event::Metered(m) => self.metered = m,
                 Event::Progress { label, frac } => self.progress = Some((label, frac)),
                 Event::ProgressClear => self.progress = None,
@@ -627,6 +643,18 @@ impl App {
                         let label = if self.reorder { "Done" } else { "Change order" };
                         if ui.button(label).on_hover_text("Mirrors are checked from top to bottom. Turn this on to move them.").clicked() {
                             self.reorder = !self.reorder;
+                            if self.reorder {
+                                self.select_mode = false;
+                                self.selected.clear();
+                            }
+                        }
+                        let label = if self.select_mode { "Cancel" } else { "Select" };
+                        if ui.button(label).on_hover_text("Pick several mirrors to remove them together").clicked() {
+                            self.select_mode = !self.select_mode;
+                            self.selected.clear();
+                            if self.select_mode {
+                                self.reorder = false;
+                            }
                         }
                     }
                 });
@@ -636,6 +664,7 @@ impl App {
                     .weak(),
             );
             ui.add_space(6.0);
+            self.selection_bar(ui);
 
             if self.mirrors.is_empty() {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -652,6 +681,32 @@ impl App {
             self.add_section(ui);
             ui.add_space(10.0);
         });
+    }
+
+    /// Shown while picking several mirrors: select all or none, and remove what is ticked.
+    fn selection_bar(&mut self, ui: &mut egui::Ui) {
+        if !self.select_mode {
+            return;
+        }
+        // Mirrors that were removed elsewhere (for example by an import) can't stay ticked
+        let present: HashSet<String> = self.mirrors.iter().map(|m| m.dst.clone()).collect();
+        self.selected.retain(|d| present.contains(d));
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let all = !self.mirrors.is_empty() && self.selected.len() == self.mirrors.len();
+                if ui.button(if all { "Select none" } else { "Select all" }).clicked() {
+                    self.selected = if all { HashSet::new() } else { present };
+                }
+                let n = self.selected.len();
+                if ui.add_enabled(n > 0, egui::Button::new(format!("Remove selected ({n})"))).clicked() {
+                    let dsts: Vec<String> = self.mirrors.iter().filter(|m| self.selected.contains(&m.dst)).map(|m| m.dst.clone()).collect();
+                    self.pending_remove = Some(PendingRemove { label: String::new(), dsts, forget: false });
+                }
+                ui.label(RichText::new(if n == 0 { "Tick the mirrors to remove.".to_string() } else { format!("{n} selected") }).weak());
+            });
+        });
+        ui.add_space(6.0);
     }
 
     fn link_for(src: &str) -> String {
@@ -687,6 +742,8 @@ impl App {
         let token_ok = self.token_set();
         let busy = self.busy;
         let reorder = self.reorder;
+        let select = self.select_mode;
+        let selected = self.selected.clone();
         let current = self.current.clone();
 
         egui::ScrollArea::horizontal().show(ui, |ui| {
@@ -695,8 +752,11 @@ impl App {
                 .striped(true)
                 .resizable(true)
                 .vscroll(false)
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::initial(34.0).at_least(30.0).resizable(false));
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+            if select {
+                table = table.column(Column::exact(28.0));
+            }
+            table = table.column(Column::initial(34.0).at_least(30.0).resizable(false));
             if reorder {
                 table = table.column(Column::exact(76.0));
             }
@@ -709,6 +769,9 @@ impl App {
                 .column(Column::remainder().at_least(110.0).resizable(false).clip(true))
                 .column(Column::exact(80.0))
                 .header(26.0, |mut h| {
+                    if select {
+                        h.col(|_| {});
+                    }
                     h.col(|ui| {
                         ui.strong("On");
                     });
@@ -738,6 +801,14 @@ impl App {
                     body.rows(32.0, count, |mut row| {
                         let idx = row.index();
                         let m = &mirrors[idx];
+                        if select {
+                            row.col(|ui| {
+                                let mut picked = selected.contains(&m.dst);
+                                if ui.checkbox(&mut picked, "").on_hover_text("Pick this mirror").changed() {
+                                    change = Some(Change::Select(m.dst.clone(), picked));
+                                }
+                            });
+                        }
                         row.col(|ui| {
                             let mut on = m.enabled;
                             if ui.checkbox(&mut on, "").on_hover_text("Turn this mirror on or off").changed() {
@@ -788,7 +859,7 @@ impl App {
                                 change = Some(Change::CheckOne(m.dst.clone()));
                             }
                             if icon_btn(ui, "\u{1F5D1}", "Remove this mirror", true) {
-                                remove = Some(PendingRemove { dst: m.dst.clone(), label: format!("{} into {}", m.src, m.dst), forget: false });
+                                remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), forget: false });
                             }
                         });
                     });
@@ -808,12 +879,20 @@ impl App {
         let token_ok = self.token_set();
         let busy = self.busy;
         let reorder = self.reorder;
+        let select = self.select_mode;
+        let selected = self.selected.clone();
         let current = self.current.clone();
 
         for (idx, m) in mirrors.iter().enumerate() {
             egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    if select {
+                        let mut picked = selected.contains(&m.dst);
+                        if ui.checkbox(&mut picked, "Pick").on_hover_text("Pick this mirror to remove it with others").changed() {
+                            change = Some(Change::Select(m.dst.clone(), picked));
+                        }
+                    }
                     let mut on = m.enabled;
                     if ui.checkbox(&mut on, "").on_hover_text("Turn this mirror on or off").changed() {
                         change = Some(Change::Enabled(m.dst.clone(), on));
@@ -854,7 +933,7 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_btn(ui, "\u{1F5D1}", "Remove this mirror", true) {
-                            remove = Some(PendingRemove { dst: m.dst.clone(), label: format!("{} into {}", m.src, m.dst), forget: false });
+                            remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), forget: false });
                         }
                     });
                 });
@@ -874,6 +953,14 @@ impl App {
                 Change::Move(d, delta) => self.store.move_mirror(&d, delta),
                 Change::Enabled(d, v) => self.store.set_enabled(&d, v),
                 Change::KeepFiles(d, v) => self.store.set_keep_files(&d, v),
+                Change::Select(d, on) => {
+                    if on {
+                        self.selected.insert(d);
+                    } else {
+                        self.selected.remove(&d);
+                    }
+                    Ok(())
+                }
                 Change::Issues(d, v) => {
                     if v {
                         self.notice = "Issues and pull requests are copied slowly (at most 20 a minute and 300 an hour, comments included) so GitHub doesn't block your account. Big repos take several checks; each one carries on where the last stopped.".into();
@@ -1554,6 +1641,21 @@ impl App {
                 }
             });
             ui.label(RichText::new("Next to the program is handy for a USB stick or a portable setup. You will need to restart once after moving.").small().weak());
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            if self.cache_size.is_none() {
+                self.cache_size = Some(sync::cache_size(&self.data_dir));
+            }
+            ui.label(format!("Cache: {}", fmt_bytes(self.cache_size.unwrap_or(0))));
+            ui.label(RichText::new("Git-Mirror keeps a local copy of each source repository so a check only downloads what changed. Clearing it frees the space; every mirror downloads its code again on its next check.").small().weak());
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Clear cache"))
+                .on_disabled_hover_text("A check is running. Wait until it finishes or stop it first.")
+                .clicked()
+            {
+                self.confirm_clear_cache = true;
+            }
         });
     }
 
@@ -1650,9 +1752,22 @@ impl App {
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(p) = &mut self.pending_remove {
             let mut action = None;
-            egui::Window::new("Remove this mirror?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(&p.label);
-                ui.label("It is only taken off this list. The repo and its releases stay on GitHub.");
+            let many = p.dsts.len() > 1;
+            let title = if many { format!("Remove {} mirrors?", p.dsts.len()) } else { "Remove this mirror?".to_string() };
+            egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                if many {
+                    for d in p.dsts.iter().take(8) {
+                        ui.label(d);
+                    }
+                    if p.dsts.len() > 8 {
+                        ui.label(RichText::new(format!("and {} more", p.dsts.len() - 8)).weak());
+                    }
+                    ui.add_space(4.0);
+                    ui.label("They are only taken off this list. The repos and their releases stay on GitHub.");
+                } else {
+                    ui.label(&p.label);
+                    ui.label("It is only taken off this list. The repo and its releases stay on GitHub.");
+                }
                 ui.checkbox(&mut p.forget, "Also forget what was already copied (everything is checked again if you add it back)");
                 ui.horizontal(|ui| {
                     if ui.button("Remove").clicked() {
@@ -1664,16 +1779,47 @@ impl App {
                 });
             });
             if let Some(go) = action {
-                let (dst, forget) = (p.dst.clone(), p.forget);
+                let (dsts, forget) = (p.dsts.clone(), p.forget);
                 self.pending_remove = None;
                 if go {
-                    if let Err(e) = self.store.remove_mirror(&dst, forget) {
-                        self.notice = format!("{e:#}");
+                    match self.store.remove_mirrors(&dsts, forget) {
+                        Ok(n) => {
+                            if n > 1 {
+                                self.notice = format!("Removed {n} mirrors.");
+                            }
+                        }
+                        Err(e) => self.notice = format!("{e:#}"),
                     }
-                    self.status.remove(&dst);
+                    for d in &dsts {
+                        self.status.remove(d);
+                        self.selected.remove(d);
+                    }
+                    if self.selected.is_empty() {
+                        self.select_mode = false;
+                    }
                     self.reload();
                 }
             }
+        }
+
+        if self.confirm_clear_cache {
+            egui::Window::new("Clear the cache?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label("This deletes Git-Mirror's local copies of your source repositories.");
+                ui.label("Nothing is lost: every mirror downloads its code again on its next check, which uses some data and time.");
+                ui.horizontal(|ui| {
+                    if ui.button("Clear cache").clicked() {
+                        self.confirm_clear_cache = false;
+                        self.notice = match sync::clear_cache(&self.data_dir) {
+                            Ok(freed) => format!("Cache cleared ({} freed).", fmt_bytes(freed)),
+                            Err(e) => format!("{e:#}"),
+                        };
+                        self.cache_size = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_clear_cache = false;
+                    }
+                });
+            });
         }
 
         if let Some((export, skipped)) = &self.pending_import {

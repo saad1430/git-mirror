@@ -2,6 +2,18 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <item
+        android:id="@+id/action_select_all"
+        android:icon="@drawable/ic_select_all"
+        android:title="Select all"
+        android:visible="false"
+        app:showAsAction="ifRoom" />
+    <item
+        android:id="@+id/action_remove_selected"
+        android:icon="@drawable/ic_delete"
+        android:title="Remove selected"
+        android:visible="false"
+        app:showAsAction="always" />
+    <item
         android:id="@+id/action_check"
         android:icon="@drawable/ic_sync"
         android:title="Check now"
@@ -12,6 +24,11 @@
         android:title="Stop the check"
         android:visible="false"
         app:showAsAction="ifRoom" />
+    <item
+        android:id="@+id/action_select"
+        android:title="Select mirrors to remove"
+        android:visible="false"
+        app:showAsAction="never" />
     <item
         android:id="@+id/action_clear_log"
         android:title="Clear the activity log"

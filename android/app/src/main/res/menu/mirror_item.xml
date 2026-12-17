@@ -17,6 +17,9 @@
         android:id="@+id/mirror_down"
         android:title="Check later (move down)" />
     <item
+        android:id="@+id/mirror_select"
+        android:title="Select several to remove" />
+    <item
         android:id="@+id/mirror_remove"
         android:title="Remove this mirror" />
 </menu>

@@ -141,6 +141,7 @@ public class MainActivity extends AppCompatActivity {
 
         toolbar.inflateMenu(R.menu.main);
         toolbar.setOnMenuItemClickListener(this::onMenuItem);
+        toolbar.setNavigationOnClickListener(v -> mirrorsPage.stopSelecting()); // the X shown while picking mirrors
         fab.setOnClickListener(v -> showAddMirror());
 
         if (savedInstanceState != null) {
@@ -162,7 +163,9 @@ public class MainActivity extends AppCompatActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
-                if (page != R.id.nav_mirrors) {
+                if (mirrorsPage.isSelecting()) {
+                    mirrorsPage.stopSelecting();
+                } else if (page != R.id.nav_mirrors) {
                     showPage(R.id.nav_mirrors);
                 } else {
                     // Leave the app but keep mirroring; "Quit" is the way to stop everything
@@ -313,6 +316,9 @@ public class MainActivity extends AppCompatActivity {
 
     private void showPage(int id) {
         page = id;
+        if (id != R.id.nav_mirrors) {
+            mirrorsPage.stopSelecting();
+        }
         mirrorsPage.root.setVisibility(id == R.id.nav_mirrors ? View.VISIBLE : View.GONE);
         activityPage.root.setVisibility(id == R.id.nav_activity ? View.VISIBLE : View.GONE);
         statsPage.root.setVisibility(id == R.id.nav_stats ? View.VISIBLE : View.GONE);
@@ -395,13 +401,41 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    /** Called by the mirror list whenever the ticked mirrors change. */
+    void selectionChanged() {
+        updateMenu();
+    }
+
     private void updateMenu() {
         Menu menu = toolbar.getMenu();
         boolean busy = state != null && state.optBoolean("busy");
         boolean onActivity = page == R.id.nav_activity;
-        menu.findItem(R.id.action_check).setVisible(!busy && (page == R.id.nav_mirrors || onActivity));
-        menu.findItem(R.id.action_stop).setVisible(busy);
+        boolean onMirrors = page == R.id.nav_mirrors;
+        boolean selecting = onMirrors && mirrorsPage.isSelecting();
+        int picked = selecting ? mirrorsPage.selectedCount() : 0;
+
+        menu.findItem(R.id.action_check).setVisible(!selecting && !busy && (onMirrors || onActivity));
+        menu.findItem(R.id.action_stop).setVisible(!selecting && busy);
         menu.findItem(R.id.action_clear_log).setVisible(onActivity);
+        menu.findItem(R.id.action_quit).setVisible(!selecting);
+        menu.findItem(R.id.action_select).setVisible(!selecting && onMirrors && mirrorsPage.mirrorCount() > 1);
+        menu.findItem(R.id.action_select_all).setVisible(selecting);
+        MenuItem remove = menu.findItem(R.id.action_remove_selected);
+        remove.setVisible(selecting);
+        remove.setEnabled(picked > 0);
+
+        // While picking mirrors the toolbar turns into a "N selected" bar with an X to leave it
+        toolbar.setTitle(selecting ? (picked == 0 ? "Pick mirrors" : picked + " selected") : "Git Mirror");
+        if (selecting) {
+            toolbar.setNavigationIcon(R.drawable.ic_close);
+            toolbar.setNavigationContentDescription("Stop picking");
+            fab.hide();
+        } else {
+            toolbar.setNavigationIcon(null);
+            if (onMirrors) {
+                fab.show();
+            }
+        }
     }
 
     private boolean onMenuItem(MenuItem item) {
@@ -410,6 +444,12 @@ public class MainActivity extends AppCompatActivity {
             checkNow(null);
         } else if (id == R.id.action_stop) {
             background(() -> Native.request("stop"), v -> message("Stopping after the current file…"));
+        } else if (id == R.id.action_select) {
+            mirrorsPage.startSelecting(null);
+        } else if (id == R.id.action_select_all) {
+            mirrorsPage.selectAll();
+        } else if (id == R.id.action_remove_selected) {
+            mirrorsPage.removeSelected();
         } else if (id == R.id.action_clear_log) {
             activityPage.clear();
         } else if (id == R.id.action_quit) {

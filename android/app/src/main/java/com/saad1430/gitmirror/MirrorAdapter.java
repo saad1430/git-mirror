@@ -1,5 +1,6 @@
 package com.saad1430.gitmirror;
 
+import android.content.res.Configuration;
 import android.view.LayoutInflater;
 import android.view.Menu;
 import android.view.View;
@@ -22,12 +23,22 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
-/** One card per mirror: on/off switch, status, "Check now", and a menu for the rest. */
+/**
+ * One card per mirror: on/off switch, status, "Check now", and a menu for the rest. Tapping a card lists what can
+ * be done with the mirror (open or copy either repo, delete it); pressing and holding it starts moving it (see
+ * MirrorsPage). A mirror that is switched off is a short card in portrait. While picking several mirrors to
+ * remove, a tap ticks or unticks a card instead.
+ */
 final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
     private final MainActivity activity;
     private final List<JSONObject> items = new ArrayList<>();
+    private final Set<String> selected = new LinkedHashSet<>();
+    private boolean selecting;
 
     MirrorAdapter(MainActivity activity) {
         this.activity = activity;
@@ -36,14 +47,110 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
 
     void set(JSONArray mirrors) {
         items.clear();
+        Set<String> names = new LinkedHashSet<>();
         for (int i = 0; i < mirrors.length(); i++) {
             JSONObject m = mirrors.optJSONObject(i);
             if (m != null) {
                 items.add(m);
+                names.add(m.optString("dst"));
             }
+        }
+        // A mirror that is gone (removed elsewhere) can't stay ticked
+        if (selected.retainAll(names)) {
+            activity.selectionChanged();
         }
         notifyDataSetChanged();
     }
+
+    // ---------- order ----------
+
+    /** Moves a card while it is dragged; the new order is saved when it is dropped. */
+    void move(int from, int to) {
+        if (from < 0 || to < 0 || from >= items.size() || to >= items.size() || from == to) {
+            return;
+        }
+        items.add(to, items.remove(from));
+        notifyItemMoved(from, to);
+    }
+
+    /** The mirrors' destinations in the order shown. */
+    List<String> order() {
+        List<String> out = new ArrayList<>();
+        for (JSONObject m : items) {
+            out.add(m.optString("dst"));
+        }
+        return out;
+    }
+
+    // ---------- picking several ----------
+
+    boolean isSelecting() {
+        return selecting;
+    }
+
+    int selectedCount() {
+        return selected.size();
+    }
+
+    int count() {
+        return items.size();
+    }
+
+    void startSelecting(String first) {
+        selecting = true;
+        selected.clear();
+        if (first != null) {
+            selected.add(first);
+        }
+        notifyDataSetChanged();
+        activity.selectionChanged();
+    }
+
+    void stopSelecting() {
+        if (!selecting) {
+            return;
+        }
+        selecting = false;
+        selected.clear();
+        notifyDataSetChanged();
+        activity.selectionChanged();
+    }
+
+    void selectAll() {
+        if (selected.size() == items.size()) {
+            selected.clear(); // a second tap lets go of everything
+        } else {
+            for (JSONObject m : items) {
+                selected.add(m.optString("dst"));
+            }
+        }
+        notifyDataSetChanged();
+        activity.selectionChanged();
+    }
+
+    private void toggle(String dst, boolean on) {
+        if (on) {
+            selected.add(dst);
+        } else {
+            selected.remove(dst);
+        }
+        activity.selectionChanged();
+    }
+
+    /** Asks before removing every ticked mirror. */
+    void removeSelected() {
+        List<String> dsts = new ArrayList<>();
+        for (JSONObject m : items) { // in list order
+            if (selected.contains(m.optString("dst"))) {
+                dsts.add(m.optString("dst"));
+            }
+        }
+        if (!dsts.isEmpty()) {
+            confirmRemove(dsts);
+        }
+    }
+
+    // ---------- the adapter ----------
 
     @Override
     public long getItemId(int position) {
@@ -68,6 +175,14 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
         boolean enabled = m.optBoolean("enabled");
         boolean running = m.optBoolean("running");
 
+        // A switched-off mirror has nothing to check, so in portrait it is a short card. Landscape keeps the full one.
+        boolean portrait = activity.getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
+        boolean compact = !enabled && portrait;
+        float d = h.itemView.getResources().getDisplayMetrics().density;
+        h.body.setPadding(Math.round(16 * d), Math.round((compact ? 8 : 14) * d), Math.round(8 * d), Math.round(8 * d));
+        h.details.setVisibility(compact ? View.GONE : View.VISIBLE);
+        h.moreCompact.setVisibility(compact ? View.VISIBLE : View.GONE);
+
         h.dst.setText(dst);
         h.src.setText("from " + m.optString("src"));
         h.status.setText(m.optString("status"));
@@ -88,11 +203,65 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
                     activity.refresh();
                 }));
 
+        h.select.setVisibility(selecting ? View.VISIBLE : View.GONE);
+        h.select.setOnCheckedChangeListener(null);
+        h.select.setChecked(selected.contains(dst));
+        h.select.setOnCheckedChangeListener((b, on) -> toggle(dst, on));
+
         h.check.setEnabled(enabled && !running);
         h.check.setText(running ? "Checking…" : "Check now");
         h.check.setOnClickListener(v -> activity.checkNow(dst));
-        h.more.setOnClickListener(v -> showMenu(v, m, position));
-        h.itemView.setOnClickListener(v -> activity.openUrl(m.optString("dst_url")));
+        View.OnClickListener menu = v -> showMenu(v, m, h.getBindingAdapterPosition());
+        h.more.setOnClickListener(menu);
+        h.moreCompact.setOnClickListener(menu);
+        h.itemView.setOnClickListener(v -> {
+            if (selecting) {
+                boolean on = !selected.contains(dst);
+                toggle(dst, on);
+                h.select.setOnCheckedChangeListener(null);
+                h.select.setChecked(on);
+                h.select.setOnCheckedChangeListener((b, now) -> toggle(dst, now));
+            } else {
+                showActions(m);
+            }
+        });
+    }
+
+    /** What a tap on a card offers. */
+    private void showActions(JSONObject m) {
+        String dst = m.optString("dst");
+        String srcUrl = m.optString("src_url");
+        String dstUrl = m.optString("dst_url");
+        String[] labels = {
+                "Open source repo",
+                "Copy source repo link",
+                "Open destination repo",
+                "Copy destination repo link",
+                "Delete this mirror"
+        };
+        new MaterialAlertDialogBuilder(activity)
+                .setTitle(dst)
+                .setItems(labels, (dialog, which) -> {
+                    switch (which) {
+                        case 0:
+                            activity.openUrl(srcUrl);
+                            break;
+                        case 1:
+                            activity.copy("Source repo link", srcUrl);
+                            activity.message("Source repo link copied.");
+                            break;
+                        case 2:
+                            activity.openUrl(dstUrl);
+                            break;
+                        case 3:
+                            activity.copy("Destination repo link", dstUrl);
+                            activity.message("Destination repo link copied.");
+                            break;
+                        default:
+                            confirmRemove(Collections.singletonList(dst));
+                    }
+                })
+                .show();
     }
 
     private void showMenu(View anchor, JSONObject m, int position) {
@@ -102,7 +271,8 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
         Menu menu = popup.getMenu();
         menu.findItem(R.id.mirror_issues).setChecked(m.optBoolean("issues"));
         menu.findItem(R.id.mirror_up).setVisible(position > 0);
-        menu.findItem(R.id.mirror_down).setVisible(position < items.size() - 1);
+        menu.findItem(R.id.mirror_down).setVisible(position >= 0 && position < items.size() - 1);
+        menu.findItem(R.id.mirror_select).setVisible(items.size() > 1);
         popup.setOnMenuItemClickListener(item -> {
             int id = item.getItemId();
             if (id == R.id.mirror_open_dst) {
@@ -117,8 +287,10 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
                 int delta = id == R.id.mirror_up ? -1 : 1;
                 activity.background(() -> Native.request("move", Native.args("dst", dst, "delta", delta)),
                         v -> activity.refresh());
+            } else if (id == R.id.mirror_select) {
+                startSelecting(dst);
             } else if (id == R.id.mirror_remove) {
-                confirmRemove(dst);
+                confirmRemove(Collections.singletonList(dst));
             } else {
                 return false;
             }
@@ -127,44 +299,72 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
         popup.show();
     }
 
-    private void confirmRemove(String dst) {
+    /** Removing one mirror or several: the same question, worded for how many. */
+    private void confirmRemove(List<String> dsts) {
+        boolean many = dsts.size() > 1;
         View view = LayoutInflater.from(activity).inflate(R.layout.dialog_remove, null);
-        ((TextView) view.findViewById(R.id.remove_message)).setText(
-                "Git Mirror stops copying into " + dst + ". Nothing is deleted on GitHub.");
+        String message;
+        if (many) {
+            StringBuilder sb = new StringBuilder("Git Mirror stops copying into:\n");
+            for (int i = 0; i < dsts.size() && i < 8; i++) {
+                sb.append("\n• ").append(dsts.get(i));
+            }
+            if (dsts.size() > 8) {
+                sb.append("\n• and ").append(dsts.size() - 8).append(" more");
+            }
+            message = sb.append("\n\nNothing is deleted on GitHub.").toString();
+        } else {
+            message = "Git Mirror stops copying into " + dsts.get(0) + ". Nothing is deleted on GitHub.";
+        }
+        ((TextView) view.findViewById(R.id.remove_message)).setText(message);
         MaterialCheckBox forget = view.findViewById(R.id.remove_forget);
         new MaterialAlertDialogBuilder(activity)
-                .setTitle("Remove this mirror?")
+                .setTitle(many ? "Remove " + dsts.size() + " mirrors?" : "Remove this mirror?")
                 .setView(view)
-                .setPositiveButton("Remove", (d, w) -> activity.background(
-                        () -> Native.request("remove", Native.args("dst", dst, "forget", forget.isChecked())),
-                        v -> {
-                            activity.message("Removed " + dst + ".");
-                            activity.refresh();
-                        }))
+                .setPositiveButton("Remove", (d, w) -> {
+                    boolean forgetHistory = forget.isChecked();
+                    activity.background(
+                            () -> many
+                                    ? Native.request("remove_many", Native.args("dsts", new JSONArray(dsts), "forget", forgetHistory))
+                                    : Native.request("remove", Native.args("dst", dsts.get(0), "forget", forgetHistory)),
+                            v -> {
+                                activity.message(many ? "Removed " + dsts.size() + " mirrors." : "Removed " + dsts.get(0) + ".");
+                                stopSelecting();
+                                activity.refresh();
+                            });
+                })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
     static final class Holder extends RecyclerView.ViewHolder {
+        final View body;
+        final View details;
         final TextView dst;
         final TextView src;
         final TextView status;
         final MaterialSwitch enabled;
+        final MaterialCheckBox select;
         final CircularProgressIndicator running;
         final Chip issues;
         final MaterialButton check;
         final MaterialButton more;
+        final MaterialButton moreCompact;
 
         Holder(View v) {
             super(v);
+            body = v.findViewById(R.id.mirror_body);
+            details = v.findViewById(R.id.mirror_details);
             dst = v.findViewById(R.id.mirror_dst);
             src = v.findViewById(R.id.mirror_src);
             status = v.findViewById(R.id.mirror_status);
             enabled = v.findViewById(R.id.mirror_enabled);
+            select = v.findViewById(R.id.mirror_select);
             running = v.findViewById(R.id.mirror_running);
             issues = v.findViewById(R.id.mirror_issues_chip);
             check = v.findViewById(R.id.mirror_check);
             more = v.findViewById(R.id.mirror_more);
+            moreCompact = v.findViewById(R.id.mirror_more_compact);
         }
     }
 }
