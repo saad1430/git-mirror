@@ -725,11 +725,16 @@ pub fn start_engine(dir: PathBuf, store: Store, initial_token: String) -> &'stat
 fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiver<Cmd>) {
     let client = make_client();
     let mut kind = "startup";
+    // "Don't check when the app starts": the first round is left out and the schedule counts from now
+    let mut skip_startup = store.load_settings().skip_startup_check;
     loop {
         // `anchor` is when the code and release part of the round ended. The next scheduled check counts from
         // there, not from the end of the issue and pull request copying that follows it, so a long issue copy
         // never pushes the schedule back (it steps aside when the next check is due instead).
-        let ran = if kind == "manual" {
+        let ran = if std::mem::take(&mut skip_startup) {
+            logln!("Skipped the start-up check. The first check runs on schedule, or when you press Check now.");
+            None
+        } else if kind == "manual" {
             sync_all(&client, &dir, &store, &token, &rx, None, kind, None)
         } else {
             run_due(&client, &dir, &store, &token, &rx, kind)

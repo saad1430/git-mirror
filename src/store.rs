@@ -57,6 +57,8 @@ pub struct Settings {
     pub amoled: bool,
     /// Skip scheduled checks while the connection is metered.
     pub skip_metered: bool,
+    /// Open without running a check at start-up: the first check waits for the schedule (or "Check now").
+    pub skip_startup_check: bool,
     /// The window's close button hides it to the tray instead of quitting.
     pub close_to_tray: bool,
     /// Look for a newer Git-Mirror on start and once a day.
@@ -76,6 +78,7 @@ impl Default for Settings {
             check_minutes: 30,
             amoled: false,
             skip_metered: false,
+            skip_startup_check: false,
             close_to_tray: false,
             update_check: true,
             update_prerelease: false,
@@ -329,6 +332,7 @@ impl Store {
             log_to_file: self.get("log_to_file").map(|v| v == "1").unwrap_or(d.log_to_file),
             check_minutes: self.get("check_minutes").and_then(|v| v.parse().ok()).unwrap_or(d.check_minutes).clamp(1, 1440),
             skip_metered: self.get("skip_metered").map(|v| v == "1").unwrap_or(d.skip_metered),
+            skip_startup_check: self.get("skip_startup_check").map(|v| v == "1").unwrap_or(d.skip_startup_check),
             close_to_tray: self.get("close_to_tray").map(|v| v == "1").unwrap_or(d.close_to_tray),
             amoled: self.get("amoled").map(|v| v == "1").unwrap_or(d.amoled),
             update_check: self.get("update_check").map(|v| v == "1").unwrap_or(d.update_check),
@@ -343,6 +347,7 @@ impl Store {
         self.set("check_minutes", &s.check_minutes.clamp(1, 1440).to_string())?;
         self.set("amoled", if s.amoled { "1" } else { "0" })?;
         self.set("skip_metered", if s.skip_metered { "1" } else { "0" })?;
+        self.set("skip_startup_check", if s.skip_startup_check { "1" } else { "0" })?;
         self.set("close_to_tray", if s.close_to_tray { "1" } else { "0" })?;
         self.set("update_check", if s.update_check { "1" } else { "0" })?;
         self.set("update_prerelease", if s.update_prerelease { "1" } else { "0" })?;
@@ -602,6 +607,7 @@ mod tests {
             check_minutes: 90,
             amoled: true,
             skip_metered: true,
+            skip_startup_check: true,
             close_to_tray: true,
             update_check: false,
             update_prerelease: true,

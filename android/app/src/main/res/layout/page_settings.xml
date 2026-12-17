@@ -112,6 +112,19 @@
                     style="@style/GitMirror.Hint"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/skip_startup_check"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Don't check when the app starts" />
+
+                <TextView
+                    style="@style/GitMirror.Hint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Opens Git Mirror without running a check. The first check happens on schedule, or when you press Check now." />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

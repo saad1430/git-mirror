@@ -52,6 +52,7 @@ final class SettingsPage {
     private final View signOut;
     private final AutoCompleteTextView interval;
     private final MaterialSwitch skipMetered;
+    private final MaterialSwitch skipStartupCheck;
     private final TextView meteredNow;
     private final MaterialButtonToggleGroup themeGroup;
     private final MaterialSwitch amoled;
@@ -84,6 +85,7 @@ final class SettingsPage {
         signOut = root.findViewById(R.id.account_sign_out);
         interval = root.findViewById(R.id.interval);
         skipMetered = root.findViewById(R.id.skip_metered);
+        skipStartupCheck = root.findViewById(R.id.skip_startup_check);
         meteredNow = root.findViewById(R.id.metered_now);
         themeGroup = root.findViewById(R.id.theme_group);
         amoled = root.findViewById(R.id.amoled);
@@ -101,6 +103,11 @@ final class SettingsPage {
         skipMetered.setOnCheckedChangeListener((b, on) -> {
             if (!binding) {
                 save(Native.args("skip_metered", on));
+            }
+        });
+        skipStartupCheck.setOnCheckedChangeListener((b, on) -> {
+            if (!binding) {
+                save(Native.args("skip_startup_check", on));
             }
         });
         logToFile.setOnCheckedChangeListener((b, on) -> {
@@ -149,7 +156,8 @@ final class SettingsPage {
         });
 
         amoled.setOnCheckedChangeListener((b, on) -> {
-            if (binding) {
+            // Nothing to do (and no reason to rebuild the screen) when the value is what is already applied
+            if (binding || on == GitMirrorApp.amoled) {
                 return;
             }
             activity.background(() -> Native.request("save_settings", Native.args("amoled", on)), v -> {
@@ -157,6 +165,15 @@ final class SettingsPage {
                 activity.recreate();
             });
         });
+
+        // Every control here is filled in from the saved settings (see bind). Android must not also restore their
+        // old on/off state when the screen is rebuilt: it does that after bind has finished its work, and it
+        // looks like a tap to the listeners. For the AMOLED switch a tap means "rebuild the screen", so after
+        // turning it on the restored "on" rebuilt the screen again, and again, until the app was restarted.
+        for (View v : new View[] {skipMetered, skipStartupCheck, logToFile, amoled, updateCheck, updatePre, themeGroup,
+                root.findViewById(R.id.theme_system), root.findViewById(R.id.theme_light), root.findViewById(R.id.theme_dark)}) {
+            v.setSaveEnabled(false);
+        }
 
         saveBackup = activity.registerForActivityResult(
                 new ActivityResultContracts.CreateDocument("application/json"), this::writeBackup);
@@ -250,6 +267,7 @@ final class SettingsPage {
         interval.setText(describe(minutes), false);
 
         skipMetered.setChecked(s.optBoolean("skip_metered"));
+        skipStartupCheck.setChecked(s.optBoolean("skip_startup_check"));
         logToFile.setChecked(s.optBoolean("log_to_file"));
         amoled.setChecked(s.optBoolean("amoled"));
         updateCheck.setChecked(s.optBoolean("update_check", true));
