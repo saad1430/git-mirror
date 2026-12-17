@@ -39,6 +39,18 @@ pub enum Cmd {
     CheckOne(String),
 }
 
+/// Sends commands to the worker. Sending also raises a flag, so an issue copy that is in progress notices that
+/// a request is waiting and steps aside (issues and pull requests never hold up anything else).
+#[derive(Clone)]
+pub struct CmdSender(Sender<Cmd>);
+
+impl CmdSender {
+    pub fn send(&self, cmd: Cmd) -> std::result::Result<(), std::sync::mpsc::SendError<Cmd>> {
+        CMD_PENDING.store(true, Ordering::SeqCst);
+        self.0.send(cmd)
+    }
+}
+
 /// The window currently showing events. It can be replaced: on Android the window may be closed
 /// and opened again while the engine keeps running.
 type UiLink = (Sender<Event>, Box<dyn Fn() + Send + Sync>);
@@ -46,6 +58,12 @@ static UI: Mutex<Option<UiLink>> = Mutex::new(None);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static METERED: AtomicBool = AtomicBool::new(false);
+/// A command was sent to the worker and may still be waiting in its queue.
+static CMD_PENDING: AtomicBool = AtomicBool::new(false);
+/// When the next scheduled check is due. Issue and pull request copying stops (cleanly) when it arrives.
+static ISSUES_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
+/// Serialises the local git cache: a check uses it while it fetches and pushes, "clear cache" needs it quiet.
+static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
 /// The last connection state the watcher saw (a new window starts from this).
 pub fn is_metered_now() -> bool {
@@ -118,6 +136,18 @@ impl Counted for ureq::Response {
     }
 }
 
+fn set_issues_deadline(t: Option<Instant>) {
+    if let Ok(mut g) = ISSUES_DEADLINE.lock() {
+        *g = t;
+    }
+}
+
+/// True when issue copying should step aside: the next scheduled check is due, or a request (such as
+/// "check this one") is waiting. What was copied is saved, and the rest continues after the other work.
+pub(crate) fn should_yield() -> bool {
+    CMD_PENDING.load(Ordering::SeqCst) || deadline_passed()
+}
+
 /// Asks the running sync to stop after the file it is working on.
 pub fn request_stop() {
     CANCEL.store(true, Ordering::SeqCst);
@@ -125,6 +155,45 @@ pub fn request_stop() {
 
 pub(crate) fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
+}
+
+// ---------- the local git cache ----------
+
+fn dir_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    fs::read_dir(path).map(|rd| rd.flatten().map(|e| dir_size(&e.path())).sum()).unwrap_or(0)
+}
+
+/// Bytes the local git copies (the `cache` folder) take on disk.
+pub fn cache_size(dir: &Path) -> u64 {
+    dir_size(&dir.join("cache"))
+}
+
+/// Deletes the local git copies. Nothing is lost: each mirror downloads its code again on its next check.
+/// Refuses while a check is running, because that check is using them. Returns the bytes freed.
+pub fn clear_cache(dir: &Path) -> Result<u64> {
+    const RUNNING: &str = "A check is running right now. Stop it or wait until it finishes, then clear the cache.";
+    if is_busy() {
+        bail!(RUNNING);
+    }
+    let _guard = match CACHE_LOCK.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => bail!(RUNNING),
+    };
+    let cache = dir.join("cache");
+    let size = dir_size(&cache);
+    if cache.exists() {
+        fs::remove_dir_all(&cache).with_context(|| format!("could not delete {}", cache.display()))?;
+    }
+    logln!("Cleared the cache ({}). Each mirror downloads its code again on its next check.", fmt_size(size));
+    Ok(size)
 }
 
 // ---------- data ----------
@@ -215,7 +284,6 @@ pub(crate) struct Ctx {
     pub(crate) dst: String,  // destination repo, must already exist (empty is best)
     pub(crate) store: Store,
     pub(crate) keep_files: bool,
-    pub(crate) issues: bool,
     pub(crate) downloads_root: PathBuf,
 }
 
@@ -340,6 +408,7 @@ fn mirror_git(ctx: &Ctx) -> Result<()> {
         Some(h) => format!("https://{h}/{src}.git"),
         None => format!("https://github.com/{src}.git"),
     };
+    let _cache_guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cache = ctx.cache();
     let first = !cache.join("HEAD").exists();
     logln!("{}", if first { "Getting the source repo (the first time takes longest)..." } else { "Checking the source repo for updates..." });
@@ -604,9 +673,6 @@ fn run_cycle(ctx: &Ctx, state: &mut State) -> Result<()> {
         ctx.store.mark_done(&ctx.dst, &rel.tag_name, &signature(rel))?; // remembered only after the release fully finished
     }
     fs::remove_dir_all(&workdir).ok();
-    if ctx.issues {
-        crate::issues::sync_issues(ctx)?;
-    }
     Ok(())
 }
 
@@ -638,7 +704,7 @@ pub fn attach_ui(tx: Sender<Event>, wake: Box<dyn Fn() + Send + Sync>) {
 
 /// The background worker and what a window needs to talk to it.
 pub struct Engine {
-    pub cmd_tx: Sender<Cmd>,
+    pub cmd_tx: CmdSender,
     pub token: Arc<Mutex<String>>,
 }
 
@@ -652,7 +718,7 @@ pub fn start_engine(dir: PathBuf, store: Store, initial_token: String) -> &'stat
         let token = Arc::new(Mutex::new(initial_token));
         let worker_token = token.clone();
         thread::spawn(move || worker_loop(dir, store, worker_token, cmd_rx));
-        Engine { cmd_tx, token }
+        Engine { cmd_tx: CmdSender(cmd_tx), token }
     })
 }
 
@@ -660,14 +726,17 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
     let client = make_client();
     let mut kind = "startup";
     loop {
-        if kind == "manual" {
-            sync_all(&client, &dir, &store, &token, &rx, None, kind);
+        // `anchor` is when the code and release part of the round ended. The next scheduled check counts from
+        // there, not from the end of the issue and pull request copying that follows it, so a long issue copy
+        // never pushes the schedule back (it steps aside when the next check is due instead).
+        let ran = if kind == "manual" {
+            sync_all(&client, &dir, &store, &token, &rx, None, kind, None)
         } else {
-            run_due(&client, &dir, &store, &token, &rx, kind);
-        }
-        let finished = Instant::now();
+            run_due(&client, &dir, &store, &token, &rx, kind)
+        };
+        let anchor = ran.unwrap_or_else(Instant::now);
         let mut secs = store.load_settings().check_minutes as u64 * 60;
-        let mut next = finished + Duration::from_secs(secs);
+        let mut next = anchor + Duration::from_secs(secs);
         let announce = |next: Instant| {
             let left = next.saturating_duration_since(Instant::now());
             emit(Event::NextCheck(Some(chrono::Local::now() + chrono::Duration::seconds(left.as_secs() as i64))));
@@ -683,7 +752,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                 }
                 Ok(Cmd::CheckOne(dst)) => {
                     // Just this one; the schedule for the full check stays as it was
-                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single");
+                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next));
                     while rx.try_recv().is_ok() {}
                     announce(next);
                 }
@@ -694,7 +763,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                         let now_secs = store.load_settings().check_minutes as u64 * 60;
                         if now_secs != secs {
                             secs = now_secs;
-                            next = finished + Duration::from_secs(secs);
+                            next = anchor + Duration::from_secs(secs);
                             announce(next);
                         }
                     }
@@ -710,18 +779,43 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
     }
 }
 
-/// Runs one round. `only` limits it to a single mirror. While it runs, "check this one" requests
-/// from the window jump to the front of the queue and run as soon as the current mirror is done.
-fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>, rx: &Receiver<Cmd>, only: Option<&str>, kind: &str) {
+/// True once the next scheduled check is due.
+fn deadline_passed() -> bool {
+    ISSUES_DEADLINE.lock().ok().and_then(|g| *g).is_some_and(|t| Instant::now() >= t)
+}
+
+/// Runs one round in two parts. First the code and releases of every mirror (the work the schedule is about),
+/// then, queued behind all of that, the issues and pull requests of the mirrors that copy them. The second part
+/// is slow by design (GitHub limits how fast things can be written), so it is not allowed to hold anything up:
+/// when the next scheduled check comes due, or a "check this one" request arrives, it stops where it is, keeps
+/// what it already copied and carries on after the other work.
+///
+/// `only` limits the round to a single mirror. `fixed_next` is the time the next full check is due when that
+/// is already known (a single-mirror round); a full round works it out when its release part is done.
+/// Returns when the release part finished, which is what the schedule counts from (None for a single mirror).
+#[allow(clippy::too_many_arguments)]
+fn sync_all(
+    client: &ureq::Agent,
+    dir: &Path,
+    store: &Store,
+    token: &Arc<Mutex<String>>,
+    rx: &Receiver<Cmd>,
+    only: Option<&str>,
+    kind: &str,
+    fixed_next: Option<Instant>,
+) -> Option<Instant> {
     CANCEL.store(false, Ordering::SeqCst);
+    CMD_PENDING.store(false, Ordering::SeqCst);
+    set_issues_deadline(fixed_next);
     let token = token.lock().map(|t| t.clone()).unwrap_or_default();
     if token.is_empty() {
         logln!("No GitHub token yet. Add one in the Settings tab, then press Check now.");
-        return;
+        return None;
     }
     emit(Event::Busy(true));
     let (t0, started, before) = (Instant::now(), chrono::Local::now(), stats::snapshot());
     let mut checked = 0i64;
+    let mut anchor: Option<Instant> = None;
     match store.list_mirrors() {
         Err(e) => logln!("Could not read the mirror list: {e:#}"),
         Ok(mirrors) => {
@@ -738,20 +832,56 @@ fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<S
                     mirrors.iter().cloned().collect()
                 }
             };
+            // Mirrors whose issues and pull requests are waiting for all the other work to finish
+            let mut issue_queue: std::collections::VecDeque<Mirror> = std::collections::VecDeque::new();
             loop {
+                CMD_PENDING.store(false, Ordering::SeqCst);
                 while let Ok(cmd) = rx.try_recv() {
                     if let Cmd::CheckOne(d) = cmd {
                         if let Some(m) = mirrors.iter().find(|m| m.dst == d) {
                             logln!("Check requested for {d}: it runs next.");
                             queue.retain(|q| q.dst != d);
+                            issue_queue.retain(|q| q.dst != d); // its issues are queued again behind this check
                             queue.push_front(m.clone());
                             forced.insert(d);
                         }
                     }
                 }
-                let Some(m) = queue.pop_front() else { break };
-                if sync_one(client, dir, store, &token, &m, forced.contains(&m.dst)) {
-                    checked += 1;
+                if let Some(m) = queue.pop_front() {
+                    let forced_now = forced.contains(&m.dst);
+                    let out = sync_one(client, dir, store, &token, &m, forced_now);
+                    if out.counted {
+                        checked += 1;
+                    }
+                    if out.ok && m.issues && (m.enabled || forced_now) && !issue_queue.iter().any(|q| q.dst == m.dst) {
+                        issue_queue.push_back(m);
+                    }
+                    continue;
+                }
+
+                // Code and releases are done for everything that was asked for
+                if anchor.is_none() {
+                    let now = Instant::now();
+                    anchor = Some(now);
+                    if fixed_next.is_none() {
+                        let secs = store.load_settings().check_minutes as u64 * 60;
+                        set_issues_deadline(Some(now + Duration::from_secs(secs)));
+                        emit(Event::NextCheck(Some(chrono::Local::now() + chrono::Duration::seconds(secs as i64))));
+                    }
+                }
+                if cancelled() {
+                    break;
+                }
+                let Some(m) = issue_queue.pop_front() else { break };
+                if deadline_passed() {
+                    logln!(
+                        "\nThe next scheduled check is due, so issues and pull requests wait for the next round ({} mirror(s) still queued).",
+                        issue_queue.len() + 1
+                    );
+                    break;
+                }
+                if let IssueEnd::Yielded = sync_issues_for(client, dir, store, &token, &m) {
+                    issue_queue.push_back(m); // after whatever asked it to step aside
                 }
             }
         }
@@ -777,7 +907,9 @@ fn sync_all(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<S
         stats::write_files(dir, store, &run);
         emit(Event::RunFinished);
     }
+    set_issues_deadline(None);
     emit(Event::Busy(false));
+    if fixed_next.is_none() { anchor } else { None }
 }
 
 /// A check that was due but skipped because the connection is metered.
@@ -789,40 +921,27 @@ fn record_skip(dir: &Path, store: &Store) {
 }
 
 /// Scheduled and startup checks respect the "skip on metered connections" setting.
-fn run_due(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>, rx: &Receiver<Cmd>, kind: &str) {
+fn run_due(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>, rx: &Receiver<Cmd>, kind: &str) -> Option<Instant> {
     if store.load_settings().skip_metered && crate::metered::is_metered() {
         logln!("Skipped this check: the connection is metered. (You can change this in Settings.)");
         record_skip(dir, store);
-        return;
+        return None;
     }
-    sync_all(client, dir, store, token, rx, None, kind);
+    sync_all(client, dir, store, token, rx, None, kind, None)
 }
 
-fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror, force: bool) -> bool {
-    let status = |text: String| emit(Event::Status { dst: m.dst.clone(), text });
-    if !m.enabled && !force {
-        status("Off".into());
-        return false;
-    }
-    emit(Event::Current(Some(m.dst.clone())));
-    if cancelled() {
-        status("Skipped (stopped)".into());
-        return false;
-    }
-    logln!("\n==================== {} -> {} ====================", m.src, m.dst);
-    status("Checking...".into());
-    let (src_host, src) = match parse_src(&m.src) {
-        Ok(v) => v,
-        Err(e) => {
-            logln!("Bad source: {e:#}");
-            status(format!("Failed: {e}"));
-            stats::ERRORS.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-    };
+/// What happened to one mirror's code and releases.
+struct Checked {
+    /// It was looked at (so it counts in the round's numbers).
+    counted: bool,
+    /// It finished without an error, so its issues and pull requests can follow.
+    ok: bool,
+}
+
+fn make_ctx(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror) -> Result<Ctx> {
+    let (src_host, src) = parse_src(&m.src)?;
     let settings = store.load_settings();
-    let before = stats::snapshot();
-    let ctx = Ctx {
+    Ok(Ctx {
         client: client.clone(),
         token: token.to_string(),
         dir: dir.to_path_buf(),
@@ -831,16 +950,40 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
         dst: m.dst.clone(),
         store: store.clone(),
         keep_files: m.keep_files,
-        issues: m.issues,
         downloads_root: downloads_root(dir, &settings),
+    })
+}
+
+fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror, force: bool) -> Checked {
+    let status = |text: String| emit(Event::Status { dst: m.dst.clone(), text });
+    if !m.enabled && !force {
+        status("Off".into());
+        return Checked { counted: false, ok: false };
+    }
+    emit(Event::Current(Some(m.dst.clone())));
+    if cancelled() {
+        status("Skipped (stopped)".into());
+        return Checked { counted: false, ok: false };
+    }
+    logln!("\n==================== {} -> {} ====================", m.src, m.dst);
+    status("Checking...".into());
+    let ctx = match make_ctx(client, dir, store, token, m) {
+        Ok(c) => c,
+        Err(e) => {
+            logln!("Bad source: {e:#}");
+            status(format!("Failed: {e}"));
+            stats::ERRORS.fetch_add(1, Ordering::Relaxed);
+            return Checked { counted: true, ok: false };
+        }
     };
+    let before = stats::snapshot();
     let mut state = match store.load_done(&ctx.dst) {
         Ok(done) => State { done },
         Err(e) => {
             logln!("Could not read sync history: {e:#}");
             status(format!("Failed: {e}"));
             stats::ERRORS.fetch_add(1, Ordering::Relaxed);
-            return true;
+            return Checked { counted: true, ok: false };
         }
     };
     let outcome = run_cycle(&ctx, &mut state);
@@ -851,7 +994,10 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
     }
     store.add_mirror_usage(&m.dst, used.releases as i64, used.down as i64, used.up as i64, ok).ok();
     match outcome {
-        Ok(()) => status(format!("Up to date (checked {})", chrono::Local::now().format("%H:%M"))),
+        Ok(()) => {
+            let when = chrono::Local::now().format("%H:%M");
+            status(if m.issues { format!("Up to date (checked {when}). Issues and PRs are queued") } else { format!("Up to date (checked {when})") });
+        }
         Err(e) if cancelled() => {
             logln!("Stopped: {e:#}");
             status("Stopped".into());
@@ -866,7 +1012,65 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
             status(format!("Failed: {plain}"));
         }
     }
-    true
+    Checked { counted: true, ok }
+}
+
+/// How one mirror's issue and pull request copying ended.
+enum IssueEnd {
+    /// Finished, paused on purpose (hourly budget, GitHub asked for a break) or failed: nothing to queue again now.
+    Done,
+    /// Stepped aside for something more important; it should be queued again behind that work.
+    Yielded,
+}
+
+/// The issue and pull request part for one mirror. Runs after the code and releases of every mirror.
+fn sync_issues_for(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror) -> IssueEnd {
+    let status = |text: String| emit(Event::Status { dst: m.dst.clone(), text });
+    emit(Event::Current(Some(m.dst.clone())));
+    let ctx = match make_ctx(client, dir, store, token, m) {
+        Ok(c) => c,
+        Err(_) => return IssueEnd::Done, // the release part already reported the bad source
+    };
+    logln!("\n==================== issues and pull requests: {} -> {} ====================", m.src, m.dst);
+    status("Issues and pull requests...".into());
+    let before = stats::snapshot();
+    let outcome = crate::issues::sync_issues(&ctx);
+    emit(Event::ProgressClear);
+    let used = stats::snapshot().since(&before);
+    let ok = outcome.is_ok();
+    if !ok {
+        stats::ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
+    store.add_mirror_usage(&m.dst, 0, used.down as i64, used.up as i64, ok).ok();
+    let when = chrono::Local::now().format("%H:%M");
+    match outcome {
+        Ok(crate::issues::Ended::Finished) => {
+            status(format!("Up to date (checked {when})"));
+            IssueEnd::Done
+        }
+        Ok(crate::issues::Ended::Paused) => {
+            status(format!("Up to date (checked {when}). Issues and PRs continue on the next check"));
+            IssueEnd::Done
+        }
+        Ok(crate::issues::Ended::Yielded) => {
+            status(format!("Up to date (checked {when}). Issues and PRs continue later"));
+            IssueEnd::Yielded
+        }
+        Err(e) if cancelled() => {
+            logln!("Stopped: {e:#}");
+            status("Stopped".into());
+            IssueEnd::Done
+        }
+        Err(e) => {
+            let plain = crate::errors::friendly(&e);
+            logln!("Issues and pull requests failed for {}: {plain}", ctx.src);
+            if crate::errors::explain(&e).is_some() {
+                logln!("  Technical details: {e:#}");
+            }
+            status(format!("Failed: {plain}"));
+            IssueEnd::Done
+        }
+    }
 }
 
 // ---------- GitHub repo helpers used by the window ----------

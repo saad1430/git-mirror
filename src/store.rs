@@ -240,6 +240,48 @@ impl Store {
         Ok(())
     }
 
+    /// Removes several mirrors at once (all or none). Returns how many were on the list.
+    pub fn remove_mirrors(&self, dsts: &[String], forget_history: bool) -> Result<usize> {
+        let mut c = self.conn()?;
+        let tx = c.transaction()?;
+        let mut removed = 0;
+        for dst in dsts {
+            removed += tx.execute("DELETE FROM mirrors WHERE dst=?1", params![dst])?;
+            if forget_history {
+                for table in ["synced", "issue_map", "comment_map", "issue_sync"] {
+                    tx.execute(&format!("DELETE FROM {table} WHERE dst=?1"), params![dst])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Puts the mirrors in the given order (by destination). Any mirror not named keeps its place after the named ones.
+    pub fn set_order(&self, order: &[String]) -> Result<()> {
+        let existing: Vec<String> = self.list_mirrors()?.into_iter().map(|m| m.dst).collect();
+        let mut result: Vec<String> = Vec::with_capacity(existing.len());
+        for d in order {
+            if let Some(e) = existing.iter().find(|e| e.eq_ignore_ascii_case(d)) {
+                if !result.contains(e) {
+                    result.push(e.clone());
+                }
+            }
+        }
+        for e in &existing {
+            if !result.contains(e) {
+                result.push(e.clone());
+            }
+        }
+        let mut c = self.conn()?;
+        let tx = c.transaction()?;
+        for (pos, d) in result.iter().enumerate() {
+            tx.execute("UPDATE mirrors SET position=?1 WHERE dst=?2", params![pos as i64 + 1, d])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Adds what is missing, returns how many were new.
     pub fn merge_mirrors(&self, list: &[Mirror]) -> Result<usize> {
         let mut added = 0;
@@ -607,6 +649,21 @@ mod tests {
         assert_eq!(names(&s), ["me/one", "me/three", "me/two"]);
         s.add_mirror(&m("a/4", "me/four")).unwrap();
         assert_eq!(names(&s).last().unwrap(), "me/four");
+    }
+
+    #[test]
+    fn several_mirrors_can_be_removed_and_reordered_at_once() {
+        let s = temp_store("bulk");
+        for n in ["a", "b", "c", "d"] {
+            s.add_mirror(&m("o/src", &format!("me/{n}"))).unwrap();
+        }
+        s.set_order(&["me/d".into(), "ME/B".into(), "me/missing".into()]).unwrap();
+        let names = |s: &Store| s.list_mirrors().unwrap().into_iter().map(|m| m.dst).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["me/d", "me/b", "me/a", "me/c"]); // unnamed ones follow in their old order
+        assert_eq!(s.remove_mirrors(&["me/b".into(), "me/c".into(), "me/nope".into()], true).unwrap(), 2);
+        assert_eq!(names(&s), ["me/d", "me/a"]);
+        s.add_mirror(&m("o/src", "me/e")).unwrap();
+        assert_eq!(names(&s), ["me/d", "me/a", "me/e"]);
     }
 
     #[test]

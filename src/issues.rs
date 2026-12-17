@@ -9,7 +9,7 @@
 //! by all mirrors, and issues are read a page at a time as they are copied. When the budget runs out
 //! (or GitHub asks for a long pause) copying stops cleanly and carries on at the next check.
 use crate::stats;
-use crate::sync::{api_err, cancelled, emit, with_retry, Counted, Ctx, Event, API};
+use crate::sync::{api_err, cancelled, emit, should_yield, with_retry, Counted, Ctx, Event, API};
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -46,6 +46,43 @@ impl std::error::Error for Paused {}
 
 fn is_paused(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Paused>().is_some()
+}
+
+/// Copying stepped aside because the next scheduled check is due or a request is waiting. Like a pause, not a
+/// failure: what was copied is saved, and the rest is queued again behind the other work.
+#[derive(Debug)]
+struct Yielded;
+
+impl std::fmt::Display for Yielded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("other work is waiting")
+    }
+}
+
+impl std::error::Error for Yielded {}
+
+fn is_yielded(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Yielded>().is_some()
+}
+
+/// How a run of issue copying ended (when it did not fail).
+pub(crate) enum Ended {
+    Finished,
+    /// Stopped on purpose until the next check: the hourly budget is used up or GitHub asked for a break.
+    Paused,
+    /// Stopped to let other work go first; it should be queued again.
+    Yielded,
+}
+
+/// Stops the copying when the user pressed stop, and steps aside when something else is due.
+fn check_stop() -> Result<()> {
+    if cancelled() {
+        bail!("stopped by user");
+    }
+    if should_yield() {
+        return Err(Yielded.into());
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -163,9 +200,7 @@ fn comment_body(c: &Comment) -> String {
 
 fn nap(secs: u64) -> Result<()> {
     for _ in 0..secs {
-        if cancelled() {
-            bail!("stopped by user");
-        }
+        check_stop()?;
         thread::sleep(Duration::from_secs(1));
     }
     Ok(())
@@ -174,9 +209,7 @@ fn nap(secs: u64) -> Result<()> {
 /// Waits for a free write slot: at least WRITE_GAP after the previous write, and within the hourly budget.
 fn take_write_slot() -> Result<()> {
     loop {
-        if cancelled() {
-            bail!("stopped by user");
-        }
+        check_stop()?;
         let wait = {
             let mut q = WRITES.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -293,7 +326,7 @@ fn create(ctx: &Ctx, title: &str, body: &str, labels: &[String]) -> Result<i64> 
     let v = match write(ctx, "POST", &url, &json!({ "title": title, "body": body, "labels": labels })) {
         Ok(v) => v,
         // Labels can be refused (for example on repos that restrict them): retry without
-        Err(e) if !labels.is_empty() && !is_paused(&e) && e.to_string() != "stopped by user" => {
+        Err(e) if !labels.is_empty() && !is_paused(&e) && !is_yielded(&e) && e.to_string() != "stopped by user" => {
             write(ctx, "POST", &url, &json!({ "title": title, "body": body }))?
         }
         Err(e) => return Err(e),
@@ -323,10 +356,10 @@ fn copy_comments(ctx: &Ctx, item: &Item, dst_number: i64, since: Option<&str>, s
 
 // ---------- the sync ----------
 
-pub(crate) fn sync_issues(ctx: &Ctx) -> Result<()> {
+pub(crate) fn sync_issues(ctx: &Ctx) -> Result<Ended> {
     if ctx.src_host.is_some() {
         logln!("\nIssues and pull requests: only GitHub sources are supported, skipping.");
-        return Ok(());
+        return Ok(Ended::Finished);
     }
     logln!("\nChecking issues and pull requests...");
     let mut done = 0usize;
@@ -335,12 +368,17 @@ pub(crate) fn sync_issues(ctx: &Ctx) -> Result<()> {
     match result {
         Ok(()) => {
             logln!("  issues and pull requests are up to date ({done} copied or updated this time)");
-            Ok(())
+            Ok(Ended::Finished)
         }
         // Not a failure: what was copied is saved, and the next check carries on from there
         Err(e) if is_paused(&e) => {
             logln!("  {e}\n  Paused after {done} issues/pull requests; the rest continues on the next check.");
-            Ok(())
+            Ok(Ended::Paused)
+        }
+        // Not a failure either: something else is due, so this goes to the back of the queue
+        Err(e) if is_yielded(&e) => {
+            logln!("  Stepped aside after {done} issues/pull requests so the other work can go first; the rest continues afterwards.");
+            Ok(Ended::Yielded)
         }
         Err(e) => Err(e),
     }
@@ -358,9 +396,7 @@ fn copy_items(ctx: &Ctx, done: &mut usize) -> Result<()> {
     let mut last_src = map.keys().max().copied().unwrap_or(0);
 
     for page in 1.. {
-        if cancelled() {
-            bail!("stopped by user");
-        }
+        check_stop()?;
         if page > 1 {
             thread::sleep(READ_GAP);
         }
@@ -369,9 +405,7 @@ fn copy_items(ctx: &Ctx, done: &mut usize) -> Result<()> {
         let full_page = items.len() == 100;
 
         for item in &items {
-            if cancelled() {
-                bail!("stopped by user");
-            }
+            check_stop()?;
             if map.get(&item.number).is_some_and(|(_, updated)| *updated == item.updated_at) {
                 continue; // already copied and unchanged: costs nothing
             }
@@ -418,9 +452,7 @@ fn copy_item(
     // New item. Fill holes (deleted items) so the numbers stay the same as at the source.
     if *identity && item.number > *last_src + 1 {
         for n in (*last_src + 1)..item.number {
-            if cancelled() {
-                bail!("stopped by user");
-            }
+            check_stop()?;
             let made = create(ctx, &format!("(placeholder for missing item #{n})"), "Keeps the numbering the same as the source.", &[])?;
             ctx.store.set_issue_map(&ctx.dst, n, made, "placeholder")?;
             map.insert(n, (made, "placeholder".into()));

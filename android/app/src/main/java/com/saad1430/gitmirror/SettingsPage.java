@@ -56,6 +56,7 @@ final class SettingsPage {
     private final MaterialButtonToggleGroup themeGroup;
     private final MaterialSwitch amoled;
     private final MaterialSwitch logToFile;
+    private final TextView cacheInfo;
     private final ActivityResultLauncher<String> saveBackup;
     private final ActivityResultLauncher<String[]> openBackup;
     private final ActivityResultLauncher<String> saveLog;
@@ -199,6 +200,19 @@ final class SettingsPage {
         });
         root.findViewById(R.id.log_share_file).setOnClickListener(v -> shareLogFile());
         root.findViewById(R.id.quit).setOnClickListener(v -> activity.confirmQuit());
+        cacheInfo = root.findViewById(R.id.cache_info);
+        root.findViewById(R.id.cache_clear).setOnClickListener(v -> new MaterialAlertDialogBuilder(activity)
+                .setTitle("Clear the cache?")
+                .setMessage("This deletes Git Mirror's local copies of your source repositories. Nothing is lost: every mirror "
+                        + "downloads its code again on its next check, which uses some data and time.")
+                .setPositiveButton("Clear cache", (d, w) -> activity.background(
+                        () -> Native.requestObject("clear_cache"),
+                        r -> {
+                            activity.message("Cache cleared (" + r.optString("text", "0 B") + " freed).");
+                            loadCacheSize();
+                        }))
+                .setNegativeButton("Cancel", null)
+                .show());
 
         ((TextView) root.findViewById(R.id.about)).setText("Git Mirror " + versionName());
     }
@@ -206,6 +220,13 @@ final class SettingsPage {
     /** Fills the controls from the saved settings. */
     void load() {
         activity.background(() -> Native.requestObject("settings"), this::bind);
+        loadCacheSize();
+    }
+
+    private void loadCacheSize() {
+        activity.background(() -> Native.requestObject("cache_size"), r -> cacheInfo.setText(
+                "Cache: " + r.optString("text", "0 B") + ". Git Mirror keeps a local copy of each source repository so a check "
+                        + "only downloads what changed. Clearing it frees the space; every mirror downloads its code again on its next check."));
     }
 
     private void bind(JSONObject s) {

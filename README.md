@@ -64,6 +64,13 @@ off). It shows what is new and opens the right download for your system; nothing
 | "Keep files" for a mirror     | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> | <abbr title="no">❌</abbr> (no folder you could reach) |
 | Runs in the background        | tray    | window open | window open | foreground service |
 
+### Managing mirrors
+
+- **Remove several at once:** desktop, press **Select**, tick the mirrors, then **Remove selected**. Android: top-right menu, **Select mirrors to remove** (or "Select several to remove" in a mirror's menu).
+- **Clear the cache:** Settings has a **Clear cache** button (desktop: "Kept files and data"; Android: Troubleshooting). It deletes the local git copies; every mirror downloads its code again on its next check. It is refused while a check is running.
+- **Issues and pull requests** are copied after the code and releases of every mirror have been checked. They never hold up the schedule: when the next scheduled check is due, or you press "Check now" on a mirror, copying steps aside, keeps what it already copied, and carries on afterwards.
+- **Android:** tap a mirror to open or copy its source or destination link, or delete it. Press and hold a mirror, then move it, to change the order mirrors are checked in. A switched-off mirror is shown as a short card in portrait.
+
 ### Android notes
 
 - **Background:** while the app is installed and started, a notification shows that Git-Mirror is running. That

@@ -4,14 +4,14 @@ use crate::account;
 use crate::config::{self, parse_src, validate_dst, Mirror};
 use crate::stats::{self, fmt_bytes, Snapshot};
 use crate::store::{self, Settings, Store};
-use crate::sync::{self, Cmd, Event};
+use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::update;
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ struct Controller {
     data_dir: PathBuf,
     store: Store,
     token: Arc<Mutex<String>>,
-    cmd_tx: Mutex<Sender<Cmd>>,
+    cmd_tx: Mutex<CmdSender>,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -319,12 +319,38 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             c.store.move_mirror(str_arg(args, "dst")?, args["delta"].as_i64().unwrap_or(0).clamp(-1, 1) as i32)?;
             Ok(Value::Null)
         }
+        "reorder" => {
+            let order: Vec<String> = args["order"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+            c.store.set_order(&order)?;
+            Ok(Value::Null)
+        }
         "add_mirror" => add_mirror(args),
         "remove" => {
             let dst = str_arg(args, "dst")?;
             c.store.remove_mirror(dst, args["forget"].as_bool().unwrap_or(false))?;
             with_shared(|s| s.status.remove(dst))?;
             Ok(Value::Null)
+        }
+        "remove_many" => {
+            let dsts: Vec<String> = args["dsts"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+            if dsts.is_empty() {
+                return Err(anyhow!("Pick at least one mirror to remove."));
+            }
+            let removed = c.store.remove_mirrors(&dsts, args["forget"].as_bool().unwrap_or(false))?;
+            with_shared(|s| {
+                for d in &dsts {
+                    s.status.remove(d);
+                }
+            })?;
+            Ok(json!({ "removed": removed }))
+        }
+        "cache_size" => {
+            let bytes = sync::cache_size(&c.data_dir);
+            Ok(json!({ "bytes": bytes, "text": fmt_bytes(bytes) }))
+        }
+        "clear_cache" => {
+            let freed = sync::clear_cache(&c.data_dir)?;
+            Ok(json!({ "freed": freed, "text": fmt_bytes(freed) }))
         }
         "use_token" => {
             use_token(str_arg(args, "token")?.to_string())?;
@@ -716,6 +742,19 @@ mod tests {
         ok("remove", r#"{"dst":"me/one"}"#);
         ok("import", &json!({ "text": backup, "replace": false }).to_string());
         assert_eq!(ok("state", "")["mirrors"].as_array().unwrap().len(), 2);
+
+        ok("reorder", r#"{"order":["me/two","me/one"]}"#);
+        assert_eq!(ok("state", "")["mirrors"][0]["dst"], "me/two");
+        assert!(err("remove_many", r#"{"dsts":[]}"#).contains("at least one"));
+        assert_eq!(ok("remove_many", r#"{"dsts":["me/one","me/two"],"forget":true}"#)["removed"], 2);
+        assert!(ok("state", "")["mirrors"].as_array().unwrap().is_empty());
+
+        std::fs::create_dir_all(dir.join("cache").join("x.git")).unwrap();
+        std::fs::write(dir.join("cache").join("x.git").join("HEAD"), "ref").unwrap();
+        assert_eq!(ok("cache_size", "")["bytes"], 3);
+        ok("clear_cache", "");
+        assert_eq!(ok("cache_size", "")["bytes"], 0);
+        assert!(!dir.join("cache").exists());
 
         assert!(ok("stats", "")["all"]["runs"].is_number());
         assert!(err("check_now", "").contains("Connect your GitHub account"));

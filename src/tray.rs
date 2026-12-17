@@ -1,8 +1,9 @@
 //! System tray icon: hide the window to the tray and control Git-Mirror from its menu.
 //! Windows only; elsewhere the calls fall back to plain window minimizing.
+#[cfg(windows)]
 use crate::sync::Cmd;
+use crate::sync::CmdSender;
 use eframe::egui;
-use std::sync::mpsc::Sender;
 
 /// Whether this system has a tray icon feature in Git-Mirror (Windows only for now).
 pub const AVAILABLE: bool = cfg!(windows);
@@ -21,7 +22,7 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW};
 
     static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
-    static CMD: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
+    static CMD: OnceLock<Mutex<CmdSender>> = OnceLock::new();
     static CTX: OnceLock<egui::Context> = OnceLock::new();
 
     // The tray and its menu items belong to the main thread, which is also where their events arrive.
@@ -65,7 +66,7 @@ mod imp {
         TRAY.with(|t| t.borrow_mut().take());
     }
 
-    pub fn init(hwnd_raw: Option<isize>, cmd_tx: Sender<Cmd>, ctx: egui::Context) {
+    pub fn init(hwnd_raw: Option<isize>, cmd_tx: CmdSender, ctx: egui::Context) {
         let Some(raw) = hwnd_raw else { return };
         HWND_RAW.store(raw, Ordering::SeqCst);
         CMD.set(Mutex::new(cmd_tx)).ok();
@@ -138,7 +139,7 @@ pub fn hwnd_of(cc: &eframe::CreationContext<'_>) -> Option<isize> {
 }
 
 #[cfg(not(windows))]
-pub fn init(_: Option<isize>, _: Sender<Cmd>, _: egui::Context) {}
+pub fn init(_: Option<isize>, _: CmdSender, _: egui::Context) {}
 #[cfg(not(windows))]
 pub fn hide_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
