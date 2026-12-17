@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -18,6 +19,7 @@ import android.view.LayoutInflater;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.TextView;
 
@@ -30,6 +32,8 @@ import androidx.core.content.ContextCompat;
 import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.android.material.checkbox.MaterialCheckBox;
+import com.google.android.material.navigation.NavigationBarView;
+import com.google.android.material.navigationrail.NavigationRailView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton;
 import com.google.android.material.progressindicator.CircularProgressIndicator;
@@ -61,6 +65,8 @@ public class MainActivity extends AppCompatActivity {
     private View content;
     private ExtendedFloatingActionButton fab;
     private BottomNavigationView nav;
+    private NavigationRailView rail;
+    private boolean navSyncing;
 
     private MirrorsPage mirrorsPage;
     private ActivityPage activityPage;
@@ -100,6 +106,7 @@ public class MainActivity extends AppCompatActivity {
         content = findViewById(R.id.content);
         fab = findViewById(R.id.fab_add);
         nav = findViewById(R.id.bottom_nav);
+        rail = findViewById(R.id.nav_rail);
 
         storageSetup = new StorageSetup(this);
         if (!StorageLocation.setupDone(this)) {
@@ -139,18 +146,24 @@ public class MainActivity extends AppCompatActivity {
         if (savedInstanceState != null) {
             page = savedInstanceState.getInt("page", R.id.nav_mirrors);
         }
-        nav.setOnItemSelectedListener(item -> {
-            showPage(item.getItemId());
+        NavigationBarView.OnItemSelectedListener navListener = item -> {
+            if (!navSyncing) {
+                showPage(item.getItemId());
+            }
             return true;
-        });
-        nav.setSelectedItemId(page);
+        };
+        nav.setOnItemSelectedListener(navListener);
+        rail.setOnItemSelectedListener(navListener);
+        limitWidth(statsPage.root, 640);
+        limitWidth(settingsPage.root, 640);
+        applyLayoutMode();
         showPage(page);
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
                 if (page != R.id.nav_mirrors) {
-                    nav.setSelectedItemId(R.id.nav_mirrors);
+                    showPage(R.id.nav_mirrors);
                 } else {
                     // Leave the app but keep mirroring; "Quit" is the way to stop everything
                     moveTaskToBack(true);
@@ -304,6 +317,7 @@ public class MainActivity extends AppCompatActivity {
         activityPage.root.setVisibility(id == R.id.nav_activity ? View.VISIBLE : View.GONE);
         statsPage.root.setVisibility(id == R.id.nav_stats ? View.VISIBLE : View.GONE);
         settingsPage.root.setVisibility(id == R.id.nav_settings ? View.VISIBLE : View.GONE);
+        syncNav(id);
         if (id == R.id.nav_mirrors) {
             fab.show();
         } else {
@@ -320,6 +334,65 @@ public class MainActivity extends AppCompatActivity {
             topProgress.setVisibility(state.optBoolean("busy") && id != R.id.nav_mirrors ? View.VISIBLE : View.GONE);
         }
         updateMenu();
+    }
+
+    /** Keeps the bottom bar and the rail on the same page without either one re-triggering showPage. */
+    private void syncNav(int id) {
+        navSyncing = true;
+        try {
+            if (nav.getSelectedItemId() != id) {
+                nav.setSelectedItemId(id);
+            }
+            if (rail.getSelectedItemId() != id) {
+                rail.setSelectedItemId(id);
+            }
+        } finally {
+            navSyncing = false;
+        }
+    }
+
+    // ---------- adapting to the screen (the activity handles rotation itself, so this runs on every change) ----------
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (mirrorsPage != null) {
+            applyLayoutMode();
+        }
+    }
+
+    /**
+     * Wide screens (any phone on its side, tablets) swap the bottom bar for a rail on the left, which
+     * gives the height back to the content. Cards go into columns, and a short screen gets a small button.
+     */
+    private void applyLayoutMode() {
+        Configuration c = getResources().getConfiguration();
+        boolean wide = c.screenWidthDp >= 600;
+        boolean shortScreen = c.screenHeightDp < 480;
+        rail.setVisibility(wide ? View.VISIBLE : View.GONE);
+        nav.setVisibility(wide ? View.GONE : View.VISIBLE);
+        if (shortScreen) {
+            fab.shrink();
+        } else {
+            fab.extend();
+        }
+        int contentDp = c.screenWidthDp - (wide ? 80 : 0);
+        mirrorsPage.setColumns(Math.max(1, Math.min(3, contentDp / 360)));
+    }
+
+    /** Stops a scrolling page's content stretching across a wide screen: it stays centred, at most maxDp wide. */
+    private static void limitWidth(View scroll, int maxDp) {
+        if (!(scroll instanceof ViewGroup) || ((ViewGroup) scroll).getChildCount() == 0) {
+            return;
+        }
+        View inner = ((ViewGroup) scroll).getChildAt(0);
+        int max = Math.round(maxDp * scroll.getResources().getDisplayMetrics().density);
+        scroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int pad = Math.max(0, ((r - l) - max) / 2);
+            if (inner.getPaddingLeft() != pad || inner.getPaddingRight() != pad) {
+                inner.setPadding(pad, inner.getPaddingTop(), pad, inner.getPaddingBottom());
+            }
+        });
     }
 
     private void updateMenu() {

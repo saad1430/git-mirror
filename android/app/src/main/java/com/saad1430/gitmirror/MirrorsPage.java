@@ -3,7 +3,7 @@ package com.saad1430.gitmirror;
 import android.view.View;
 import android.widget.TextView;
 
-import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.chip.Chip;
@@ -32,6 +32,7 @@ final class MirrorsPage {
     private final com.google.android.material.button.MaterialButton updateGet;
     private JSONObject update;
     private String lastMirrors = "";
+    private final GridLayoutManager grid;
 
     MirrorsPage(MainActivity activity, View root) {
         this.activity = activity;
@@ -66,10 +67,20 @@ final class MirrorsPage {
         root.findViewById(R.id.connect_token).setOnClickListener(v -> activity.showTokenDialog());
 
         RecyclerView list = root.findViewById(R.id.mirror_list);
-        list.setLayoutManager(new LinearLayoutManager(activity));
+        grid = new GridLayoutManager(activity, 1);
+        list.setLayoutManager(grid);
+        // The page scrolls as a whole (see page_mirrors.xml); the list just lays its cards out
+        list.setNestedScrollingEnabled(false);
         list.setItemAnimator(null); // cards are rebound every second; animations would flicker
         adapter = new MirrorAdapter(activity);
         list.setAdapter(adapter);
+    }
+
+    /** Mirror cards per row: one on a phone held upright, more on wide screens. */
+    void setColumns(int columns) {
+        if (grid.getSpanCount() != columns) {
+            grid.setSpanCount(columns);
+        }
     }
 
     void update(JSONObject s) {
