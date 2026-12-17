@@ -735,6 +735,9 @@ mod tests {
 
         let saved = ok("save_settings", r#"{"check_minutes":5000,"skip_metered":true,"unknown":1}"#);
         assert_eq!((saved["check_minutes"].as_u64(), saved["skip_metered"].as_bool()), (Some(1440), Some(true)));
+        assert_eq!(saved["skip_startup_check"].as_bool(), Some(false)); // off unless the user turns it on
+        let saved = ok("save_settings", r#"{"skip_startup_check":true}"#);
+        assert_eq!(saved["skip_startup_check"].as_bool(), Some(true));
 
         let backup = ok("export", "");
         let preview = ok("import_preview", &json!({ "text": backup }).to_string());
