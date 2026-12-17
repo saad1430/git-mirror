@@ -1,68 +1,86 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Horizontal root: [navigation rail, wide screens only] [toolbar / content / bottom bar].
+     MainActivity.applyLayoutMode() shows either the rail or the bottom bar. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:fitsSystemWindows="true"
-    android:orientation="vertical">
+    android:orientation="horizontal">
 
-    <com.google.android.material.appbar.AppBarLayout
-        android:id="@+id/app_bar"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content">
+    <com.google.android.material.navigationrail.NavigationRailView
+        android:id="@+id/nav_rail"
+        android:layout_width="wrap_content"
+        android:layout_height="match_parent"
+        android:visibility="gone"
+        app:labelVisibilityMode="labeled"
+        app:menu="@menu/bottom_nav"
+        app:menuGravity="center" />
 
-        <com.google.android.material.appbar.MaterialToolbar
-            android:id="@+id/toolbar"
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1"
+        android:orientation="vertical">
+
+        <com.google.android.material.appbar.AppBarLayout
+            android:id="@+id/app_bar"
             android:layout_width="match_parent"
-            android:layout_height="?attr/actionBarSize"
-            app:title="Git Mirror" />
+            android:layout_height="wrap_content">
 
-        <com.google.android.material.progressindicator.LinearProgressIndicator
-            android:id="@+id/top_progress"
+            <com.google.android.material.appbar.MaterialToolbar
+                android:id="@+id/toolbar"
+                android:layout_width="match_parent"
+                android:layout_height="?attr/actionBarSize"
+                app:title="Git Mirror" />
+
+            <com.google.android.material.progressindicator.LinearProgressIndicator
+                android:id="@+id/top_progress"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:indeterminate="true"
+                android:visibility="gone" />
+        </com.google.android.material.appbar.AppBarLayout>
+
+        <androidx.coordinatorlayout.widget.CoordinatorLayout
+            android:id="@+id/content"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1">
+
+            <include
+                android:id="@+id/page_mirrors"
+                layout="@layout/page_mirrors" />
+
+            <include
+                android:id="@+id/page_activity"
+                layout="@layout/page_activity"
+                android:visibility="gone" />
+
+            <include
+                android:id="@+id/page_stats"
+                layout="@layout/page_stats"
+                android:visibility="gone" />
+
+            <include
+                android:id="@+id/page_settings"
+                layout="@layout/page_settings"
+                android:visibility="gone" />
+
+            <com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+                android:id="@+id/fab_add"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|end"
+                android:layout_margin="16dp"
+                android:text="Add a mirror"
+                app:icon="@drawable/ic_add" />
+        </androidx.coordinatorlayout.widget.CoordinatorLayout>
+
+        <com.google.android.material.bottomnavigation.BottomNavigationView
+            android:id="@+id/bottom_nav"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:indeterminate="true"
-            android:visibility="gone" />
-    </com.google.android.material.appbar.AppBarLayout>
-
-    <androidx.coordinatorlayout.widget.CoordinatorLayout
-        android:id="@+id/content"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1">
-
-        <include
-            android:id="@+id/page_mirrors"
-            layout="@layout/page_mirrors" />
-
-        <include
-            android:id="@+id/page_activity"
-            layout="@layout/page_activity"
-            android:visibility="gone" />
-
-        <include
-            android:id="@+id/page_stats"
-            layout="@layout/page_stats"
-            android:visibility="gone" />
-
-        <include
-            android:id="@+id/page_settings"
-            layout="@layout/page_settings"
-            android:visibility="gone" />
-
-        <com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
-            android:id="@+id/fab_add"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="bottom|end"
-            android:layout_margin="16dp"
-            android:text="Add a mirror"
-            app:icon="@drawable/ic_add" />
-    </androidx.coordinatorlayout.widget.CoordinatorLayout>
-
-    <com.google.android.material.bottomnavigation.BottomNavigationView
-        android:id="@+id/bottom_nav"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        app:menu="@menu/bottom_nav" />
+            app:menu="@menu/bottom_nav" />
+    </LinearLayout>
 </LinearLayout>
