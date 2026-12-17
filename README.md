@@ -96,7 +96,7 @@ off). It shows what is new and opens the right download for your system; nothing
 | macOS   | `~/Library/Application Support/Git-Mirror/` |
 | Android | the app's private folder (removed when the app is uninstalled) |
 
-It holds `git-mirror.db` (mirrors, settings, history), `cache/` (local git copies), `stats/`, `logs/` (only if you
+It holds `git-mirror.db` (mirrors, settings, history), `cache/` (local git copies; Settings has a **Clear cache** button), `stats/`, `logs/` (only if you
 turn on "Keep logs") and `downloads/` (only for mirrors set to keep files). On desktop, a `git-mirror.db` placed next
 to the program switches Git-Mirror to portable mode; Settings can move your data there for you.
 
@@ -141,7 +141,7 @@ On macOS and Linux:
 ```sh
 export ANDROID_NDK_HOME=/path/to/sdk/ndk/27.2.12479018
 cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release -p git-mirror-android
-gradle -p android assembleRelease -PversionName=0.7.0 -PversionCode=1
+gradle -p android assembleRelease -PversionName=0.8.0 -PversionCode=1
 ```
 
 On Windows PowerShell:
@@ -149,7 +149,7 @@ On Windows PowerShell:
 ```powershell
 $env:ANDROID_NDK_HOME = "C:\path\to\sdk\ndk\27.2.12479018"
 cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release -p git-mirror-android
-gradle -p android assembleRelease -PversionName=0.7.0 -PversionCode=1
+gradle -p android assembleRelease -PversionName=0.8.0 -PversionCode=1
 ```
 
 `-PversionName` should match `version` in `Cargo.toml`. The APK is written to
@@ -178,7 +178,7 @@ export ANDROID_KEY_PASSWORD="the key password"
 export ANDROID_NDK_HOME=/path/to/sdk/ndk/27.2.12479018
 
 cargo ndk --platform 26 -t arm64-v8a -o android/app/src/main/jniLibs build --release -p git-mirror-android
-gradle -p android assembleRelease -PversionName=0.7.0 -PversionCode=1
+gradle -p android assembleRelease -PversionName=0.8.0 -PversionCode=1
 ```
 
 On Windows PowerShell, set the same names before those two build commands:
