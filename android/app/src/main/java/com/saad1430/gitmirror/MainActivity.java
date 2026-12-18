@@ -56,6 +56,8 @@ public class MainActivity extends AppCompatActivity {
 
     /** Survives the screen being recreated (theme change, rotation), so a notice is shown once. */
     private static long lastNoticeId = -1;
+    /** The last answer from the engine, so a rebuilt screen starts with it instead of with empty cards. */
+    private static JSONObject lastState;
 
     final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -99,6 +101,9 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         GitMirrorApp.applyAmoled(this);
         super.onCreate(savedInstanceState);
+        // super.onCreate lets the dynamic-colour support lay its own colours over the theme, which can paint over
+        // the black. The overlay goes on again, after that and before any view is made.
+        GitMirrorApp.applyAmoled(this);
         setContentView(R.layout.activity_main);
 
         toolbar = findViewById(R.id.toolbar);
@@ -159,6 +164,13 @@ public class MainActivity extends AppCompatActivity {
         limitWidth(settingsPage.root, 640);
         applyLayoutMode();
         showPage(page);
+        if (lastState != null) {
+            // A rebuilt screen (theme switch, ...) shows what it knew a moment ago until the first fresh answer
+            // arrives, instead of flashing "sign in" and an empty list
+            state = lastState;
+            mirrorsPage.update(lastState);
+            settingsPage.updateAccount(lastState);
+        }
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -276,6 +288,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void onState(JSONObject s) {
         state = s;
+        lastState = s;
         boolean busy = s.optBoolean("busy");
         String current = optString(s, "current");
         String next = optString(s, "next_check");
@@ -475,6 +488,13 @@ public class MainActivity extends AppCompatActivity {
                 new MaterialAlertDialogBuilder(this)
                         .setTitle("You're on a metered connection")
                         .setMessage("Checking may download and upload release files over mobile data or metered Wi-Fi. Check anyway?")
+                        .setPositiveButton("Check anyway", (d, w) -> check(dst, true))
+                        .setNegativeButton("Not now", null)
+                        .show();
+            } else if (r.optBoolean("battery_saver")) {
+                new MaterialAlertDialogBuilder(this)
+                        .setTitle("Battery saver is on")
+                        .setMessage("You asked Git Mirror to hold back while battery saver is on. A check uses the network and the processor for a while. Check anyway?")
                         .setPositiveButton("Check anyway", (d, w) -> check(dst, true))
                         .setNegativeButton("Not now", null)
                         .show();

@@ -53,6 +53,7 @@ final class SettingsPage {
     private final AutoCompleteTextView interval;
     private final MaterialSwitch skipMetered;
     private final MaterialSwitch skipStartupCheck;
+    private final MaterialSwitch respectBattery;
     private final TextView meteredNow;
     private final MaterialButtonToggleGroup themeGroup;
     private final MaterialSwitch amoled;
@@ -86,6 +87,7 @@ final class SettingsPage {
         interval = root.findViewById(R.id.interval);
         skipMetered = root.findViewById(R.id.skip_metered);
         skipStartupCheck = root.findViewById(R.id.skip_startup_check);
+        respectBattery = root.findViewById(R.id.respect_battery_saver);
         meteredNow = root.findViewById(R.id.metered_now);
         themeGroup = root.findViewById(R.id.theme_group);
         amoled = root.findViewById(R.id.amoled);
@@ -103,6 +105,11 @@ final class SettingsPage {
         skipMetered.setOnCheckedChangeListener((b, on) -> {
             if (!binding) {
                 save(Native.args("skip_metered", on));
+            }
+        });
+        respectBattery.setOnCheckedChangeListener((b, on) -> {
+            if (!binding) {
+                save(Native.args("respect_battery_saver", on));
             }
         });
         skipStartupCheck.setOnCheckedChangeListener((b, on) -> {
@@ -170,7 +177,7 @@ final class SettingsPage {
         // old on/off state when the screen is rebuilt: it does that after bind has finished its work, and it
         // looks like a tap to the listeners. For the AMOLED switch a tap means "rebuild the screen", so after
         // turning it on the restored "on" rebuilt the screen again, and again, until the app was restarted.
-        for (View v : new View[] {skipMetered, skipStartupCheck, logToFile, amoled, updateCheck, updatePre, themeGroup,
+        for (View v : new View[] {skipMetered, skipStartupCheck, respectBattery, logToFile, amoled, updateCheck, updatePre, themeGroup,
                 root.findViewById(R.id.theme_system), root.findViewById(R.id.theme_light), root.findViewById(R.id.theme_dark)}) {
             v.setSaveEnabled(false);
         }
@@ -240,10 +247,22 @@ final class SettingsPage {
         loadCacheSize();
     }
 
+    /**
+     * Measuring the cache walks every file in it, which can take seconds. It runs on a thread of its own: on the
+     * shared request thread it held up the status polling, so the whole screen looked stuck (or signed out)
+     * for as long as the walk took.
+     */
     private void loadCacheSize() {
-        activity.background(() -> Native.requestObject("cache_size"), r -> cacheInfo.setText(
-                "Cache: " + r.optString("text", "0 B") + ". Git Mirror keeps a local copy of each source repository so a check "
-                        + "only downloads what changed. Clearing it frees the space; every mirror downloads its code again on its next check."));
+        new Thread(() -> {
+            try {
+                JSONObject r = Native.requestObject("cache_size");
+                activity.main.post(() -> cacheInfo.setText(
+                        "Cache: " + r.optString("text", "0 B") + ". Git Mirror keeps a local copy of each source repository so a check "
+                                + "only downloads what changed. Clearing it frees the space; every mirror downloads its code again on its next check."));
+            } catch (Native.Failure ignored) {
+                // the line just keeps its old text
+            }
+        }, "git-mirror-cache-size").start();
     }
 
     private void bind(JSONObject s) {
@@ -268,6 +287,7 @@ final class SettingsPage {
 
         skipMetered.setChecked(s.optBoolean("skip_metered"));
         skipStartupCheck.setChecked(s.optBoolean("skip_startup_check"));
+        respectBattery.setChecked(s.optBoolean("respect_battery_saver"));
         logToFile.setChecked(s.optBoolean("log_to_file"));
         amoled.setChecked(s.optBoolean("amoled"));
         updateCheck.setChecked(s.optBoolean("update_check", true));

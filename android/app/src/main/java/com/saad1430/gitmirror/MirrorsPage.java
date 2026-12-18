@@ -11,6 +11,7 @@ import androidx.recyclerview.widget.DefaultItemAnimator;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.ItemTouchHelper;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
 import com.google.android.material.chip.Chip;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
@@ -31,6 +32,8 @@ final class MirrorsPage {
     private final TextView statusDetail;
     private final LinearProgressIndicator statusProgress;
     private final Chip meteredChip;
+    private final Chip batteryChip;
+    private final SwipeRefreshLayout refresh;
     private final View empty;
     private final MirrorAdapter adapter;
     private final View updateCard;
@@ -60,6 +63,7 @@ final class MirrorsPage {
         statusDetail = root.findViewById(R.id.status_detail);
         statusProgress = root.findViewById(R.id.status_progress);
         meteredChip = root.findViewById(R.id.status_metered);
+        batteryChip = root.findViewById(R.id.status_battery);
         empty = root.findViewById(R.id.mirror_empty);
 
         updateCard = root.findViewById(R.id.update_card);
@@ -83,7 +87,19 @@ final class MirrorsPage {
         root.findViewById(R.id.connect_token).setOnClickListener(v -> activity.showTokenDialog());
 
         list = root.findViewById(R.id.mirror_list);
-        scroller = (NestedScrollView) root;
+        scroller = root.findViewById(R.id.mirrors_scroll);
+        // Pull the page down at the top to check every mirror, like pressing "Check now"
+        refresh = (SwipeRefreshLayout) root;
+        refresh.setOnRefreshListener(() -> {
+            JSONObject s = activity.state;
+            if (s != null && s.optBoolean("busy")) {
+                activity.message("A check is already running.");
+            } else {
+                activity.checkNow(null);
+            }
+            // The status card above shows the check itself, so the spinner only has to confirm the pull
+            refresh.postDelayed(() -> refresh.setRefreshing(false), 700);
+        });
         grid = new GridLayoutManager(activity, 1);
         list.setLayoutManager(grid);
         // The page scrolls as a whole (see page_mirrors.xml); the list just lays its cards out
@@ -129,6 +145,7 @@ final class MirrorsPage {
             super.onSelectedChanged(vh, actionState);
             if (vh != null && actionState == ItemTouchHelper.ACTION_STATE_DRAG) {
                 dragging = true;
+                refresh.setEnabled(false); // pulling a card down must not start a check
                 saving = false;
                 orderAtGrab = adapter.order();
                 list.setItemAnimator(new DefaultItemAnimator()); // so the other cards slide out of the way
@@ -143,6 +160,7 @@ final class MirrorsPage {
             vh.itemView.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
             if (dragging) {
                 dragging = false;
+                refresh.setEnabled(true);
                 saveOrder();
             }
         }
@@ -192,6 +210,7 @@ final class MirrorsPage {
 
     private void endDrag() {
         dragging = false;
+        refresh.setEnabled(true);
         saving = false;
         orderAtGrab = null;
         list.setItemAnimator(null); // cards are rebound every second; animations would flicker
@@ -360,6 +379,7 @@ final class MirrorsPage {
         int count = s.optJSONArray("mirrors") == null ? 0 : s.optJSONArray("mirrors").length();
 
         meteredChip.setVisibility(s.optBoolean("metered") ? View.VISIBLE : View.GONE);
+        batteryChip.setVisibility(s.optBoolean("battery_saver") ? View.VISIBLE : View.GONE);
 
         if (busy) {
             statusTitle.setText(current != null ? "Checking " + current : "Checking your mirrors");

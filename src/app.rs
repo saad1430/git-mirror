@@ -5,7 +5,7 @@ use crate::stats::{self, fmt_bytes, Snapshot};
 use crate::store::{parse_backup, Export, Run, Settings, Store, Totals, Usage};
 use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::update::{self, Release};
-use crate::{metered, platform, tray};
+use crate::{battery, metered, platform, tray};
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -106,6 +106,8 @@ pub struct App {
     confirm_clear_cache: bool,
     metered: bool,
     pending_metered: Option<Cmd>,
+    /// Why the check waits for an answer: true for battery saver, false for a metered connection.
+    pending_for_battery: bool,
     totals: Totals,
     base: Snapshot,
     usage: HashMap<String, Usage>,
@@ -201,6 +203,7 @@ impl App {
             confirm_clear_cache: false,
             metered: sync::is_metered_now(),
             pending_metered: None,
+            pending_for_battery: false,
             totals: Totals::default(),
             base: Snapshot::default(),
             usage: HashMap::new(),
@@ -250,10 +253,14 @@ impl App {
         self.last_run = self.store.last_run();
     }
 
-    /// Sends a check request, asking first when the connection is metered and the user asked to avoid that.
+    /// Sends a check request, asking first when the connection is metered or battery saver is on and the user asked to avoid that.
     fn request_check(&mut self, cmd: Cmd) {
         if self.settings.skip_metered && metered::is_metered() {
             self.metered = true;
+            self.pending_for_battery = false;
+            self.pending_metered = Some(cmd);
+        } else if self.settings.respect_battery_saver && battery::is_saving() {
+            self.pending_for_battery = true;
             self.pending_metered = Some(cmd);
         } else {
             self.cmd_tx.send(cmd).ok();
@@ -1130,7 +1137,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.heading("All time");
                 egui::Grid::new("s_all").num_columns(cols).spacing([30.0, 6.0]).show(ui, |ui| {
-                    row(ui, "Checks run", (t.runs as u64 + live.runs).to_string(), "Checks skipped (metered)", t.skipped.to_string());
+                    row(ui, "Checks run", (t.runs as u64 + live.runs).to_string(), "Checks skipped (metered, battery saver)", t.skipped.to_string());
                     row(ui, "Releases copied", (t.releases as u64 + live.releases).to_string(), "Files copied", (t.assets as u64 + live.assets).to_string());
                     row(ui, "Issues and PRs copied", (t.issues as u64 + live.issues).to_string(), "Errors", (t.errors as u64 + live.errors).to_string());
                     row(ui, "Downloaded", fmt_bytes(all_down), "Uploaded", fmt_bytes(all_up));
@@ -1551,6 +1558,23 @@ impl App {
                 .small()
                 .weak(),
             );
+            changed |= ui
+                .checkbox(&mut self.settings.respect_battery_saver, "Skip scheduled checks while battery saver is on")
+                .on_hover_text("Checks you start yourself ask first.")
+                .changed();
+            ui.label(
+                RichText::new(if battery::is_saving() {
+                    "Battery saver is on right now."
+                } else {
+                    "Battery saver is off right now."
+                })
+                .small()
+                .weak(),
+            );
+            changed |= ui
+                .checkbox(&mut self.settings.skip_startup_check, "Don't check when Git-Mirror starts")
+                .on_hover_text("Opens the program without running a check. The first check happens on schedule, or when you press Check now.")
+                .changed();
             if tray::AVAILABLE {
                 changed |= ui
                     .checkbox(&mut self.settings.close_to_tray, "The close button hides Git-Mirror to the tray instead of quitting")
@@ -1886,9 +1910,16 @@ impl App {
 
         if self.pending_metered.is_some() {
             let mut choice = None;
-            egui::Window::new("Metered connection").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label("Your connection is metered (it may have a data limit or cost).");
-                ui.label("A check can download and upload a lot of data. Check anyway?");
+            let for_battery = self.pending_for_battery;
+            let title = if for_battery { "Battery saver is on" } else { "Metered connection" };
+            egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                if for_battery {
+                    ui.label("Battery saver is on, and you asked Git-Mirror to hold back while it is.");
+                    ui.label("A check uses the network and the processor for a while. Check anyway?");
+                } else {
+                    ui.label("Your connection is metered (it may have a data limit or cost).");
+                    ui.label("A check can download and upload a lot of data. Check anyway?");
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Check anyway").clicked() {
                         choice = Some(true);

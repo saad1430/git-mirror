@@ -59,6 +59,7 @@ off). It shows what is new and opens the right download for your system; nothing
 | Tray icon and tray menu       | <abbr title="yes">✅</abbr> | <abbr title="no">❌</abbr> (Minimize) | <abbr title="no">❌</abbr> (Minimize) | <abbr title="no">❌</abbr> |
 | Remember the token            | Credential Manager | Secret Service | Keychain | app-private storage |
 | Metered-connection detection  | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> (NetworkManager) | <abbr title="no">❌</abbr> | <abbr title="yes">✅</abbr> (mobile data, metered Wi-Fi) |
+| Battery-saver detection       | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> (power-profiles-daemon) | <abbr title="yes">✅</abbr> (Low Power Mode) | <abbr title="yes">✅</abbr> |
 | Backup export / import        | file dialogs | file dialogs (portal) | file dialogs | JSON file, share sheet or paste |
 | Log file                      | logs folder | logs folder | logs folder | kept in the app; Save or Share it from Settings |
 | "Keep files" for a mirror     | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> | <abbr title="no">❌</abbr> (no folder you could reach) |
@@ -79,9 +80,32 @@ off). It shows what is new and opens the right download for your system; nothing
 - **Quitting:** **Quit Git-Mirror** (in the notification, the top-right menu, or at the bottom of Settings) stops any
   running check, ends the background service, removes the notification and closes the app. Opening the app again
   starts it again.
+- **The notification** shows what Git-Mirror is doing right now (the mirror, the step and a progress bar) and
+  has **Check now**, which checks every enabled mirror, next to **Quit**. When the connection is metered or battery
+  saver is on, and you asked Git-Mirror to hold back for that, **Check now** in the notification says so instead
+  of checking; the button in the app asks first.
+- **Pull to check:** pull the Mirrors page down from the top to check every mirror.
 - **Battery savers:** some phone makers kill background apps aggressively. If checks stop, exclude Git-Mirror
-  from battery optimization in the system settings (see https://dontkillmyapp.com for your brand).
-- **Metered:** turn on "Skip scheduled checks on a metered connection" in Settings to avoid using mobile data.
+  from battery optimization in the system settings (see https://dontkillmyapp.com for your brand). A sleeping phone
+  is woken for the next scheduled check and kept awake while a check runs. In Doze, Android can still hold back
+  the network until a maintenance window unless Git-Mirror is set to "Unrestricted" for battery use.
+- **Battery saver and metered:** Settings has "Skip scheduled checks while battery saver is on" (desktop too) and
+  "Skip scheduled checks on mobile data and metered Wi-Fi". Both are off until you turn them on.
+- **Start-up check:** turn on "Don't check when the app starts" (desktop too) to open Git-Mirror without running a
+  check. The first check then happens on schedule, or when you press Check now. Off by default.
+- **Play Protect asks to scan, or warns, on every install and update:** Git-Mirror comes as an APK, not from Google
+  Play, and Play Protect treats each new APK as an app it has not seen. Keeping the same signing key for every
+  release (see "Build the Android app yourself") is needed for updates, but it does not make Play Protect stop
+  asking. Pick one:
+  - Tap **More details**, then **Install anyway** each time.
+  - Turn the prompt off for the phone, once: Google Play, your profile picture, **Play Protect**, the gear icon,
+    switch off **Scan apps with Play Protect**. (Turn it back on later if you like; installed apps stay.)
+  - Install from a computer instead, which skips the on-phone prompt: enable USB debugging, run
+    `adb shell settings put global verifier_verify_adb_installs 0` once, then
+    `adb install -r Git-Mirror-VERSION-android-arm64.apk` for each update.
+  Google is also starting to require sideloaded apps to come from a verified developer. Registering the package name
+  and signing key through a free hobbyist account for limited distribution is the way to avoid that warning for your
+  own builds.
 - **The token** is kept in the app's private storage, which other apps cannot read. Android cloud backup is
   switched off for the app so the token is never copied off the phone.
 - **Updating:** install a newer APK over the old one. This only works if both were signed with the same key
