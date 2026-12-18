@@ -8,9 +8,19 @@
         android:visible="false"
         app:showAsAction="ifRoom" />
     <item
+        android:id="@+id/action_invert_selection"
+        android:title="Invert selection"
+        android:visible="false"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_disable_selected"
+        android:title="Turn off selected"
+        android:visible="false"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_remove_selected"
         android:icon="@drawable/ic_delete"
-        android:title="Remove selected"
+        android:title="Delete selected"
         android:visible="false"
         app:showAsAction="always" />
     <item
@@ -26,7 +36,7 @@
         app:showAsAction="ifRoom" />
     <item
         android:id="@+id/action_select"
-        android:title="Select mirrors to remove"
+        android:title="Select"
         android:visible="false"
         app:showAsAction="never" />
     <item
@@ -37,6 +47,6 @@
     <item
         android:id="@+id/action_quit"
         android:icon="@drawable/ic_power"
-        android:title="Quit Git Mirror"
+        android:title="Shutdown"
         app:showAsAction="never" />
 </menu>

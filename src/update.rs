@@ -1,5 +1,7 @@
-//! Looks for a newer Git-Mirror among the GitHub releases of this project. Nothing is installed automatically:
-//! the apps show what is new and link the right download for the system they run on.
+//! Looks for a newer Git-Mirror among the GitHub releases of this project. Nothing is installed without the user
+//! asking: the apps show what is new, and "Update" downloads the right file for the system they run on. On
+//! Windows and for the Linux tarball the desktop app then replaces itself and restarts; the Android app hands the
+//! APK to Android's installer (see ApkUpdater.java).
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -145,6 +147,253 @@ pub fn check(include_pre: bool) -> Result<Option<Release>> {
     Ok(pick(releases, CURRENT, include_pre, asset_suffix()))
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Installing the update (desktop)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Set on the copy that was started by an update. It waits for the old copy to finish closing before it claims
+/// the "only one Git-Mirror runs" lock (see `desktop::run_desktop`).
+#[cfg(not(target_os = "android"))]
+pub const RESTART_ENV: &str = "GIT_MIRROR_RESTARTED_BY_UPDATE";
+
+/// Updates are only ever taken from this project's own release downloads.
+#[cfg(not(target_os = "android"))]
+const DOWNLOAD_PREFIX: &str = "https://github.com/saad1430/git-mirror/releases/download/";
+
+/// What happened after the download.
+#[cfg(not(target_os = "android"))]
+#[derive(Debug)]
+pub enum Installed {
+    /// The new version replaced this one and was started. This copy has to close now.
+    Restart,
+    /// A package for the system's own installer (.deb, .dmg) was downloaded and opened. This copy keeps running.
+    Opened(std::path::PathBuf),
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Debug, PartialEq)]
+enum Kind {
+    /// A plain program file (Windows): swap it in place.
+    Exe,
+    /// The Linux tarball: take the program out of it and swap it in place.
+    Tarball,
+    /// Anything else (.deb, .dmg): open it with the system's installer.
+    Package,
+}
+
+#[cfg(not(target_os = "android"))]
+fn kind_of(file: &str) -> Kind {
+    if file.ends_with(".exe") {
+        Kind::Exe
+    } else if file.ends_with(".tar.gz") {
+        Kind::Tarball
+    } else {
+        Kind::Package
+    }
+}
+
+/// A file name that can't point outside the folder it is saved in.
+#[cfg(not(target_os = "android"))]
+fn plain_name(name: &str) -> Result<&str> {
+    if name.is_empty() || name.contains(['/', '\\', ':']) || name.starts_with('.') {
+        return Err(anyhow!("The release has an unexpected file name: {name}"));
+    }
+    Ok(name)
+}
+
+/// Downloads the update for this system and installs it. `progress(done, total)` is called while downloading.
+/// Blocks, so call it from a background thread.
+#[cfg(not(target_os = "android"))]
+pub fn install(release: &Release, progress: &dyn Fn(u64, Option<u64>)) -> Result<Installed> {
+    let (url, file) = match (&release.download, &release.file) {
+        (Some(u), Some(f)) => (u.as_str(), plain_name(f)?),
+        _ => return Err(anyhow!("This release has no file for your system. Open the release page to get it.")),
+    };
+    if !url.starts_with(DOWNLOAD_PREFIX) {
+        return Err(anyhow!("The download address is not one of this project's releases, so it was not used."));
+    }
+    let dir = std::env::temp_dir().join(format!("git-mirror-update-{}", release.version));
+    std::fs::create_dir_all(&dir).map_err(|e| anyhow!("Could not make a folder for the download: {e}"))?;
+    let archive = dir.join(file);
+    download(url, &archive, progress)?;
+
+    let kind = kind_of(file);
+    match kind {
+        Kind::Exe if cfg!(windows) => {
+            swap_in(&archive)?;
+            restart()?;
+            Ok(Installed::Restart)
+        }
+        Kind::Tarball if cfg!(target_os = "linux") => {
+            let program = unpack_tarball(&archive, &dir)?;
+            swap_in(&program)?;
+            restart()?;
+            Ok(Installed::Restart)
+        }
+        _ => {
+            // A package: leave it where the user will find it and let the system's installer take over
+            let target = dirs::download_dir().unwrap_or_else(|| dir.clone()).join(file);
+            if target != archive {
+                std::fs::copy(&archive, &target).map_err(|e| anyhow!("Could not save {file}: {e}"))?;
+            }
+            crate::platform::open_path(&target).map_err(|e| anyhow!("Downloaded {} but could not open it: {e}", target.display()))?;
+            Ok(Installed::Opened(target))
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn download(url: &str, dest: &std::path::Path, progress: &dyn Fn(u64, Option<u64>)) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::time::Instant;
+
+    let agent = ureq::AgentBuilder::new()
+        .user_agent("git-mirror")
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(60))
+        .redirects(5)
+        .build();
+    let resp = agent.get(url).call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => anyhow!("The download failed: GitHub answered with error {code}."),
+        ureq::Error::Transport(t) => anyhow!("The download failed: {t}"),
+    })?;
+    let total: Option<u64> = resp.header("content-length").and_then(|v| v.parse().ok());
+    let part = dest.with_file_name(format!("{}.part", dest.file_name().and_then(|n| n.to_str()).unwrap_or("update")));
+    let result = (|| -> Result<()> {
+        let mut out = std::fs::File::create(&part).map_err(|e| anyhow!("Could not write the download: {e}"))?;
+        let mut reader = resp.into_reader();
+        let (mut buf, mut done, mut last) = (vec![0u8; 64 * 1024], 0u64, Instant::now());
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| anyhow!("The download was interrupted: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(|e| anyhow!("Could not write the download: {e}"))?;
+            done += n as u64;
+            if last.elapsed() >= Duration::from_millis(150) {
+                progress(done, total);
+                last = Instant::now();
+            }
+        }
+        out.flush().ok();
+        progress(done, total);
+        if let Some(t) = total {
+            if t != done {
+                return Err(anyhow!("The download was cut short ({done} of {t} bytes). Try again."));
+            }
+        }
+        if done < 100_000 {
+            return Err(anyhow!("The downloaded file is too small to be the program. Try again later."));
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        std::fs::remove_file(&part).ok();
+        return Err(e);
+    }
+    std::fs::rename(&part, dest).map_err(|e| anyhow!("Could not finish the download: {e}"))?;
+    Ok(())
+}
+
+/// Takes the program out of the Linux tarball (Git-Mirror-<version>-linux-x64/git-mirror).
+#[cfg(not(target_os = "android"))]
+fn unpack_tarball(archive: &std::path::Path, dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    let out = dir.join("unpacked");
+    std::fs::remove_dir_all(&out).ok();
+    std::fs::create_dir_all(&out)?;
+    let status = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(&out)
+        .status()
+        .map_err(|e| anyhow!("Could not run tar to unpack the update: {e}"))?;
+    if !status.success() {
+        return Err(anyhow!("Could not unpack the update (tar failed)."));
+    }
+    for entry in std::fs::read_dir(&out)?.flatten() {
+        let candidate = entry.path().join("git-mirror");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(anyhow!("The update did not contain the program."))
+}
+
+/// Puts `new` in the place of the running program. Both Windows (rename the running .exe aside) and Linux
+/// (rename over it) allow this while the program runs, so the update needs no installer and no extra helper.
+#[cfg(not(target_os = "android"))]
+fn swap_in(new: &std::path::Path) -> Result<()> {
+    let exe = std::env::current_exe().map_err(|e| anyhow!("Could not find the running program: {e}"))?;
+    let denied = |e: std::io::Error| {
+        anyhow!(
+            "Could not replace {}: {e}. If Git-Mirror is in a protected folder, move it somewhere you can write to, or install the update by hand.",
+            exe.display()
+        )
+    };
+    #[cfg(windows)]
+    {
+        let old = old_copy(&exe);
+        std::fs::remove_file(&old).ok();
+        std::fs::rename(&exe, &old).map_err(denied)?;
+        if let Err(e) = std::fs::copy(new, &exe) {
+            std::fs::remove_file(&exe).ok();
+            std::fs::rename(&old, &exe).ok(); // put the working version back
+            return Err(denied(e));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let staged = exe.with_file_name(".git-mirror.update");
+        std::fs::copy(new, &staged).map_err(denied)?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).map_err(denied)?;
+        if let Err(e) = std::fs::rename(&staged, &exe) {
+            std::fs::remove_file(&staged).ok();
+            return Err(denied(e));
+        }
+    }
+    Ok(())
+}
+
+/// Where Windows keeps the old program while the new one takes its name.
+#[cfg(windows)]
+fn old_copy(exe: &std::path::Path) -> std::path::PathBuf {
+    let mut name = exe.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".old");
+    exe.with_file_name(name)
+}
+
+/// Starts the new program. It waits for this copy to close (see `RESTART_ENV`).
+#[cfg(not(target_os = "android"))]
+fn restart() -> Result<()> {
+    let exe = std::env::current_exe().map_err(|e| anyhow!("Could not find the program to restart: {e}"))?;
+    std::process::Command::new(&exe)
+        .env(RESTART_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| anyhow!("The update is installed, but Git-Mirror could not start again: {e}. Start it by hand."))?;
+    Ok(())
+}
+
+/// Called when the program starts: removes what an earlier update left behind.
+#[cfg(not(target_os = "android"))]
+pub fn clean_up_after_update() {
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        std::fs::remove_file(old_copy(&exe)).ok();
+    }
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with("git-mirror-update-") {
+                std::fs::remove_dir_all(e.path()).ok();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +467,24 @@ mod tests {
         // No file for this system: still offered, with the release page instead
         let r = pick(list(), "0.6.0", false, ".dmg").unwrap();
         assert_eq!((r.version.as_str(), r.download), ("0.6.1", None));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn picks_how_to_install_by_file() {
+        assert_eq!(kind_of("Git-Mirror-0.9.0-windows-x64.exe"), Kind::Exe);
+        assert_eq!(kind_of("Git-Mirror-0.9.0-linux-x64.tar.gz"), Kind::Tarball);
+        assert_eq!(kind_of("git-mirror_0.9.0_amd64.deb"), Kind::Package);
+        assert_eq!(kind_of("Git-Mirror-0.9.0-macos-arm64.dmg"), Kind::Package);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn download_names_cannot_escape_the_folder() {
+        assert!(plain_name("Git-Mirror-0.9.0-windows-x64.exe").is_ok());
+        assert!(plain_name("../evil.exe").is_err());
+        assert!(plain_name("..\\evil.exe").is_err());
+        assert!(plain_name(".hidden").is_err());
+        assert!(plain_name("").is_err());
     }
 }

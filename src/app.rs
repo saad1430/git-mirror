@@ -45,6 +45,10 @@ enum Note {
     Moved(std::result::Result<String, String>),
     /// Ok(None) means this is the newest version. `manual` checks always report back.
     Update { result: std::result::Result<Option<Release>, String>, manual: bool },
+    /// The update file is being downloaded: bytes so far, and the size when the server said.
+    UpdateProgress { done: u64, total: Option<u64> },
+    /// The update was installed (and the app should restart), or why it could not be.
+    UpdateInstalled(std::result::Result<update::Installed, String>),
 }
 
 enum Change {
@@ -145,6 +149,10 @@ pub struct App {
     update_last: Option<Instant>,
     /// The version whose banner was closed with "Later".
     update_dismissed: Option<String>,
+    /// Some while an update is being downloaded and installed: bytes so far and the total.
+    update_progress: Option<(u64, Option<u64>)>,
+    /// The new version is in place and started: close this copy so it can take over.
+    restart_for_update: bool,
 }
 
 impl App {
@@ -234,6 +242,8 @@ impl App {
             update_status: None,
             update_last: None,
             update_dismissed: None,
+            update_progress: None,
+            restart_for_update: false,
         };
         app.refresh_stats();
         let t = app.token_value();
@@ -408,6 +418,26 @@ impl App {
                         Err(e) => self.update_status = Some(format!("Could not check at {at}: {e}")),
                     }
                 }
+                Note::UpdateProgress { done, total } => {
+                    if self.update_progress.is_some() {
+                        self.update_progress = Some((done, total));
+                    }
+                }
+                Note::UpdateInstalled(result) => {
+                    self.update_progress = None;
+                    match result {
+                        Ok(update::Installed::Restart) => self.restart_for_update = true,
+                        Ok(update::Installed::Opened(path)) => {
+                            self.notice = format!(
+                                "Downloaded {} and opened it. Finish the installation, then start Git-Mirror again.",
+                                path.display()
+                            );
+                        }
+                        Err(e) => {
+                            self.notice = format!("Could not update: {e} You can also download it from {}", update::RELEASES_PAGE);
+                        }
+                    }
+                }
             }
         }
         let due = self.update_last.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600));
@@ -451,12 +481,42 @@ impl App {
         ui.add_space(6.0);
     }
 
+    /// Downloads the update in the background and replaces this program with it.
+    fn start_install(&mut self, r: Release) {
+        if self.update_progress.is_some() {
+            return;
+        }
+        self.update_progress = Some((0, None));
+        let tx = self.note_tx.clone();
+        std::thread::spawn(move || {
+            let report = |done, total| {
+                tx.send(Note::UpdateProgress { done, total }).ok();
+            };
+            let result = update::install(&r, &report).map_err(|e| format!("{e:#}"));
+            tx.send(Note::UpdateInstalled(result)).ok();
+        });
+    }
+
     fn update_buttons(&mut self, ui: &mut egui::Ui, r: &Release) {
-        if let (Some(url), Some(file)) = (&r.download, &r.file) {
-            if ui.button(format!("Download {file}")).on_hover_text("Opens the download in your browser. Install it over this version; your mirrors and settings are kept.").clicked()
-                && platform::open_url(url).is_err()
+        if let Some((done, total)) = self.update_progress {
+            ui.spinner();
+            ui.label(match total {
+                Some(t) if t > 0 => format!("Downloading {} ({} of {})", r.version, fmt_bytes(done), fmt_bytes(t)),
+                _ => format!("Downloading {} ({})", r.version, fmt_bytes(done)),
+            });
+        } else if r.download.is_some() {
+            let hover = if cfg!(any(windows, target_os = "linux")) && !r.file.as_deref().unwrap_or("").ends_with(".deb") {
+                "Downloads the new version, replaces this program with it and restarts. Your mirrors and settings are kept."
+            } else {
+                "Downloads the new version and opens it so your system can install it. Your mirrors and settings are kept."
+            };
+            let button = ui.add_enabled(!self.busy, egui::Button::new(format!("Update to {}", r.version)));
+            if button
+                .on_hover_text(hover)
+                .on_disabled_hover_text("A check is running. Update when it has finished.")
+                .clicked()
             {
-                self.notice = format!("Could not open your browser. Download it from {url}");
+                self.start_install(r.clone());
             }
         }
         if ui.button("What's new").clicked() && platform::open_url(&r.page).is_err() {
@@ -1587,7 +1647,7 @@ impl App {
             ui.strong(format!("Updates (this is version {})", update::CURRENT));
             changed |= ui
                 .checkbox(&mut self.settings.update_check, "Check for a new Git-Mirror on start and once a day")
-                .on_hover_text("Asks GitHub for the latest release. Nothing is downloaded or installed without you.")
+                .on_hover_text("Asks GitHub for the latest release. Nothing is downloaded or installed until you press Update.")
                 .changed();
             let pre_changed = ui
                 .checkbox(&mut self.settings.update_prerelease, "Include pre-releases (release candidates such as 0.7.0-rc1)")
@@ -2107,6 +2167,13 @@ fn pick_open(dir: &Path) -> Option<PathBuf> {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+
+        if self.restart_for_update {
+            // The new version is already starting; it takes over as soon as this copy has closed
+            self.restart_for_update = false;
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         if self.applied_theme.as_deref() != Some(self.settings.theme.as_str()) {
             ctx.set_theme(match self.settings.theme.as_str() {

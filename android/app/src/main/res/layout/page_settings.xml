@@ -560,7 +560,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
                     android:backgroundTint="?attr/colorError"
-                    android:text="Quit Git Mirror"
+                    android:text="Shutdown"
                     android:textColor="?attr/colorOnError"
                     app:icon="@drawable/ic_power"
                     app:iconTint="?attr/colorOnError" />

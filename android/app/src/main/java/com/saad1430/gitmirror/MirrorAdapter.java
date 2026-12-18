@@ -128,6 +128,43 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
         activity.selectionChanged();
     }
 
+    /** Ticks what is not ticked and unticks what is. */
+    void invertSelection() {
+        for (JSONObject m : items) {
+            String dst = m.optString("dst");
+            if (!selected.remove(dst)) {
+                selected.add(dst);
+            }
+        }
+        notifyDataSetChanged();
+        activity.selectionChanged();
+    }
+
+    /** Pauses every ticked mirror that is on. The mirrors stay in the list and can be turned on again. */
+    void disableSelected() {
+        List<String> dsts = new ArrayList<>();
+        for (JSONObject m : items) { // in list order
+            String dst = m.optString("dst");
+            if (selected.contains(dst) && m.optBoolean("enabled", true)) {
+                dsts.add(dst);
+            }
+        }
+        if (dsts.isEmpty()) {
+            activity.message("The selected mirrors are already off.");
+            return;
+        }
+        activity.background(() -> {
+            for (String dst : dsts) {
+                Native.request("set_enabled", Native.args("dst", dst, "on", false));
+            }
+            return dsts.size();
+        }, n -> {
+            activity.message(n == 1 ? "Turned off " + dsts.get(0) + "." : "Turned off " + n + " mirrors.");
+            stopSelecting();
+            activity.refresh();
+        });
+    }
+
     private void toggle(String dst, boolean on) {
         if (on) {
             selected.add(dst);
