@@ -27,7 +27,7 @@ import org.json.JSONObject;
  * Does no mirroring itself. While it runs, Android keeps the app's process alive, so the mirroring
  * engine (a thread inside the Rust library) can keep checking on schedule with the screen off.
  * It keeps its notification up to date with what the engine is doing right now, offers "Check now"
- * and "Quit" there, and keeps the phone awake while a check runs and wakes it when one is due.
+ * and "Shutdown" there, and keeps the phone awake while a check runs and wakes it when one is due.
  */
 public class MirrorService extends Service {
     private static final String CHANNEL_ID = "mirroring";
@@ -104,7 +104,7 @@ public class MirrorService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            // "Quit" in the notification: the same kill switch as in the app
+            // "Shutdown" in the notification: the same kill switch as in the app
             stopRefreshing();
             stopForeground(STOP_FOREGROUND_REMOVE);
             GitMirrorApp.quit(this, null);
@@ -340,7 +340,7 @@ public class MirrorService extends Service {
         if (!busy) {
             b.addAction(R.drawable.ic_sync, "Check now", checkIntent); // while a check runs it would do nothing
         }
-        b.addAction(R.drawable.ic_power, "Quit Git Mirror", stopIntent);
+        b.addAction(R.drawable.ic_power, "Shutdown", stopIntent);
         if (percent == 101) {
             b.setProgress(0, 0, true);
         } else if (percent >= 0) {

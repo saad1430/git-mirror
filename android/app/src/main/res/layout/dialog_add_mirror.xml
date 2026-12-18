@@ -34,8 +34,8 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:hint="Into your repo"
-            app:helperText="your-account/repo-name on GitHub">
+            android:hint="Into repo"
+            app:helperText="owner/repo-name on GitHub. The owner can be you or an organization you belong to.">
 
             <com.google.android.material.textfield.TextInputEditText
                 android:id="@+id/add_dst"

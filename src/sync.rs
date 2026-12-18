@@ -1164,14 +1164,56 @@ pub fn create_repo(token: &str, full: &str, private: bool) -> Result<String> {
             "description": "Mirror created by git-mirror",
             "auto_init": false,
         }))
-        .map_err(api_err)?
+        .map_err(|e| create_err(e, owner, name))?
         .json_counted()?;
     Ok(repo.html_url)
+}
+
+/// What to do about the errors GitHub gives when a repo can't be created, mostly seen with organisations.
+fn create_err(e: ureq::Error, owner: &str, name: &str) -> anyhow::Error {
+    let ureq::Error::Status(code, resp) = e else { return e.into() };
+    let body = resp.into_string().unwrap_or_default();
+    let msg = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["message"].as_str().map(String::from))
+        .unwrap_or(body);
+    explain_create_failure(code, &msg, owner, name)
+}
+
+fn explain_create_failure(code: u16, msg: &str, owner: &str, name: &str) -> anyhow::Error {
+    let lower = msg.to_lowercase();
+    if lower.contains("oauth app access restrictions") || lower.contains("third-party") {
+        return anyhow::anyhow!(
+            "the {owner} organization only lets approved apps use its repositories. An owner of {owner} can approve Git-Mirror under Settings > Third-party access, or you can sign in with a personal access token instead (GitHub said {code}: {msg})"
+        );
+    }
+    match code {
+        404 => anyhow::anyhow!(
+            "{owner} was not found as an organization you can reach. Check the spelling, make sure your token can see {owner}, or create the empty repo yourself and untick \"Create the repo for me\" (GitHub said {code}: {msg})"
+        ),
+        403 => anyhow::anyhow!(
+            "you are not allowed to create repositories in {owner}. Ask an owner of {owner} for permission, or create {owner}/{name} yourself and untick \"Create the repo for me\" (GitHub said {code}: {msg})"
+        ),
+        422 if lower.contains("already exists") => anyhow::anyhow!(
+            "{owner}/{name} already exists, but your token can't see it. For an organization repo, make sure the token has access to {owner} (and the \"repo\" permission) (GitHub said {code}: {msg})"
+        ),
+        _ => anyhow::anyhow!("GitHub said {code}: {msg}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explains_organization_failures() {
+        let e = |code, msg| explain_create_failure(code, msg, "my-org", "tool").to_string();
+        assert!(e(403, "the `my-org` organization has enabled OAuth App access restrictions").contains("approve"));
+        assert!(e(404, "Not Found").contains("my-org was not found"));
+        assert!(e(403, "You are not permitted to create repositories.").contains("not allowed"));
+        assert!(e(422, "name already exists on this account").contains("can't see it"));
+        assert!(e(500, "boom").starts_with("GitHub said 500"));
+    }
 
     #[test]
     fn github_asset_has_both_url_fields() {

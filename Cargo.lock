@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "git-mirror"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "android_logger",
  "anyhow",

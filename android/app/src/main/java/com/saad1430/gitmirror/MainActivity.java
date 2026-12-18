@@ -180,7 +180,7 @@ public class MainActivity extends AppCompatActivity {
                 } else if (page != R.id.nav_mirrors) {
                     showPage(R.id.nav_mirrors);
                 } else {
-                    // Leave the app but keep mirroring; "Quit" is the way to stop everything
+                    // Leave the app but keep mirroring; "Shutdown" is the way to stop everything
                     moveTaskToBack(true);
                 }
             }
@@ -433,15 +433,19 @@ public class MainActivity extends AppCompatActivity {
         menu.findItem(R.id.action_quit).setVisible(!selecting);
         menu.findItem(R.id.action_select).setVisible(!selecting && onMirrors && mirrorsPage.mirrorCount() > 1);
         menu.findItem(R.id.action_select_all).setVisible(selecting);
+        menu.findItem(R.id.action_invert_selection).setVisible(selecting);
+        MenuItem disable = menu.findItem(R.id.action_disable_selected);
+        disable.setVisible(selecting);
+        disable.setEnabled(picked > 0);
         MenuItem remove = menu.findItem(R.id.action_remove_selected);
         remove.setVisible(selecting);
         remove.setEnabled(picked > 0);
 
         // While picking mirrors the toolbar turns into a "N selected" bar with an X to leave it
-        toolbar.setTitle(selecting ? (picked == 0 ? "Pick mirrors" : picked + " selected") : "Git Mirror");
+        toolbar.setTitle(selecting ? (picked == 0 ? "Select mirrors" : picked + " selected") : "Git Mirror");
         if (selecting) {
             toolbar.setNavigationIcon(R.drawable.ic_close);
-            toolbar.setNavigationContentDescription("Stop picking");
+            toolbar.setNavigationContentDescription("Stop selecting");
             fab.hide();
         } else {
             toolbar.setNavigationIcon(null);
@@ -461,6 +465,10 @@ public class MainActivity extends AppCompatActivity {
             mirrorsPage.startSelecting(null);
         } else if (id == R.id.action_select_all) {
             mirrorsPage.selectAll();
+        } else if (id == R.id.action_invert_selection) {
+            mirrorsPage.invertSelection();
+        } else if (id == R.id.action_disable_selected) {
+            mirrorsPage.disableSelected();
         } else if (id == R.id.action_remove_selected) {
             mirrorsPage.removeSelected();
         } else if (id == R.id.action_clear_log) {
@@ -679,7 +687,7 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             if (d.isEmpty()) {
-                dstLayout.setError("Which of your repos should they go into?");
+                dstLayout.setError("Which repo should they go into?");
                 return;
             }
             JSONObject args = Native.args("src", s, "dst", d, "issues", issues.isChecked(),
@@ -835,10 +843,10 @@ public class MainActivity extends AppCompatActivity {
     void confirmQuit() {
         new MaterialAlertDialogBuilder(this)
                 .setIcon(R.drawable.ic_power)
-                .setTitle("Quit Git Mirror?")
+                .setTitle("Shut down Git Mirror?")
                 .setMessage("This stops any running check, ends the background service and closes the app. Nothing is checked until you open Git Mirror again.")
-                .setPositiveButton("Quit", (d, w) -> {
-                    message("Stopping Git Mirror…");
+                .setPositiveButton("Shutdown", (d, w) -> {
+                    message("Shutting down Git Mirror…");
                     GitMirrorApp.quit(this, this);
                 })
                 .setNegativeButton("Cancel", null)

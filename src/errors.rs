@@ -40,10 +40,13 @@ fn explain_text(raw: &str) -> Option<String> {
         if t.contains("rate limit") || t.contains("abuse") || t.contains("secondary") {
             return Some("GitHub is limiting requests right now (error 403). Nothing is wrong with your setup. It will retry on the next check.".into());
         }
+        if t.contains("oauth app access restrictions") {
+            return Some("The organization only lets approved apps use its repositories (error 403). An owner of the organization can approve Git-Mirror under the organization's Settings > Third-party access, or you can sign in with a personal access token instead.".into());
+        }
         return Some(if fetching {
             "The source repo refused access (error 403). It may have been made private, removed or blocked by the host, or the host is limiting requests. Open the repo link in a browser to see; if it is private, sign in with a token that can read it.".into()
         } else if pushing || t.contains("resource not accessible") {
-            "GitHub refused to let your token write to the destination repo (error 403). Check that the token has the \"repo\" permission (and \"workflow\" if the source has workflow files), and that you can push to the destination.".into()
+            "GitHub refused to let your token write to the destination repo (error 403). Check that the token has the \"repo\" permission (and \"workflow\" if the source has workflow files), and that you can push to the destination. If the destination belongs to an organization, an owner of it may need to approve Git-Mirror under the organization's Settings > Third-party access, or you can sign in with a personal access token instead.".into()
         } else {
             "GitHub refused the request (error 403). Check that your token is valid and has the \"repo\" permission.".into()
         });

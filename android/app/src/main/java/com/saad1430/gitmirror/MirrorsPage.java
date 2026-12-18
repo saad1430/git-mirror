@@ -28,6 +28,7 @@ final class MirrorsPage {
     private final View connectCard;
     private final TextView connectTitle;
     private final TextView connectBody;
+    private final View statusCard;
     private final TextView statusTitle;
     private final TextView statusDetail;
     private final LinearProgressIndicator statusProgress;
@@ -59,6 +60,7 @@ final class MirrorsPage {
         connectCard = root.findViewById(R.id.connect_card);
         connectTitle = root.findViewById(R.id.connect_title);
         connectBody = root.findViewById(R.id.connect_body);
+        statusCard = root.findViewById(R.id.status_card);
         statusTitle = root.findViewById(R.id.status_title);
         statusDetail = root.findViewById(R.id.status_detail);
         statusProgress = root.findViewById(R.id.status_progress);
@@ -256,6 +258,14 @@ final class MirrorsPage {
         adapter.selectAll();
     }
 
+    void invertSelection() {
+        adapter.invertSelection();
+    }
+
+    void disableSelected() {
+        adapter.disableSelected();
+    }
+
     void removeSelected() {
         adapter.removeSelected();
     }
@@ -360,7 +370,7 @@ final class MirrorsPage {
         if (!tokenSet) {
             connectCard.setVisibility(View.VISIBLE);
             connectTitle.setText("Connect your GitHub account");
-            connectBody.setText("Git Mirror copies releases into repositories you own, so it needs your permission on GitHub. It takes about a minute.");
+            connectBody.setText("Git Mirror copies releases into repositories you can write to, so it needs your permission on GitHub. It takes about a minute.");
         } else if (account.equals("bad")) {
             connectCard.setVisibility(View.VISIBLE);
             connectTitle.setText("GitHub didn't accept your sign-in");
@@ -374,9 +384,16 @@ final class MirrorsPage {
     private void updateStatus(JSONObject s) {
         boolean busy = s.optBoolean("busy");
         String current = MainActivity.optString(s, "current");
-        String next = MainActivity.optString(s, "next_check");
         JSONObject progress = s.optJSONObject("progress");
-        int count = s.optJSONArray("mirrors") == null ? 0 : s.optJSONArray("mirrors").length();
+
+        // The card is only there while something is happening. When idle, the toolbar subtitle already
+        // says when the next check is, so the card would only repeat it.
+        boolean working = busy || s.optBoolean("creating");
+        statusCard.setVisibility(working ? View.VISIBLE : View.GONE);
+        if (!working) {
+            statusProgress.setVisibility(View.GONE);
+            return;
+        }
 
         meteredChip.setVisibility(s.optBoolean("metered") ? View.VISIBLE : View.GONE);
         batteryChip.setVisibility(s.optBoolean("battery_saver") ? View.VISIBLE : View.GONE);
@@ -400,22 +417,10 @@ final class MirrorsPage {
                 statusProgress.setVisibility(View.VISIBLE);
             }
         } else {
+            // Only "creating a repo" gets here: the card is hidden when nothing is happening
             statusProgress.setVisibility(View.GONE);
-            if (s.optBoolean("creating")) {
-                statusTitle.setText("Setting up your new repo");
-                statusDetail.setText("Creating it on GitHub…");
-            } else if (!s.optBoolean("token_set")) {
-                statusTitle.setText("Waiting for your GitHub account");
-                statusDetail.setText("Nothing is copied until you connect.");
-            } else if (count == 0) {
-                statusTitle.setText("Ready");
-                statusDetail.setText("Add a mirror to start copying releases.");
-            } else {
-                statusTitle.setText("Up to date");
-                statusDetail.setText(next != null
-                        ? "Next check at " + next + ". Tap a mirror's “Check now” to check sooner."
-                        : "Waiting for the first check…");
-            }
+            statusTitle.setText("Setting up your new repo");
+            statusDetail.setText("Creating it on GitHub…");
         }
     }
 }

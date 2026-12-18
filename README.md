@@ -40,8 +40,11 @@ allowed to create them for you.
 Every release also publishes `SHA256SUMS.txt` so you can check your download.
 
 **Updates:** every version looks for a newer release on start and once a day (Settings, "Updates"; it can be turned
-off). It shows what is new and opens the right download for your system; nothing is installed without you. Tick
-"Include pre-releases" to also be offered release candidates (such as `0.7.0-rc1`).
+off). It shows what is new; nothing is installed until you press **Update**. On Windows and for the Linux `.tar.gz`
+the desktop app then downloads the new version, replaces itself and restarts, with your mirrors and settings kept
+(the folder it runs from has to be writable; otherwise the error says so). For the Linux `.deb` and the macOS `.dmg`
+it downloads the file and opens it with the system's installer. Android downloads the APK and asks Android to
+install it. Tick "Include pre-releases" to also be offered release candidates (such as `0.7.0-rc1`).
 
 ### What each system needs
 
@@ -77,11 +80,11 @@ off). It shows what is new and opens the right download for your system; nothing
 - **Background:** while the app is installed and started, a notification shows that Git-Mirror is running. That
   is what lets Android keep checking on schedule with the screen off. Leaving the app with Back or Home keeps
   mirroring going.
-- **Quitting:** **Quit Git-Mirror** (in the notification, the top-right menu, or at the bottom of Settings) stops any
+- **Shutting down:** **Shutdown** (in the notification, the top-right menu, or at the bottom of Settings) stops any
   running check, ends the background service, removes the notification and closes the app. Opening the app again
   starts it again.
 - **The notification** shows what Git-Mirror is doing right now (the mirror, the step and a progress bar) and
-  has **Check now**, which checks every enabled mirror, next to **Quit**. When the connection is metered or battery
+  has **Check now**, which checks every enabled mirror, next to **Shutdown**. When the connection is metered or battery
   saver is on, and you asked Git-Mirror to hold back for that, **Check now** in the notification says so instead
   of checking; the button in the app asks first.
 - **Pull to check:** pull the Mirrors page down from the top to check every mirror.

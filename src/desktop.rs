@@ -16,10 +16,25 @@ fn icon() -> eframe::egui::IconData {
     eframe::egui::IconData { rgba: include_bytes!("../assets/icon_128.rgba").to_vec(), width: 128, height: 128 }
 }
 
+/// After an update the old copy is still closing when the new one starts: wait for it instead of handing
+/// over to it and quitting.
+fn claim_after_update() -> bool {
+    for _ in 0..70 {
+        if single::claim() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    false
+}
+
 pub fn run_desktop() -> eframe::Result<()> {
-    if !single::claim() {
+    let restarted_by_update = std::env::var_os(update::RESTART_ENV).is_some();
+    std::env::remove_var(update::RESTART_ENV);
+    if !(if restarted_by_update { claim_after_update() } else { single::claim() }) {
         return Ok(());
     }
+    update::clean_up_after_update();
     gitops::init();
     let exe_dir = std::env::current_exe()
         .ok()
