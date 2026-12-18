@@ -2,6 +2,7 @@
 //! The desktop program (`main.rs`) and the Android app (`android/native`) share this library.
 
 pub mod account;
+pub mod battery;
 #[cfg(not(target_os = "android"))]
 pub mod app;
 pub mod config;

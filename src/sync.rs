@@ -741,12 +741,15 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
         };
         let anchor = ran.unwrap_or_else(Instant::now);
         let mut secs = store.load_settings().check_minutes as u64 * 60;
+        // The schedule is kept on the wall clock as well as on `Instant`. `Instant` stops counting while a phone
+        // is asleep, so on Android a check could come due "later" by as long as the phone slept, and the time
+        // shown for it was never reached. A check is due as soon as either clock says so.
+        let elapsed = chrono::Duration::from_std(anchor.elapsed()).unwrap_or_else(|_| chrono::Duration::zero());
+        let anchor_wall = chrono::Local::now() - elapsed;
         let mut next = anchor + Duration::from_secs(secs);
-        let announce = |next: Instant| {
-            let left = next.saturating_duration_since(Instant::now());
-            emit(Event::NextCheck(Some(chrono::Local::now() + chrono::Duration::seconds(left.as_secs() as i64))));
-        };
-        announce(next);
+        let mut next_wall = anchor_wall + chrono::Duration::seconds(secs as i64);
+        let announce = |at: chrono::DateTime<chrono::Local>| emit(Event::NextCheck(Some(at)));
+        announce(next_wall);
         while rx.try_recv().is_ok() {} // ignore clicks that arrived mid-sync
         let mut ticks = 0u32;
         loop {
@@ -759,7 +762,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                     // Just this one; the schedule for the full check stays as it was
                     sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next));
                     while rx.try_recv().is_ok() {}
-                    announce(next);
+                    announce(next_wall);
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     ticks += 1;
@@ -769,10 +772,11 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                         if now_secs != secs {
                             secs = now_secs;
                             next = anchor + Duration::from_secs(secs);
-                            announce(next);
+                            next_wall = anchor_wall + chrono::Duration::seconds(secs as i64);
+                            announce(next_wall);
                         }
                     }
-                    if Instant::now() >= next {
+                    if Instant::now() >= next || chrono::Local::now() >= next_wall {
                         kind = "scheduled";
                         break;
                     }
@@ -918,18 +922,24 @@ fn sync_all(
 }
 
 /// A check that was due but skipped because the connection is metered.
-fn record_skip(dir: &Path, store: &Store) {
-    let run = Run { started: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), kind: "skipped (metered)".into(), ..Default::default() };
+fn record_skip(dir: &Path, store: &Store, why: &str) {
+    let run = Run { started: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), kind: format!("skipped ({why})"), ..Default::default() };
     store.add_run(&run).ok();
     stats::write_files(dir, store, &run);
     emit(Event::RunFinished);
 }
 
-/// Scheduled and startup checks respect the "skip on metered connections" setting.
+/// Scheduled and startup checks respect the "skip on metered connections" and "battery saver" settings.
 fn run_due(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>, rx: &Receiver<Cmd>, kind: &str) -> Option<Instant> {
-    if store.load_settings().skip_metered && crate::metered::is_metered() {
+    let settings = store.load_settings();
+    if settings.skip_metered && crate::metered::is_metered() {
         logln!("Skipped this check: the connection is metered. (You can change this in Settings.)");
-        record_skip(dir, store);
+        record_skip(dir, store, "metered");
+        return None;
+    }
+    if settings.respect_battery_saver && crate::battery::is_saving() {
+        logln!("Skipped this check: battery saver is on. (You can change this in Settings.)");
+        record_skip(dir, store, "battery saver");
         return None;
     }
     sync_all(client, dir, store, token, rx, None, kind, None)

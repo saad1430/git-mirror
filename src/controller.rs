@@ -418,12 +418,16 @@ fn check(cmd: Cmd, force: bool) -> Result<Value> {
     if token_value().is_empty() {
         return Err(anyhow!("Connect your GitHub account first."));
     }
-    if !force && c.store.load_settings().skip_metered && crate::metered::is_metered() {
+    let settings = c.store.load_settings();
+    if !force && settings.skip_metered && crate::metered::is_metered() {
         with_shared(|s| s.metered = true)?;
-        return Ok(json!({ "metered": true })); // the app asks first, then calls again with force
+        return Ok(json!({ "metered": true, "battery_saver": false })); // the app asks first, then calls again with force
+    }
+    if !force && settings.respect_battery_saver && crate::battery::is_saving() {
+        return Ok(json!({ "metered": false, "battery_saver": true })); // same: the app asks first
     }
     send(cmd)?;
-    Ok(json!({ "metered": false }))
+    Ok(json!({ "metered": false, "battery_saver": false }))
 }
 
 fn mirror_json(m: &Mirror, status: &HashMap<String, String>, current: Option<&str>) -> Value {
@@ -455,6 +459,7 @@ fn state() -> Result<Value> {
     let c = ctl()?;
     let mirrors = c.store.list_mirrors()?;
     let token_set = !token_value().is_empty();
+    let battery_saver = c.store.load_settings().respect_battery_saver && crate::battery::is_saving();
     with_shared(|s| {
         let list: Vec<Value> = mirrors.iter().map(|m| mirror_json(m, &s.status, s.current.as_deref())).collect();
         json!({
@@ -462,7 +467,10 @@ fn state() -> Result<Value> {
             "current": s.current,
             "progress": s.progress.as_ref().map(|(label, frac)| json!({ "label": label, "frac": frac })),
             "next_check": s.next_check.map(|t| t.format("%H:%M").to_string()),
+            // The same moment as a timestamp, so the Android service can set an alarm for it
+            "next_check_ms": s.next_check.map(|t| t.timestamp_millis()),
             "metered": s.metered,
+            "battery_saver": battery_saver,
             "token_set": token_set,
             "account": s.account,
             "login": s.login,
@@ -736,6 +744,7 @@ mod tests {
         let saved = ok("save_settings", r#"{"check_minutes":5000,"skip_metered":true,"unknown":1}"#);
         assert_eq!((saved["check_minutes"].as_u64(), saved["skip_metered"].as_bool()), (Some(1440), Some(true)));
         assert_eq!(saved["skip_startup_check"].as_bool(), Some(false)); // off unless the user turns it on
+        assert_eq!(saved["respect_battery_saver"].as_bool(), Some(false));
         let saved = ok("save_settings", r#"{"skip_startup_check":true}"#);
         assert_eq!(saved["skip_startup_check"].as_bool(), Some(true));
 
