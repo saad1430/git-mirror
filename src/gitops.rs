@@ -117,9 +117,11 @@ pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Resul
 
 /// Sends the default branch and all tags to the destination. Anything the server refuses is reported.
 pub fn push_destination(cache: &Path, dst_url: &str, token: &str, branch: &str) -> Result<()> {
+    let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
     let repo = open_cache(cache).context("opening the local copy of the source")?;
     if repo.find_reference(&format!("refs/heads/{branch}")).is_err() {
-        bail!("the source has no branch called \"{branch}\"");
+        let have = branch_names(cache).unwrap_or_default().join(", ");
+        bail!("the source has no branch called \"{branch}\" (branches found: {})", if have.is_empty() { "none" } else { &have });
     }
     // The branch is never forced, so different history at the destination is refused instead of overwritten.
     // Tags are forced: the source is the truth, and a tag moved upstream must move here too, not fail the sync.

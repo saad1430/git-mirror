@@ -418,21 +418,34 @@ fn guess_default_branch(cache: &Path) -> Option<String> {
         .or_else(|| (names.len() == 1).then(|| names[0].clone()))
 }
 
+/// A branch as a bare name: "refs/heads/main" and "heads/main" both become "main". Radicle seed nodes and git
+/// servers do not all write it the same way.
+fn short_branch(name: &str) -> String {
+    let n = name.trim();
+    let n = n.strip_prefix("refs/").unwrap_or(n);
+    n.strip_prefix("heads/").unwrap_or(n).to_string()
+}
+
 /// `from_remote` is the branch the server's own HEAD points at, when the fetch could tell.
 fn default_branch(ctx: &Ctx, from_remote: Option<String>) -> Result<String> {
     if ctx.kind == SourceKind::Radicle {
-        let doc: Result<serde_json::Value> =
-            with_retry(|| Ok(ctx.src_get(&ctx.src_api()).timeout(Duration::from_secs(60)).call()?.json_counted()?));
-        return match doc {
-            Ok(doc) => radicle_default_branch(&doc),
+        let from_api = match with_retry(|| Ok(ctx.src_get(&ctx.src_api()).timeout(Duration::from_secs(60)).call()?.json_counted()?)) {
+            Ok::<serde_json::Value, anyhow::Error>(doc) => radicle_default_branch(&doc),
             Err(e) => {
                 logln!("  could not ask the seed node for the default branch ({e:#})");
                 None
             }
+        };
+        // Whoever says it first, as long as the fetched copy really has that branch
+        let have = crate::gitops::branch_names(&ctx.cache()).unwrap_or_default();
+        let candidates = [from_api, from_remote, guess_default_branch(&ctx.cache())];
+        for c in candidates.into_iter().flatten().map(|b| short_branch(&b)) {
+            if have.iter().any(|n| *n == c) {
+                return Ok(c);
+            }
+            logln!("  the seed node names \"{c}\" as the default branch, but the copy has no such branch");
         }
-        .or(from_remote)
-        .or_else(|| guess_default_branch(&ctx.cache()))
-        .context("could not tell which branch of the Radicle repository is the default one");
+        bail!("could not tell which branch of the Radicle repository is the default one (branches found: {})", if have.is_empty() { "none".to_string() } else { have.join(", ") });
     }
     let info: RepoInfo = with_retry(|| {
         Ok(ctx.src_get(&ctx.src_api()).timeout(Duration::from_secs(60)).call()?.json_counted()?)
@@ -1290,6 +1303,14 @@ mod tests {
         assert_eq!(radicle_default_branch(&serde_json::json!({ "payloads": {} })), None);
         assert_eq!(radicle_default_branch(&serde_json::json!({ "defaultBranch": "" })), None);
         assert_eq!(radicle_default_branch(&serde_json::json!("nonsense")), None);
+    }
+
+    #[test]
+    fn branch_names_lose_their_ref_prefix() {
+        assert_eq!(short_branch("main"), "main");
+        assert_eq!(short_branch("refs/heads/main"), "main");
+        assert_eq!(short_branch("heads/release/1.x"), "release/1.x");
+        assert_eq!(short_branch(" refs/heads/master "), "master");
     }
 
     #[test]
