@@ -18,7 +18,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:hint="Copy from"
-            app:helperText="owner/repo, or a full link such as https://codeberg.org/owner/repo">
+            app:helperText="owner/repo, or a full link: GitHub, Codeberg, or a Radicle repository (the radicle.network link). Radicle copies code and tags only.">
 
             <com.google.android.material.textfield.TextInputEditText
                 android:id="@+id/add_src"

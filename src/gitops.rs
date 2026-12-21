@@ -47,9 +47,22 @@ fn auth(cb: &mut RemoteCallbacks<'_>, token: Option<String>) {
     });
 }
 
+/// Names of the branches in the local copy of a source repo.
+pub fn branch_names(cache: &Path) -> Result<Vec<String>> {
+    let repo = open_cache(cache).context("opening the local copy of the source")?;
+    let mut names = Vec::new();
+    for b in repo.branches(Some(git2::BranchType::Local))? {
+        if let Some(name) = b?.0.name()? {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
 /// Brings the local cache up to date with the source: all branches and tags, and drops what was deleted upstream.
 /// `token` is only for GitHub sources (it lets private repos the token can read be mirrored).
-pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Result<()> {
+/// Returns the branch the server's own HEAD points at, when it said.
+pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Result<Option<String>> {
     let repo = if cache.join("HEAD").exists() {
         open_cache(cache).context("opening the local copy of the source")?
     } else {
@@ -94,7 +107,12 @@ pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Resul
         logln!("  source repo: nothing new");
     }
     emit(Event::ProgressClear);
-    Ok(())
+    // Only some servers say which branch is the default; nothing depends on this unless the source has no API of its own
+    let head = remote
+        .default_branch()
+        .ok()
+        .and_then(|b| b.as_str().map(|s| s.strip_prefix("refs/heads/").unwrap_or(s).to_string()));
+    Ok(head)
 }
 
 /// Sends the default branch and all tags to the destination. Anything the server refuses is reported.
@@ -257,6 +275,28 @@ mod tests {
         assert!(repo.find_reference("refs/heads/master").is_ok());
         assert!(crate::stats::snapshot().down > 0, "downloaded bytes are counted");
         fetch_source(&cache, "https://github.com/octocat/Hello-World.git", None).unwrap(); // second run: nothing new
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lists_branches_and_reports_the_source_head() {
+        let base = temp("headname");
+        let src = base.join("src");
+        let cache = base.join("cache.git");
+        let repo = Repository::init(&src).unwrap();
+        let first = commit(&repo, "a.txt", "one", "first");
+        let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.branch("other", &repo.find_commit(first).unwrap(), false).unwrap();
+        let head = fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
+        println!("remote head after fetch: {head:?}");
+        let mut names = branch_names(&cache).unwrap();
+        names.sort();
+        let mut want = vec![branch.clone(), "other".to_string()];
+        want.sort();
+        assert_eq!(names, want);
+        if let Some(h) = head {
+            assert_eq!(h, branch); // when the server says, it says the branch HEAD points at
+        }
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -1,5 +1,5 @@
 //! The sync engine. Runs on a background thread and talks to the window through events.
-use crate::config::{parse_src, Mirror};
+use crate::config::{parse_src, Mirror, SourceKind};
 use crate::stats;
 use crate::store::{Run, Signature, Store};
 use anyhow::{bail, Context, Result};
@@ -280,7 +280,8 @@ pub(crate) struct Ctx {
     pub(crate) token: String,
     pub(crate) dir: PathBuf, // folder next to the executable: cache, state, temp files
     pub(crate) src: String,  // source repo path, e.g. "owner/name"
-    pub(crate) src_host: Option<String>, // None = GitHub, Some("codeberg.org") = a Forgejo/Gitea server
+    pub(crate) src_host: Option<String>, // None = GitHub, Some("codeberg.org") = a Forgejo/Gitea server, or a Radicle seed node
+    pub(crate) kind: SourceKind,
     pub(crate) dst: String,  // destination repo, must already exist (empty is best)
     pub(crate) store: Store,
     pub(crate) keep_files: bool,
@@ -306,9 +307,11 @@ impl Ctx {
         }
     }
     fn src_api(&self) -> String {
-        match &self.src_host {
-            Some(h) => format!("https://{h}/api/v1/repos/{}", self.src),
-            None => format!("{API}/repos/{}", self.src),
+        match (&self.src_host, self.kind) {
+            // A seed node's HTTP API names repositories by their full id
+            (Some(h), SourceKind::Radicle) => format!("https://{h}/api/v1/repos/rad:{}", self.src),
+            (Some(h), _) => format!("https://{h}/api/v1/repos/{}", self.src),
+            (None, _) => format!("{API}/repos/{}", self.src),
         }
     }
     fn workdir(&self) -> PathBuf {
@@ -384,7 +387,53 @@ struct RepoInfo {
     default_branch: String,
 }
 
-fn default_branch(ctx: &Ctx) -> Result<String> {
+/// The default branch a Radicle seed node reports. Its HTTP API has changed shape between versions (the name sits at
+/// the top, or under the repository's "payloads"), so this looks for `defaultBranch` wherever it is.
+fn radicle_default_branch(doc: &serde_json::Value) -> Option<String> {
+    fn find(v: &serde_json::Value, depth: u8) -> Option<String> {
+        if depth > 6 {
+            return None;
+        }
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(b) = map.get("defaultBranch").and_then(|b| b.as_str()).filter(|b| !b.is_empty()) {
+                    return Some(b.to_string());
+                }
+                map.values().find_map(|c| find(c, depth + 1))
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(|c| find(c, depth + 1)),
+            _ => None,
+        }
+    }
+    find(doc, 0)
+}
+
+/// When the seed node can't say, the branch the fetched repository most likely uses: `main`, `master`, or its only branch.
+fn guess_default_branch(cache: &Path) -> Option<String> {
+    let names = crate::gitops::branch_names(cache).ok()?;
+    ["main", "master"]
+        .iter()
+        .find(|b| names.iter().any(|n| n == *b))
+        .map(|b| b.to_string())
+        .or_else(|| (names.len() == 1).then(|| names[0].clone()))
+}
+
+/// `from_remote` is the branch the server's own HEAD points at, when the fetch could tell.
+fn default_branch(ctx: &Ctx, from_remote: Option<String>) -> Result<String> {
+    if ctx.kind == SourceKind::Radicle {
+        let doc: Result<serde_json::Value> =
+            with_retry(|| Ok(ctx.src_get(&ctx.src_api()).timeout(Duration::from_secs(60)).call()?.json_counted()?));
+        return match doc {
+            Ok(doc) => radicle_default_branch(&doc),
+            Err(e) => {
+                logln!("  could not ask the seed node for the default branch ({e:#})");
+                None
+            }
+        }
+        .or(from_remote)
+        .or_else(|| guess_default_branch(&ctx.cache()))
+        .context("could not tell which branch of the Radicle repository is the default one");
+    }
     let info: RepoInfo = with_retry(|| {
         Ok(ctx.src_get(&ctx.src_api()).timeout(Duration::from_secs(60)).call()?.json_counted()?)
     })?;
@@ -414,9 +463,9 @@ fn mirror_git(ctx: &Ctx) -> Result<()> {
     logln!("{}", if first { "Getting the source repo (the first time takes longest)..." } else { "Checking the source repo for updates..." });
     // The token only ever goes to GitHub, never to another server
     let src_token = ctx.src_host.is_none().then(|| ctx.token.clone());
-    crate::gitops::fetch_source(&cache, &src_url, src_token)?;
+    let remote_head = crate::gitops::fetch_source(&cache, &src_url, src_token)?;
 
-    let branch = default_branch(ctx)?;
+    let branch = default_branch(ctx, remote_head)?;
     logln!("Sending to {} ...", ctx.dst);
     crate::gitops::push_destination(&cache, &format!("https://github.com/{}.git", ctx.dst), &ctx.token, &branch)
 }
@@ -644,6 +693,11 @@ fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path, prev: Option<&Signatur
 fn run_cycle(ctx: &Ctx, state: &mut State) -> Result<()> {
     check_destination(ctx)?;
     mirror_git(ctx)?;
+    if ctx.kind == SourceKind::Radicle {
+        // Radicle has no releases to copy; the tags that went along with the code are what shows up on GitHub
+        logln!("\nRadicle repositories have no releases, so only the code and its tags were copied.");
+        return Ok(());
+    }
     logln!("\nFetching release list from source...");
     let mut releases: Vec<Release> = list_source_releases(ctx)?.into_iter().filter(|r| !r.draft).collect();
     releases.sort_by_key(|r| chrono::DateTime::parse_from_rfc3339(&r.created_at).map(|d| d.timestamp()).unwrap_or(0)); // oldest first so newest ends up "Latest"
@@ -822,6 +876,8 @@ fn sync_all(
         return None;
     }
     emit(Event::Busy(true));
+    stats::work_begin();
+    crate::selfquit::task_started();
     let (t0, started, before) = (Instant::now(), chrono::Local::now(), stats::snapshot());
     let mut checked = 0i64;
     let mut anchor: Option<Instant> = None;
@@ -917,6 +973,11 @@ fn sync_all(
         emit(Event::RunFinished);
     }
     set_issues_deadline(None);
+    stats::work_end();
+    // "Quit after the next check" starts its countdown here, unless the user stopped the check themselves
+    if !cancelled() {
+        crate::selfquit::task_finished();
+    }
     emit(Event::Busy(false));
     if fixed_next.is_none() { anchor } else { None }
 }
@@ -954,14 +1015,15 @@ struct Checked {
 }
 
 fn make_ctx(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror) -> Result<Ctx> {
-    let (src_host, src) = parse_src(&m.src)?;
+    let source = parse_src(&m.src)?;
     let settings = store.load_settings();
     Ok(Ctx {
         client: client.clone(),
         token: token.to_string(),
         dir: dir.to_path_buf(),
-        src,
-        src_host,
+        src: source.path,
+        src_host: source.host,
+        kind: source.kind,
         dst: m.dst.clone(),
         store: store.clone(),
         keep_files: m.keep_files,
@@ -1213,6 +1275,21 @@ mod tests {
         assert!(e(403, "You are not permitted to create repositories.").contains("not allowed"));
         assert!(e(422, "name already exists on this account").contains("can't see it"));
         assert!(e(500, "boom").starts_with("GitHub said 500"));
+    }
+
+    #[test]
+    fn finds_the_default_branch_in_what_a_radicle_seed_node_says() {
+        let new_shape = serde_json::json!({
+            "rid": "rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b",
+            "payloads": { "xyz.radicle.project": { "data": { "name": "x", "defaultBranch": "main" }, "meta": {} } },
+            "delegates": [], "threshold": 1
+        });
+        assert_eq!(radicle_default_branch(&new_shape).as_deref(), Some("main"));
+        let old_shape = serde_json::json!({ "name": "x", "defaultBranch": "master", "head": "abc", "patches": {} });
+        assert_eq!(radicle_default_branch(&old_shape).as_deref(), Some("master"));
+        assert_eq!(radicle_default_branch(&serde_json::json!({ "payloads": {} })), None);
+        assert_eq!(radicle_default_branch(&serde_json::json!({ "defaultBranch": "" })), None);
+        assert_eq!(radicle_default_branch(&serde_json::json!("nonsense")), None);
     }
 
     #[test]

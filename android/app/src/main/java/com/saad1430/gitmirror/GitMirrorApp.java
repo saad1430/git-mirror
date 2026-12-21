@@ -63,10 +63,34 @@ public class GitMirrorApp extends Application {
             try {
                 JSONObject settings = Native.requestObject("settings");
                 amoled = settings.optBoolean("amoled");
+                remember(settings);
                 applyTheme(settings.optString("theme", "system"));
             } catch (Native.Failure ignored) {
             }
         }
+    }
+
+    /** What swiping a mirror card does (ids as in SwipeAction); read by the mirror list on every touch. */
+    static volatile String swipeRight = "check";
+    static volatile String swipeLeft = "toggle";
+
+    /** Keeps the settings that screens read without asking the engine each time. */
+    static void remember(JSONObject settings) {
+        swipeRight = settings.optString("swipe_right", "check");
+        swipeLeft = settings.optString("swipe_left", "toggle");
+    }
+
+    /**
+     * "Quit after the next check": once its countdown has run out the app shuts down with no question, the same way
+     * the Shutdown button does. Returns true when that has started.
+     */
+    static boolean quitIfDue(Context context, Activity activity, JSONObject state) {
+        JSONObject q = state == null ? null : state.optJSONObject("self_quit");
+        if (q != null && q.optBoolean("due") && !quitting) {
+            quit(context, activity);
+            return true;
+        }
+        return false;
     }
 
     /** "Pure black (AMOLED)": applied by each screen when the dark theme is showing. */

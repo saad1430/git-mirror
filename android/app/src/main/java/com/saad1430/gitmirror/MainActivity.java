@@ -85,6 +85,8 @@ public class MainActivity extends AppCompatActivity {
 
     private AlertDialog signInDialog;
     private boolean signInSeenActive;
+    /** The "closing in N s" message of "Quit after the next check", while its countdown runs. */
+    private Snackbar quitBar;
 
     private final Runnable poll = new Runnable() {
         @Override
@@ -305,6 +307,10 @@ public class MainActivity extends AppCompatActivity {
         topProgress.setVisibility(busy && page != R.id.nav_mirrors ? View.VISIBLE : View.GONE);
         updateMenu();
 
+        if (GitMirrorApp.quitIfDue(this, this, s)) {
+            return; // the countdown ran out: nothing more to show
+        }
+        showSelfQuit(s);
         mirrorsPage.update(s);
         settingsPage.updateAccount(s);
         followUpdateDownload(s);
@@ -323,6 +329,38 @@ public class MainActivity extends AppCompatActivity {
                 message(notice.optString("text"));
             }
         }
+    }
+
+    // ---------- "Quit after the next check" ----------
+
+    /** While the countdown runs, a message that stays on screen says so and offers to cancel. */
+    private void showSelfQuit(JSONObject s) {
+        JSONObject q = s.optJSONObject("self_quit");
+        if (q == null || q.isNull("seconds_left")) {
+            if (quitBar != null) {
+                quitBar.dismiss();
+                quitBar = null;
+            }
+            return;
+        }
+        String text = "Git Mirror shuts down in " + q.optLong("seconds_left") + " s, as you asked.";
+        if (quitBar != null && quitBar.isShownOrQueued()) {
+            quitBar.setText(text); // another message may have taken its place; then it is made again below
+            return;
+        }
+        quitBar = Snackbar.make(content, text, Snackbar.LENGTH_INDEFINITE).setAction("Cancel", v -> cancelSelfQuit());
+        if (fab.isShown()) {
+            quitBar.setAnchorView(fab);
+        }
+        quitBar.show();
+    }
+
+    /** Cancel: stay open, and "Quit after the next check" goes back to off. */
+    void cancelSelfQuit() {
+        background(() -> Native.request("cancel_self_quit"), v -> {
+            message("Staying open. “Quit after the next check” is off again.");
+            refresh();
+        });
     }
 
     // ---------- pages and the toolbar ----------
@@ -721,6 +759,9 @@ public class MainActivity extends AppCompatActivity {
             return null;
         }
         String name = s.substring(slash + 1);
+        if (name.startsWith("rad%3A") || name.startsWith("rad:")) {
+            return null; // a Radicle id says nothing about what the repo is called
+        }
         return name.matches("[A-Za-z0-9._-]+") ? name : null;
     }
 

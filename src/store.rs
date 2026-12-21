@@ -47,6 +47,13 @@ pub struct Usage {
 
 pub type Signature = BTreeMap<String, u64>;
 
+/// What swiping a mirror card can do on Android. These are the ids kept in the settings.
+pub const SWIPE_ACTIONS: [&str; 8] = ["none", "check", "toggle", "open_src", "open_dst", "issues", "select", "remove"];
+
+pub fn is_swipe_action(id: &str) -> bool {
+    SWIPE_ACTIONS.contains(&id)
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -67,6 +74,10 @@ pub struct Settings {
     pub update_check: bool,
     /// Also offer pre-releases (release candidates such as 0.7.0-rc1).
     pub update_prerelease: bool,
+    /// What swiping a mirror card to the right does (Android): one of [`SWIPE_ACTIONS`].
+    pub swipe_right: String,
+    /// What swiping a mirror card to the left does (Android): one of [`SWIPE_ACTIONS`].
+    pub swipe_left: String,
     /// Where kept files go. Empty means the "downloads" folder inside the data folder.
     #[serde(skip_serializing)]
     pub downloads_dir: String,
@@ -85,6 +96,8 @@ impl Default for Settings {
             close_to_tray: false,
             update_check: true,
             update_prerelease: false,
+            swipe_right: "check".into(),
+            swipe_left: "toggle".into(),
             downloads_dir: String::new(),
         }
     }
@@ -341,6 +354,8 @@ impl Store {
             amoled: self.get("amoled").map(|v| v == "1").unwrap_or(d.amoled),
             update_check: self.get("update_check").map(|v| v == "1").unwrap_or(d.update_check),
             update_prerelease: self.get("update_prerelease").map(|v| v == "1").unwrap_or(d.update_prerelease),
+            swipe_right: self.get("swipe_right").filter(|v| is_swipe_action(v)).unwrap_or(d.swipe_right),
+            swipe_left: self.get("swipe_left").filter(|v| is_swipe_action(v)).unwrap_or(d.swipe_left),
             downloads_dir: self.get("downloads_dir").unwrap_or(d.downloads_dir),
         }
     }
@@ -356,6 +371,8 @@ impl Store {
         self.set("close_to_tray", if s.close_to_tray { "1" } else { "0" })?;
         self.set("update_check", if s.update_check { "1" } else { "0" })?;
         self.set("update_prerelease", if s.update_prerelease { "1" } else { "0" })?;
+        self.set("swipe_right", &s.swipe_right)?;
+        self.set("swipe_left", &s.swipe_left)?;
         self.set("downloads_dir", s.downloads_dir.trim())?;
         Ok(())
     }
@@ -617,6 +634,8 @@ mod tests {
             close_to_tray: true,
             update_check: false,
             update_prerelease: true,
+            swipe_right: "open_dst".into(),
+            swipe_left: "remove".into(),
             downloads_dir: String::new(),
         };
         s.save_settings(&st).unwrap();
@@ -624,6 +643,18 @@ mod tests {
         let sig: Signature = [("f.zip".to_string(), 5u64)].into();
         s.mark_done("me/x", "v1", &sig).unwrap();
         assert_eq!(s.load_done("me/x").unwrap().get("v1"), Some(&sig));
+    }
+
+    #[test]
+    fn swipe_actions_default_and_ignore_unknown_values() {
+        let s = temp_store("swipe");
+        let d = s.load_settings();
+        assert_eq!((d.swipe_right.as_str(), d.swipe_left.as_str()), ("check", "toggle"));
+        s.set("swipe_right", "launch_rockets").unwrap();
+        s.set("swipe_left", "none").unwrap();
+        let got = s.load_settings();
+        assert_eq!(got.swipe_right, "check"); // an unknown id falls back to the default
+        assert_eq!(got.swipe_left, "none");
     }
 
     #[test]

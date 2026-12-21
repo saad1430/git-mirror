@@ -34,10 +34,13 @@ public class MirrorService extends Service {
     private static final String ACTION_STOP = "com.saad1430.gitmirror.STOP";
     private static final String ACTION_CHECK = "com.saad1430.gitmirror.CHECK_NOW";
     private static final String ACTION_ALARM = "com.saad1430.gitmirror.CHECK_DUE";
+    private static final String ACTION_KEEP = "com.saad1430.gitmirror.KEEP_RUNNING";
     private static final int NOTIFICATION_ID = 1;
     /** How often the notification is refreshed while a check is running, and while nothing is. */
     private static final long BUSY_MS = 2000;
     private static final long IDLE_MS = 10000;
+    /** While "Quit after the next check" counts down, so the seconds shown are right and it ends on time. */
+    private static final long CLOSING_MS = 1000;
     /** The longest the phone is kept awake without the service renewing it (it renews every refresh while busy). */
     private static final long BUSY_WAKE_MS = 3 * 60 * 1000;
     /** How long an alarm keeps the phone awake: time for the engine to notice the check is due and start it. */
@@ -52,6 +55,7 @@ public class MirrorService extends Service {
     private PendingIntent stopIntent;
     private PendingIntent checkIntent;
     private PendingIntent alarmIntent;
+    private PendingIntent keepIntent;
     private HandlerThread thread;
     private Handler handler;
     private volatile boolean foreground;
@@ -61,6 +65,7 @@ public class MirrorService extends Service {
     private volatile String shownText;
     private volatile int shownProgress = -2;
     private volatile boolean shownBusy;
+    private volatile boolean shownClosing;
     /** The moment the alarm is set for (milliseconds since 1970), 0 for none. */
     private long alarmAt;
     /** The phone is being kept awake because a check is running (as opposed to the short hold after an alarm). */
@@ -122,14 +127,16 @@ public class MirrorService extends Service {
                 this, 1, new Intent(this, MirrorService.class).setAction(ACTION_STOP), immutable);
         checkIntent = PendingIntent.getService(
                 this, 2, new Intent(this, MirrorService.class).setAction(ACTION_CHECK), immutable);
+        keepIntent = PendingIntent.getService(
+                this, 4, new Intent(this, MirrorService.class).setAction(ACTION_KEEP), immutable);
         alarmIntent = PendingIntent.getBroadcast(
                 this, 3, new Intent(this, AlarmReceiver.class).setAction(ACTION_ALARM), immutable);
 
         // Must be on screen within seconds of startForegroundService, so it goes up before any asking. When the
         // service is already running it carries what is shown now, not a "Starting…" that would flash by.
         Notification notification = shownTitle != null
-                ? build(shownTitle, shownText, shownProgress, shownBusy)
-                : build("Git Mirror is running", "Starting…", -1, false);
+                ? build(shownTitle, shownText, shownProgress, shownBusy, shownClosing)
+                : build("Git Mirror is running", "Starting…", -1, false, false);
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
@@ -150,6 +157,8 @@ public class MirrorService extends Service {
         }
         if (ACTION_CHECK.equals(action)) {
             handler.post(this::checkFromNotification);
+        } else if (ACTION_KEEP.equals(action)) {
+            handler.post(this::keepRunning);
         }
         handler.removeCallbacks(refresh);
         handler.post(refresh);
@@ -178,6 +187,23 @@ public class MirrorService extends Service {
             }
         } catch (Native.Failure f) {
             toast(f.getMessage());
+        }
+    }
+
+    /** "Keep running" in the notification while "Quit after the next check" counts down. */
+    private void keepRunning() {
+        if (!GitMirrorApp.engineStarted() || GitMirrorApp.startError != null) {
+            return;
+        }
+        try {
+            Native.request("cancel_self_quit");
+            toast("Staying open. “Quit after the next check” is off again.");
+        } catch (Native.Failure f) {
+            toast(f.getMessage());
+        }
+        if (handler != null) {
+            handler.removeCallbacks(refresh);
+            handler.postDelayed(refresh, 300);
         }
     }
 
@@ -219,6 +245,13 @@ public class MirrorService extends Service {
             return IDLE_MS;
         }
 
+        // "Quit after the next check": when the countdown has run out, shut down the same way the button does
+        if (GitMirrorApp.quitIfDue(this, null, s)) {
+            return IDLE_MS;
+        }
+        JSONObject quit = s.optJSONObject("self_quit");
+        boolean closing = quit != null && !quit.isNull("seconds_left");
+
         boolean busy = s.optBoolean("busy");
         String title;
         String text;
@@ -246,6 +279,9 @@ public class MirrorService extends Service {
         } else if (s.optBoolean("creating")) {
             title = "Git Mirror";
             text = "Creating a repo…";
+        } else if (closing) {
+            title = "Git Mirror is closing";
+            text = "Shutting down in " + quit.optLong("seconds_left") + " s, as you asked. Tap Keep running to cancel.";
         } else {
             title = "Git Mirror is running";
             String nextCheck = optString(s, "next_check");
@@ -257,20 +293,25 @@ public class MirrorService extends Service {
         if (busy) {
             holdAwake(this, BUSY_WAKE_MS);
             awakeForCheck = true;
+        } else if (closing) {
+            // A sleeping phone would not count the seconds down; stay awake just for them
+            holdAwake(this, (quit.optLong("seconds_left") + 5) * 1000);
         } else if (awakeForCheck) {
             awakeForCheck = false;
             letSleep(); // the short hold after an alarm is left to run out on its own
         }
         scheduleAlarm(s.optLong("next_check_ms", 0));
 
-        if (!title.equals(shownTitle) || !text.equals(shownText) || percent != shownProgress || busy != shownBusy) {
+        if (!title.equals(shownTitle) || !text.equals(shownText) || percent != shownProgress || busy != shownBusy
+                || closing != shownClosing) {
             shownTitle = title;
             shownText = text;
             shownProgress = percent;
             shownBusy = busy;
-            manager.notify(NOTIFICATION_ID, build(title, text, percent, busy));
+            shownClosing = closing;
+            manager.notify(NOTIFICATION_ID, build(title, text, percent, busy, closing));
         }
-        return busy ? BUSY_MS : IDLE_MS;
+        return closing ? CLOSING_MS : busy ? BUSY_MS : IDLE_MS;
     }
 
     /**
@@ -328,7 +369,7 @@ public class MirrorService extends Service {
         return v.isEmpty() ? null : v;
     }
 
-    private Notification build(String title, String text, int percent, boolean busy) {
+    private Notification build(String title, String text, int percent, boolean busy, boolean closing) {
         NotificationCompat.Builder b = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_mirror)
                 .setContentTitle(title)
@@ -337,7 +378,9 @@ public class MirrorService extends Service {
                 .setContentIntent(openIntent)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true);
-        if (!busy) {
+        if (closing) {
+            b.addAction(R.drawable.ic_close, "Keep running", keepIntent);
+        } else if (!busy) {
             b.addAction(R.drawable.ic_sync, "Check now", checkIntent); // while a check runs it would do nothing
         }
         b.addAction(R.drawable.ic_power, "Shutdown", stopIntent);

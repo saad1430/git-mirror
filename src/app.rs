@@ -1,11 +1,12 @@
 //! The desktop window (Windows, macOS, Linux).
 use crate::account::{self, DeviceCode, TOKEN_PAGE};
 use crate::config::{forget_token, initial_token, parse_src, save_token, validate_dst, Mirror, CRED_STORE_NAME, HAS_CRED_STORE};
-use crate::stats::{self, fmt_bytes, Snapshot};
+use crate::stats::{self, fmt_bytes, fmt_duration, Snapshot};
 use crate::store::{parse_backup, Export, Run, Settings, Store, Totals, Usage};
 use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::update::{self, Release};
-use crate::{battery, metered, platform, tray};
+use crate::timefmt::{local_datetime, stored_datetime};
+use crate::{battery, metered, platform, selfquit, tray};
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -23,6 +24,10 @@ const DESKTOP_DIALOGS: bool = cfg!(any(windows, target_os = "macos", target_os =
 /// Screens narrower than this (in points) get the phone layout.
 const NARROW_BELOW: f32 = 700.0;
 const GREEN: Color32 = Color32::from_rgb(90, 190, 110);
+
+/// The sections of the Settings tab, in the order they are shown. The list on the left jumps between them.
+const SETTINGS_SECTIONS: [&str; 8] =
+    ["GitHub connection", "Checking", "Appearance", "Files and data", "Backup", "Updates", "This session", "Troubleshooting"];
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -252,6 +257,7 @@ impl App {
         }
         tray::init(tray::hwnd_of(cc), app.cmd_tx.clone(), cc.egui_ctx.clone());
         crate::single::attach(cc.egui_ctx.clone());
+        watch_self_quit(cc.egui_ctx.clone());
         metered::watch();
         Ok(app)
     }
@@ -656,6 +662,21 @@ impl App {
         }
     }
 
+    /// "Quit after the next check" is counting down: shown on every tab, with the chance to cancel.
+    fn self_quit_banner(&mut self, ctx: &egui::Context) {
+        let Some(left) = selfquit::status().seconds_left else { return };
+        egui::TopBottomPanel::bottom("self_quit").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(AMBER, format!("Git-Mirror closes in {left} s, as you asked."));
+                if ui.button("Cancel").clicked() {
+                    selfquit::cancel();
+                }
+            });
+            ui.add_space(4.0);
+        });
+    }
+
     fn progress_bar(&mut self, ctx: &egui::Context) {
         let Some((label, frac)) = self.progress.clone() else { return };
         egui::TopBottomPanel::bottom("progress").show(ctx, |ui| {
@@ -777,11 +798,7 @@ impl App {
     }
 
     fn link_for(src: &str) -> String {
-        match parse_src(src) {
-            Ok((Some(host), path)) => format!("https://{host}/{path}"),
-            Ok((None, path)) => format!("https://github.com/{path}"),
-            Err(_) => src.to_string(),
-        }
+        parse_src(src).map(|s| s.link()).unwrap_or_else(|_| src.to_string())
     }
 
     /// A repo name that shrinks to fit its column, with a copy icon next to it.
@@ -1071,11 +1088,15 @@ impl App {
             ui.label(RichText::new("Copy from").strong().size(15.0));
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_src)
-                    .hint_text("owner/repo   or a full link such as https://codeberg.org/owner/repo")
+                    .hint_text("owner/repo   or a full link (GitHub, Codeberg, Radicle...)")
                     .margin(field_margin)
                     .desired_width(f32::INFINITY),
             );
-            ui.label(RichText::new("The repository whose releases you want to copy. GitHub repos can be written as owner/repo.").small().weak());
+            ui.label(
+                RichText::new("The repository whose releases you want to copy. GitHub repos can be written as owner/repo. Radicle repositories work too: paste their radicle.network link (only the code and tags are copied, since Radicle has no releases).")
+                    .small()
+                    .weak(),
+            );
             ui.add_space(4.0);
 
             ui.label(RichText::new("Into").strong().size(15.0));
@@ -1186,6 +1207,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.heading("Since you opened Git-Mirror");
                 egui::Grid::new("s_session").num_columns(cols).spacing([30.0, 6.0]).show(ui, |ui| {
+                    row(ui, "Started at", local_datetime(&stats::started_at()), "Actual time working", fmt_duration(stats::working_secs()));
                     row(ui, "Checks run", now.runs.to_string(), "Releases copied", now.releases.to_string());
                     row(ui, "Files copied", now.assets.to_string(), "Issues and PRs copied", now.issues.to_string());
                     row(ui, "Downloaded", fmt_bytes(now.down), "Uploaded", fmt_bytes(now.up));
@@ -1201,7 +1223,7 @@ impl App {
                     row(ui, "Releases copied", (t.releases as u64 + live.releases).to_string(), "Files copied", (t.assets as u64 + live.assets).to_string());
                     row(ui, "Issues and PRs copied", (t.issues as u64 + live.issues).to_string(), "Errors", (t.errors as u64 + live.errors).to_string());
                     row(ui, "Downloaded", fmt_bytes(all_down), "Uploaded", fmt_bytes(all_up));
-                    row(ui, "Internet used (total)", fmt_bytes(all_down + all_up), "Counting since", t.first.clone().unwrap_or_else(|| "-".into()));
+                    row(ui, "Internet used (total)", fmt_bytes(all_down + all_up), "Counting since", t.first.as_deref().map(stored_datetime).unwrap_or_else(|| "-".into()));
                 });
             });
             ui.add_space(10.0);
@@ -1214,10 +1236,10 @@ impl App {
                 ui.label(format!("{} mirrors in total: {} on, {} keeping files, {} copying issues and PRs", self.mirrors.len(), on, keep, iss));
                 if let Some(r) = &self.last_run {
                     ui.label(format!(
-                        "Last check: {} ({}), {} s, {} mirrors, {} used",
-                        r.started,
+                        "Last check: {} ({}), took {}, {} mirrors, {} used",
+                        stored_datetime(&r.started),
                         r.kind,
-                        r.seconds,
+                        fmt_duration(r.seconds.max(0) as u64),
                         r.mirrors,
                         fmt_bytes((r.down + r.up) as u64)
                     ));
@@ -1234,7 +1256,7 @@ impl App {
                                     u.releases,
                                     fmt_bytes(u.down as u64),
                                     fmt_bytes(u.up as u64),
-                                    u.last_ok.unwrap_or_else(|| "-".into())
+                                    u.last_ok.as_deref().map(stored_datetime).unwrap_or_else(|| "-".into())
                                 ))
                                 .small()
                                 .weak(),
@@ -1252,7 +1274,7 @@ impl App {
                                 ui.label(u.releases.to_string());
                                 ui.label(fmt_bytes(u.down as u64));
                                 ui.label(fmt_bytes(u.up as u64));
-                                ui.label(u.last_ok.unwrap_or_else(|| "-".into()));
+                                ui.label(u.last_ok.as_deref().map(stored_datetime).unwrap_or_else(|| "-".into()));
                                 ui.end_row();
                             }
                         });
@@ -1330,7 +1352,7 @@ impl App {
     // ---------- settings tab ----------
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
-        const SECTIONS: [&str; 5] = ["General", "Files and data", "GitHub connection", "Backup", "Troubleshooting"];
+        const N: usize = SETTINGS_SECTIONS.len();
 
         // Quick jump list on the left: shows where you are and lets you hop between sections
         if !self.narrow {
@@ -1338,16 +1360,19 @@ impl App {
             ui.add_space(10.0);
             ui.label(RichText::new("JUMP TO").small().weak());
             ui.add_space(6.0);
-            for (i, name) in SECTIONS.iter().enumerate() {
+            for (i, name) in SETTINGS_SECTIONS.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let active = self.settings_active == i;
                     if ui.selectable_label(active, RichText::new(*name).size(15.0)).clicked() {
                         self.settings_jump = Some(i);
                     }
-                    if i == 2 {
+                    if i == 0 {
                         if let Some(ok) = self.gh_ok {
                             paint_status(ui, ok);
                         }
+                    }
+                    if i == 6 && selfquit::status().armed {
+                        ui.colored_label(AMBER, "on"); // the quit switch is easy to forget about
                     }
                 });
                 ui.add_space(2.0);
@@ -1356,7 +1381,7 @@ impl App {
         }
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
-            let mut tops = [0f32; 5];
+            let mut tops = [0f32; N];
             let out = egui::ScrollArea::vertical().id_salt("settings_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 if !self.notice.is_empty() {
                     ui.horizontal_wrapped(|ui| {
@@ -1374,10 +1399,13 @@ impl App {
                         self.settings_jump = None;
                     }
                     match i {
-                        0 => self.general_section(ui),
-                        1 => self.files_section(ui),
-                        2 => self.token_section(ui),
-                        3 => self.backup_section(ui),
+                        0 => self.token_section(ui),
+                        1 => self.checking_section(ui),
+                        2 => self.appearance_section(ui),
+                        3 => self.files_section(ui),
+                        4 => self.backup_section(ui),
+                        5 => self.updates_section(ui),
+                        6 => self.session_section(ui),
                         _ => self.troubleshooting_section(ui),
                     }
                     ui.add_space(10.0);
@@ -1385,7 +1413,7 @@ impl App {
                 ui.add_space(ui.clip_rect().height() * 0.6); // lets the last sections scroll up to the top
             });
             let visible_top = out.inner_rect.top();
-            self.settings_active = (0..5).rev().find(|&i| tops[i] <= visible_top + 14.0).unwrap_or(0);
+            self.settings_active = (0..N).rev().find(|&i| tops[i] <= visible_top + 14.0).unwrap_or(0);
         });
     }
 
@@ -1567,27 +1595,34 @@ impl App {
         self.cmd_tx.send(Cmd::CheckNow).ok();
     }
 
-    fn general_section(&mut self, ui: &mut egui::Ui) {
+    fn appearance_section(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading("General");
+            ui.heading("Appearance");
             let mut changed = false;
             ui.horizontal(|ui| {
-                ui.label("Appearance");
+                ui.label("Theme");
                 for (value, label) in [("system", "Match my computer"), ("light", "Light"), ("dark", "Dark")] {
                     changed |= ui.radio_value(&mut self.settings.theme, value.to_string(), label).changed();
                 }
             });
-            if ui
+            changed |= ui
                 .checkbox(&mut self.settings.amoled, "Pure black background in dark mode (AMOLED)")
                 .on_hover_text("Saves battery on OLED screens. Only has an effect while dark mode is on.")
-                .changed()
-            {
-                changed = true;
+                .changed();
+            if changed {
+                self.save_settings();
             }
-            ui.add_space(4.0);
+        });
+    }
+
+    fn checking_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Checking for new releases");
+            let mut changed = false;
             ui.horizontal(|ui| {
-                ui.label("Check for new releases every");
+                ui.label("Check every");
                 changed |= ui
                     .add(egui::DragValue::new(&mut self.settings.check_minutes).range(1..=1440).suffix(" min"))
                     .on_hover_text("Drag, or double-click and type a number from 1 to 1440 minutes (24 hours)")
@@ -1606,6 +1641,7 @@ impl App {
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(2.0);
+            ui.strong("When to hold back");
             changed |= ui
                 .checkbox(&mut self.settings.skip_metered, "Skip scheduled checks on a metered connection")
                 .on_hover_text("For a phone hotspot or a limited data plan. Checks you start yourself ask first.")
@@ -1631,6 +1667,10 @@ impl App {
                 .small()
                 .weak(),
             );
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.strong("Starting and closing");
             changed |= ui
                 .checkbox(&mut self.settings.skip_startup_check, "Don't check when Git-Mirror starts")
                 .on_hover_text("Opens the program without running a check. The first check happens on schedule, or when you press Check now.")
@@ -1640,12 +1680,18 @@ impl App {
                     .checkbox(&mut self.settings.close_to_tray, "The close button hides Git-Mirror to the tray instead of quitting")
                     .changed();
             }
+            if changed {
+                self.save_settings();
+            }
+        });
+    }
 
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(2.0);
-            ui.strong(format!("Updates (this is version {})", update::CURRENT));
-            changed |= ui
+    fn updates_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Updates");
+            ui.label(format!("This is version {}.", update::CURRENT));
+            let mut changed = ui
                 .checkbox(&mut self.settings.update_check, "Check for a new Git-Mirror on start and once a day")
                 .on_hover_text("Asks GitHub for the latest release. Nothing is downloaded or installed until you press Update.")
                 .changed();
@@ -1677,10 +1723,34 @@ impl App {
         });
     }
 
+    /// Things that only last until Git-Mirror is closed: none of this is saved.
+    fn session_section(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("This session");
+            let mut quit_after = selfquit::status().armed;
+            if ui
+                .checkbox(&mut quit_after, "Quit Git-Mirror after the next check")
+                .on_hover_text("Closes the program by itself once a check has finished. Off every time Git-Mirror starts.")
+                .changed()
+            {
+                selfquit::set_armed(quit_after);
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Only for this session; it is off whenever Git-Mirror starts. When a check finishes (or, if none is running, the next one does), you get {} seconds to cancel. After that Git-Mirror closes without asking.",
+                    selfquit::GRACE_SECS
+                ))
+                .small()
+                .weak(),
+            );
+        });
+    }
+
     fn files_section(&mut self, ui: &mut egui::Ui) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading("Kept files and data");
+            ui.heading("Files and data");
             ui.label("Downloaded release files are deleted after they are uploaded, unless you tick \"Keep files\" for a mirror.");
             ui.add_space(4.0);
             let default_dir = sync::downloads_root(&self.data_dir, &Settings::default());
@@ -2042,6 +2112,20 @@ impl App {
     }
 }
 
+/// Wakes the window when "quit after the next check" runs out, so it can close itself. A window hidden in the tray
+/// may not get to draw at all; if the program is still there ten seconds later, it ends here instead of staying
+/// behind with nobody able to see it.
+fn watch_self_quit(ctx: egui::Context) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if selfquit::status().due {
+            ctx.request_repaint();
+            std::thread::sleep(Duration::from_secs(10));
+            std::process::exit(0);
+        }
+    });
+}
+
 /// A green tick (ok) or a red cross, drawn by hand so it never depends on a font.
 fn paint_status(ui: &mut egui::Ui, ok: bool) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
@@ -2168,6 +2252,12 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
 
+        if selfquit::status().due {
+            // The countdown ran out with no answer: close, without asking anything
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
         if self.restart_for_update {
             // The new version is already starting; it takes over as soon as this copy has closed
             self.restart_for_update = false;
@@ -2217,6 +2307,7 @@ impl eframe::App for App {
             self.bottom_nav(ctx);
         }
         self.progress_bar(ctx);
+        self.self_quit_banner(ctx);
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Mirrors => self.mirrors_tab(ui),
             Tab::Log => self.log_tab(ui),

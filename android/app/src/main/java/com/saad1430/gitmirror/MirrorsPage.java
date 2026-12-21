@@ -1,11 +1,15 @@
 package com.saad1430.gitmirror;
 
 import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.appcompat.content.res.AppCompatResources;
 import androidx.core.widget.NestedScrollView;
 import androidx.recyclerview.widget.DefaultItemAnimator;
 import androidx.recyclerview.widget.GridLayoutManager;
@@ -14,6 +18,7 @@ import androidx.recyclerview.widget.RecyclerView;
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
 import com.google.android.material.chip.Chip;
+import com.google.android.material.color.MaterialColors;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
 
 import org.json.JSONArray;
@@ -49,6 +54,12 @@ final class MirrorsPage {
     private final NestedScrollView scroller;
     /** A card is being dragged: the list must not be rebuilt under the finger. */
     private boolean dragging;
+    /** A card is being swiped: same rule. */
+    private boolean swiping;
+    /** The finger has gone far enough that letting go would run the action (it ticks once when that happens). */
+    private boolean swipeArmed;
+    private final Paint swipeBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint swipeText = new Paint(Paint.ANTI_ALIAS_FLAG);
     /** The new order was sent to the engine; wait for a state that shows it before rebuilding the list. */
     private boolean saving;
     private int staleStates;
@@ -112,7 +123,10 @@ final class MirrorsPage {
         new ItemTouchHelper(dragCallback).attachToRecyclerView(list);
     }
 
-    /** Press and hold a card, then move it: the mirrors are checked in the order they are listed. */
+    /**
+     * Press and hold a card, then move it: the mirrors are checked in the order they are listed.
+     * Swipe a card sideways: the action chosen in Settings for that direction (see SwipeAction).
+     */
     private final ItemTouchHelper.Callback dragCallback = new ItemTouchHelper.Callback() {
         @Override
         public boolean isLongPressDragEnabled() {
@@ -121,7 +135,7 @@ final class MirrorsPage {
 
         @Override
         public boolean isItemViewSwipeEnabled() {
-            return false;
+            return !adapter.isSelecting();
         }
 
         @Override
@@ -130,7 +144,21 @@ final class MirrorsPage {
             if (grid.getSpanCount() > 1) {
                 flags |= ItemTouchHelper.LEFT | ItemTouchHelper.RIGHT;
             }
-            return makeMovementFlags(flags, 0);
+            int swipe = 0;
+            if (!adapter.isSelecting()) {
+                if (SwipeAction.of(GitMirrorApp.swipeRight) != SwipeAction.NONE) {
+                    swipe |= ItemTouchHelper.RIGHT;
+                }
+                if (SwipeAction.of(GitMirrorApp.swipeLeft) != SwipeAction.NONE) {
+                    swipe |= ItemTouchHelper.LEFT;
+                }
+            }
+            return makeMovementFlags(flags, swipe);
+        }
+
+        @Override
+        public float getSwipeThreshold(@NonNull RecyclerView.ViewHolder vh) {
+            return 0.4f;
         }
 
         @Override
@@ -140,11 +168,22 @@ final class MirrorsPage {
         }
 
         @Override
-        public void onSwiped(@NonNull RecyclerView.ViewHolder vh, int direction) {}
+        public void onSwiped(@NonNull RecyclerView.ViewHolder vh, int direction) {
+            int position = vh.getBindingAdapterPosition();
+            SwipeAction action = SwipeAction.of(direction == ItemTouchHelper.RIGHT ? GitMirrorApp.swipeRight : GitMirrorApp.swipeLeft);
+            adapter.swiped(position, action);
+            // The card does not leave the list: put it back where it was
+            adapter.notifyItemChanged(position);
+        }
 
         @Override
         public void onSelectedChanged(RecyclerView.ViewHolder vh, int actionState) {
             super.onSelectedChanged(vh, actionState);
+            if (vh != null && actionState == ItemTouchHelper.ACTION_STATE_SWIPE) {
+                swiping = true;
+                swipeArmed = false;
+                refresh.setEnabled(false);
+            }
             if (vh != null && actionState == ItemTouchHelper.ACTION_STATE_DRAG) {
                 dragging = true;
                 refresh.setEnabled(false); // pulling a card down must not start a check
@@ -160,6 +199,12 @@ final class MirrorsPage {
         public void clearView(@NonNull RecyclerView rv, @NonNull RecyclerView.ViewHolder vh) {
             super.clearView(rv, vh);
             vh.itemView.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+            if (swiping) {
+                swiping = false;
+                swipeArmed = false;
+                refresh.setEnabled(true);
+                lastMirrors = ""; // show whatever the engine says next
+            }
             if (dragging) {
                 dragging = false;
                 refresh.setEnabled(true);
@@ -170,12 +215,65 @@ final class MirrorsPage {
         @Override
         public void onChildDraw(@NonNull Canvas c, @NonNull RecyclerView rv, @NonNull RecyclerView.ViewHolder vh,
                                 float dX, float dY, int actionState, boolean active) {
+            if (actionState == ItemTouchHelper.ACTION_STATE_SWIPE && dX != 0) {
+                drawSwipe(c, vh, dX);
+            }
             super.onChildDraw(c, rv, vh, dX, dY, actionState, active);
             if (active && actionState == ItemTouchHelper.ACTION_STATE_DRAG) {
                 scrollWithCard(vh.itemView);
             }
         }
     };
+
+    /** What shows behind a card as it is swiped: the action's colour, icon and name, brighter once letting go would run it. */
+    private void drawSwipe(Canvas c, RecyclerView.ViewHolder vh, float dX) {
+        View card = vh.itemView;
+        boolean toRight = dX > 0;
+        SwipeAction action = SwipeAction.of(toRight ? GitMirrorApp.swipeRight : GitMirrorApp.swipeLeft);
+        if (action == SwipeAction.NONE) {
+            return;
+        }
+        float d = card.getResources().getDisplayMetrics().density;
+        boolean far = Math.abs(dX) >= card.getWidth() * 0.4f;
+        if (far && !swipeArmed) {
+            card.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        }
+        swipeArmed = far;
+
+        boolean danger = action == SwipeAction.REMOVE;
+        int bg = MaterialColors.getColor(card, danger
+                ? com.google.android.material.R.attr.colorErrorContainer
+                : com.google.android.material.R.attr.colorSecondaryContainer);
+        int fg = MaterialColors.getColor(card, danger
+                ? com.google.android.material.R.attr.colorOnErrorContainer
+                : com.google.android.material.R.attr.colorOnSecondaryContainer);
+        swipeBg.setColor(bg);
+        swipeText.setColor(fg);
+        swipeText.setTextSize(14 * card.getResources().getDisplayMetrics().scaledDensity);
+        swipeText.setFakeBoldText(far);
+
+        float left = toRight ? card.getLeft() : card.getRight() + dX;
+        float right = toRight ? card.getLeft() + dX : card.getRight();
+        c.save();
+        c.clipRect(left, card.getTop(), right, card.getBottom());
+        c.drawRoundRect(new RectF(card.getLeft(), card.getTop(), card.getRight(), card.getBottom()), 12 * d, 12 * d, swipeBg);
+
+        float centre = (card.getTop() + card.getBottom()) / 2f;
+        int size = Math.round(24 * d);
+        String label = action.shortLabel(adapter.itemAt(vh.getBindingAdapterPosition()));
+        float textWidth = swipeText.measureText(label);
+        float iconX = toRight ? card.getLeft() + 20 * d : card.getRight() - 20 * d - size;
+        float textX = toRight ? iconX + size + 8 * d : iconX - 8 * d - textWidth;
+        Drawable icon = action.icon == 0 ? null : AppCompatResources.getDrawable(card.getContext(), action.icon);
+        if (icon != null) {
+            icon = icon.mutate();
+            icon.setTint(fg);
+            icon.setBounds(Math.round(iconX), Math.round(centre - size / 2f), Math.round(iconX) + size, Math.round(centre + size / 2f));
+            icon.draw(c);
+        }
+        c.drawText(label, textX, centre - (swipeText.ascent() + swipeText.descent()) / 2f, swipeText);
+        c.restore();
+    }
 
     /** The whole page scrolls (not the list), so the list can't scroll for a card held at the screen's edge: do it here. */
     private void scrollWithCard(View card) {
@@ -288,8 +386,8 @@ final class MirrorsPage {
             mirrors = new JSONArray();
         }
         String raw = mirrors.toString();
-        // While a card is held, or until the engine reports the order that was just saved, the list stays as it is
-        boolean hold = dragging;
+        // While a card is held or swiped, or until the engine reports the order that was just saved, the list stays as it is
+        boolean hold = dragging || swiping;
         if (saving) {
             if (sameOrder(mirrors, adapter.order()) || ++staleStates > 5) {
                 endDrag();
