@@ -2,10 +2,11 @@
 //! name and JSON arguments, and get JSON back: `{"ok":true,"value":...}` or `{"ok":false,"error":"..."}`.
 use crate::account;
 use crate::config::{self, parse_src, validate_dst, Mirror};
-use crate::stats::{self, fmt_bytes, Snapshot};
+use crate::stats::{self, fmt_bytes, fmt_duration, Snapshot};
 use crate::store::{self, Settings, Store};
 use crate::sync::{self, Cmd, CmdSender, Event};
-use crate::update;
+use crate::timefmt::parse_stored;
+use crate::{selfquit, update};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -89,6 +90,7 @@ fn start_with(data_dir: PathBuf, initial: String) -> Result<()> {
     if CONTROLLER.get().is_some() {
         return Ok(());
     }
+    stats::mark_started();
     let store = Store::open(db_path(&data_dir)).context("could not open the database")?;
     let settings = store.load_settings();
     if settings.log_to_file {
@@ -405,6 +407,15 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             shutdown();
             Ok(Value::Null)
         }
+        // "Quit after the next check": lasts until the program ends, and is never saved
+        "self_quit" => {
+            selfquit::set_armed(args["on"].as_bool().unwrap_or(false));
+            Ok(self_quit_json())
+        }
+        "cancel_self_quit" => {
+            selfquit::cancel();
+            Ok(self_quit_json())
+        }
         "check_update" => {
             std::thread::spawn(|| check_for_update(true));
             Ok(Value::Null)
@@ -448,11 +459,12 @@ fn mirror_json(m: &Mirror, status: &HashMap<String, String>, current: Option<&st
 }
 
 fn source_link(src: &str) -> String {
-    match parse_src(src) {
-        Ok((Some(host), path)) => format!("https://{host}/{path}"),
-        Ok((None, path)) => format!("https://github.com/{path}"),
-        Err(_) => src.to_string(),
-    }
+    parse_src(src).map(|s| s.link()).unwrap_or_else(|_| src.to_string())
+}
+
+fn self_quit_json() -> Value {
+    let q = selfquit::status();
+    json!({ "armed": q.armed, "seconds_left": q.seconds_left, "due": q.due })
 }
 
 fn state() -> Result<Value> {
@@ -489,6 +501,7 @@ fn state() -> Result<Value> {
             "update_checking": s.update_checking,
             "update_error": s.update_error,
             "update_checked": s.update_checked,
+            "self_quit": self_quit_json(),
         })
     })
 }
@@ -620,6 +633,12 @@ fn save_settings(args: &Value) -> Result<Value> {
     let mut next: Settings = serde_json::from_value(merged)?;
     next.downloads_dir = current.downloads_dir; // not part of the JSON on purpose
     next.check_minutes = next.check_minutes.clamp(1, 1440);
+    if !store::is_swipe_action(&next.swipe_right) {
+        next.swipe_right = current.swipe_right.clone();
+    }
+    if !store::is_swipe_action(&next.swipe_left) {
+        next.swipe_left = current.swipe_left.clone();
+    }
     c.store.save_settings(&next)?;
     if next.log_to_file != current.log_to_file {
         let path = c.data_dir.join("logs").join("git-mirror.log");
@@ -627,6 +646,11 @@ fn save_settings(args: &Value) -> Result<Value> {
         sync::log(if next.log_to_file { "Keeping a log file.".into() } else { "Stopped keeping a log file.".into() });
     }
     Ok(serde_json::to_value(next)?)
+}
+
+/// A stored local time as milliseconds since 1970.
+fn ms_of(stored: &str) -> Option<i64> {
+    parse_stored(stored).map(|d| d.timestamp_millis())
 }
 
 fn stats() -> Result<Value> {
@@ -648,25 +672,32 @@ fn stats() -> Result<Value> {
                 "down": fmt_bytes(u.down as u64),
                 "up": fmt_bytes(u.up as u64),
                 "last_ok": u.last_ok,
+                "last_ok_ms": u.last_ok.as_deref().and_then(ms_of),
             })
         })
         .collect();
     let all_down = t.down as u64 + live.down;
     let all_up = t.up as u64 + live.up;
+    let started = stats::started_at();
+    // Times come twice: as text (how they are stored) and as milliseconds since 1970. The Android screen turns the
+    // milliseconds into the phone's own date and time format; the text is what older screens know.
     Ok(json!({
         "session": {
             "runs": now.runs, "releases": now.releases, "assets": now.assets, "issues": now.issues,
             "down": fmt_bytes(now.down), "up": fmt_bytes(now.up), "total": fmt_bytes(now.total()), "errors": now.errors,
+            "started_ms": started.timestamp_millis(),
+            "working_secs": stats::working_secs(), "working": fmt_duration(stats::working_secs()),
         },
         "all": {
             "runs": t.runs as u64 + live.runs, "skipped": t.skipped,
             "releases": t.releases as u64 + live.releases, "assets": t.assets as u64 + live.assets,
             "issues": t.issues as u64 + live.issues, "errors": t.errors as u64 + live.errors,
             "down": fmt_bytes(all_down), "up": fmt_bytes(all_up), "total": fmt_bytes(all_down + all_up),
-            "since": t.first,
+            "since": t.first, "since_ms": t.first.as_deref().and_then(ms_of),
         },
         "last_run": c.store.last_run().map(|r| json!({
-            "started": r.started, "kind": r.kind, "seconds": r.seconds, "mirrors": r.mirrors,
+            "started": r.started, "started_ms": ms_of(&r.started), "kind": r.kind, "seconds": r.seconds,
+            "took": fmt_duration(r.seconds.max(0) as u64), "mirrors": r.mirrors,
             "used": fmt_bytes((r.down + r.up) as u64),
         })),
         "mirrors": mirrors,
@@ -716,6 +747,12 @@ mod tests {
     }
 
     #[test]
+    fn stored_times_become_milliseconds() {
+        assert!(ms_of("2026-12-20 08:41:07").unwrap() > ms_of("2026-12-20 08:41").unwrap());
+        assert_eq!(ms_of("-"), None);
+    }
+
+    #[test]
     fn requests_from_the_app() {
         let dir = std::env::temp_dir().join(format!("git-mirror-controller-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
@@ -742,6 +779,10 @@ mod tests {
         assert_eq!(s["mirrors"][1]["status"], "Off");
 
         let saved = ok("save_settings", r#"{"check_minutes":5000,"skip_metered":true,"unknown":1}"#);
+        assert_eq!((saved["swipe_right"].as_str(), saved["swipe_left"].as_str()), (Some("check"), Some("toggle"))); // the defaults
+        let saved2 = ok("save_settings", r#"{"swipe_left":"remove","swipe_right":"launch_rockets"}"#);
+        assert_eq!((saved2["swipe_right"].as_str(), saved2["swipe_left"].as_str()), (Some("check"), Some("remove"))); // an unknown action is refused
+        ok("save_settings", r#"{"swipe_left":"toggle"}"#);
         assert_eq!((saved["check_minutes"].as_u64(), saved["skip_metered"].as_bool()), (Some(1440), Some(true)));
         assert_eq!(saved["skip_startup_check"].as_bool(), Some(false)); // off unless the user turns it on
         assert_eq!(saved["respect_battery_saver"].as_bool(), Some(false));
@@ -761,6 +802,21 @@ mod tests {
         assert_eq!(ok("remove_many", r#"{"dsts":["me/one","me/two"],"forget":true}"#)["removed"], 2);
         assert!(ok("state", "")["mirrors"].as_array().unwrap().is_empty());
 
+        // A Radicle source is accepted from the explorer link, and is opened there again
+        let rad = "https://radicle.network/nodes/iris.radicle.network/rad%3Az2K8fticzSEZb5PF9YDFk2GHY3V3b";
+        ok("add_mirror", &json!({ "src": rad, "dst": "me/rad" }).to_string());
+        assert_eq!(ok("state", "")["mirrors"][0]["src_url"], rad);
+        assert!(err("add_mirror", r#"{"src":"rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b","dst":"me/rad2"}"#).contains("seed node"));
+        ok("remove", r#"{"dst":"me/rad"}"#);
+
+        // "Quit after the next check" is off at the start, can be switched on, and is not part of the saved settings
+        assert_eq!(ok("state", "")["self_quit"]["armed"], false);
+        let q = ok("self_quit", r#"{"on":true}"#);
+        assert_eq!((q["armed"].as_bool(), q["seconds_left"].is_null(), q["due"].as_bool()), (Some(true), true, Some(false)));
+        assert_eq!(ok("state", "")["self_quit"]["armed"], true);
+        assert!(ok("settings", "").get("self_quit").is_none());
+        assert_eq!(ok("cancel_self_quit", "")["armed"], false);
+
         std::fs::create_dir_all(dir.join("cache").join("x.git")).unwrap();
         std::fs::write(dir.join("cache").join("x.git").join("HEAD"), "ref").unwrap();
         assert_eq!(ok("cache_size", "")["bytes"], 3);
@@ -768,7 +824,11 @@ mod tests {
         assert_eq!(ok("cache_size", "")["bytes"], 0);
         assert!(!dir.join("cache").exists());
 
-        assert!(ok("stats", "")["all"]["runs"].is_number());
+        let st = ok("stats", "");
+        assert!(st["all"]["runs"].is_number());
+        assert!(st["session"]["started_ms"].as_i64().unwrap() > 1_700_000_000_000); // when Git-Mirror started
+        assert!(st["session"]["working"].is_string() && st["session"]["working_secs"].is_number());
+        assert!(st["all"]["since_ms"].is_null() && st["last_run"].is_null()); // nothing has been checked yet
         assert!(err("check_now", "").contains("Connect your GitHub account"));
         assert!(err("nope", "").contains("unknown request"));
         let log = ok("log", r#"{"from":0}"#);

@@ -29,6 +29,7 @@ fn claim_after_update() -> bool {
 }
 
 pub fn run_desktop() -> eframe::Result<()> {
+    crate::stats::mark_started();
     let restarted_by_update = std::env::var_os(update::RESTART_ENV).is_some();
     std::env::remove_var(update::RESTART_ENV);
     if !(if restarted_by_update { claim_after_update() } else { single::claim() }) {

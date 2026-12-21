@@ -10,8 +10,10 @@ pub mod controller;
 pub mod errors;
 pub mod metered;
 pub mod platform;
+pub mod selfquit;
 pub mod stats;
 pub mod store;
+pub mod timefmt;
 #[cfg(not(target_os = "android"))]
 pub mod tray;
 pub mod update;

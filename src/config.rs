@@ -20,8 +20,111 @@ pub struct Mirror {
     pub issues: bool,
 }
 
-/// Accepts "owner/name" (GitHub) or a full URL like "https://codeberg.org/owner/name" (Forgejo/Gitea).
-pub fn parse_src(src: &str) -> Result<(Option<String>, String)> {
+/// What kind of server a source lives on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SourceKind {
+    GitHub,
+    /// Forgejo, Gitea, Codeberg.
+    Forgejo,
+    /// A Radicle repository, served by a seed node. It has code and tags but no releases.
+    Radicle,
+}
+
+/// Where a mirror copies from, as worked out from what the user typed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Source {
+    pub kind: SourceKind,
+    /// None for GitHub; otherwise the server (for Radicle, the seed node).
+    pub host: Option<String>,
+    /// "owner/name", or for Radicle the repository id (`z...`, without the `rad:`).
+    pub path: String,
+}
+
+/// Where Radicle repositories are shown in a browser.
+pub const RADICLE_EXPLORER: &str = "https://radicle.network";
+
+impl Source {
+    /// The page to open in a browser for this repository.
+    pub fn link(&self) -> String {
+        match (&self.kind, &self.host) {
+            (SourceKind::Radicle, Some(host)) => format!("{RADICLE_EXPLORER}/nodes/{host}/rad%3A{}", self.path),
+            (_, Some(host)) => format!("https://{host}/{}", self.path),
+            (_, None) => format!("https://github.com/{}", self.path),
+        }
+    }
+}
+
+const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// A Radicle repository id without its `rad:` prefix: a multibase base58 string, so it starts with `z`.
+fn is_rid(s: &str) -> bool {
+    (25..=45).contains(&s.len()) && s.starts_with('z') && s[1..].chars().all(|c| BASE58.contains(c))
+}
+
+fn is_host(s: &str) -> bool {
+    let (name, port) = match s.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (s, None),
+    };
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        && port.is_none_or(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Undoes %XX escapes (the explorer writes `rad:` as `rad%3A`). Anything that is not a valid escape stays as it is.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() && hex(b[i + 1]).is_some() && hex(b[i + 2]).is_some() {
+            out.push((hex(b[i + 1]).unwrap() * 16 + hex(b[i + 2]).unwrap()) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The repository id in a piece of a link: `rad:z...`, `z...` or `z....git`.
+fn rid_in(segment: &str) -> Option<String> {
+    let s = segment.strip_suffix(".git").unwrap_or(segment);
+    let s = s.strip_prefix("rad:").unwrap_or(s);
+    is_rid(s).then(|| s.to_string())
+}
+
+/// Radicle links, in the forms people have at hand:
+/// - the explorer page, `https://radicle.network/nodes/<seed node>/rad:<id>` (also `/seeds/`, and with more path after it)
+/// - the seed node itself, `https://<seed node>/<id>.git` (or without the `.git`, or `rad:<id>`)
+///
+/// None means "not a Radicle link".
+fn parse_radicle(s: &str) -> Result<Option<Source>> {
+    if s.len() >= 4 && s[..4].eq_ignore_ascii_case("rad:") {
+        bail!(
+            "a Radicle repository is fetched from a seed node, so a bare rad: id is not enough. Paste its link from radicle.network, or https://<seed node>/<id>.git: {s}"
+        );
+    }
+    let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) else { return Ok(None) };
+    let Some((url_host, path)) = rest.split_once('/') else { return Ok(None) };
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let segments: Vec<String> = path.split('/').filter(|p| !p.is_empty()).map(percent_decode).collect();
+    let radicle = |host: &str, rid: String| Source { kind: SourceKind::Radicle, host: Some(host.to_ascii_lowercase()), path: rid };
+    match segments.as_slice() {
+        [first, host, id, ..] if matches!(first.as_str(), "nodes" | "seeds") && is_host(host) => Ok(rid_in(id).map(|rid| radicle(host, rid))),
+        [id] if is_host(url_host) => Ok(rid_in(id).map(|rid| radicle(url_host, rid))),
+        _ => Ok(None),
+    }
+}
+
+/// Accepts "owner/name" (GitHub), a full URL like "https://codeberg.org/owner/name" (Forgejo/Gitea), or a link
+/// to a Radicle repository (see [`parse_radicle`]).
+pub fn parse_src(src: &str) -> Result<Source> {
+    if let Some(radicle) = parse_radicle(src.trim())? {
+        return Ok(radicle);
+    }
     let s = src.trim().trim_end_matches('/').trim_end_matches(".git");
     let (host, path) = match s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
         Some(rest) => match rest.split_once('/') {
@@ -31,12 +134,15 @@ pub fn parse_src(src: &str) -> Result<(Option<String>, String)> {
         None => (None, s.to_string()),
     };
     if path.split('/').count() != 2 || path.split('/').any(str::is_empty) {
-        bail!("source must be \"owner/name\" or a full repo URL: {src}");
+        bail!("source must be \"owner/name\", a full repo URL or a Radicle link: {src}");
     }
     if host.as_deref() == Some("github.com") {
-        return Ok((None, path));
+        return Ok(Source { kind: SourceKind::GitHub, host: None, path });
     }
-    Ok((host, path))
+    Ok(match host {
+        None => Source { kind: SourceKind::GitHub, host: None, path },
+        host => Source { kind: SourceKind::Forgejo, host, path },
+    })
 }
 
 pub fn validate_dst(dst: &str) -> Result<()> {
@@ -152,16 +258,63 @@ pub fn initial_token() -> String {
 mod tests {
     use super::*;
 
+    fn forgejo(host: &str, path: &str) -> Source {
+        Source { kind: SourceKind::Forgejo, host: Some(host.into()), path: path.into() }
+    }
+
+    fn radicle(host: &str, rid: &str) -> Source {
+        Source { kind: SourceKind::Radicle, host: Some(host.into()), path: rid.into() }
+    }
+
     #[test]
     fn parses_sources() {
-        assert_eq!(parse_src("owner/name").unwrap(), (None, "owner/name".to_string()));
-        assert_eq!(
-            parse_src("https://git.gtahub.st/a/b.git/").unwrap(),
-            (Some("git.gtahub.st".to_string()), "a/b".to_string())
-        );
-        assert_eq!(parse_src("https://github.com/a/b").unwrap(), (None, "a/b".to_string()));
+        let github = |p: &str| Source { kind: SourceKind::GitHub, host: None, path: p.into() };
+        assert_eq!(parse_src("owner/name").unwrap(), github("owner/name"));
+        assert_eq!(parse_src("https://git.gtahub.st/a/b.git/").unwrap(), forgejo("git.gtahub.st", "a/b"));
+        assert_eq!(parse_src("https://github.com/a/b").unwrap(), github("a/b"));
         assert!(parse_src("justaname").is_err());
         assert!(parse_src("a/b/c").is_err());
+    }
+
+    const RID: &str = "z2K8fticzSEZb5PF9YDFk2GHY3V3b";
+
+    #[test]
+    fn parses_radicle_links() {
+        let want = radicle("iris.radicle.network", RID);
+        // The link from the explorer, with the colon escaped as the browser copies it
+        assert_eq!(parse_src(&format!("https://radicle.network/nodes/iris.radicle.network/rad%3A{RID}")).unwrap(), want);
+        // The same, unescaped, with a page inside the repository, a query and a fragment
+        assert_eq!(parse_src(&format!("https://radicle.network/nodes/iris.radicle.network/rad:{RID}/tree/master?x=1#top")).unwrap(), want);
+        assert_eq!(parse_src(&format!(" https://app.radicle.xyz/seeds/IRIS.radicle.network/rad%3a{RID}/ ")).unwrap(), want);
+        // The seed node's own clone address
+        assert_eq!(parse_src(&format!("https://iris.radicle.network/{RID}.git")).unwrap(), want);
+        assert_eq!(parse_src(&format!("https://iris.radicle.network/{RID}")).unwrap(), want);
+        assert_eq!(parse_src(&format!("https://seed.example.org:8443/rad:{RID}")).unwrap(), radicle("seed.example.org:8443", RID));
+    }
+
+    #[test]
+    fn radicle_links_open_in_the_explorer() {
+        let s = parse_src(&format!("https://iris.radicle.network/{RID}.git")).unwrap();
+        assert_eq!(s.link(), format!("https://radicle.network/nodes/iris.radicle.network/rad%3A{RID}"));
+        assert_eq!(parse_src("a/b").unwrap().link(), "https://github.com/a/b");
+        assert_eq!(parse_src("https://codeberg.org/a/b").unwrap().link(), "https://codeberg.org/a/b");
+    }
+
+    #[test]
+    fn explains_what_a_bare_radicle_id_lacks() {
+        let e = parse_src(&format!("rad:{RID}")).unwrap_err().to_string();
+        assert!(e.contains("seed node"), "{e}");
+        // Not Radicle: too short to be an id, wrong characters, or a normal two-part path
+        assert!(parse_src("https://iris.radicle.network/zabc").is_err());
+        assert!(parse_src("https://radicle.network/nodes/iris.radicle.network/rad%3Az0OIl00000000000000000000000").is_err());
+        assert!(parse_src("https://iris.radicle.network").is_err());
+    }
+
+    #[test]
+    fn percent_escapes_decode_safely() {
+        assert_eq!(percent_decode("rad%3Az2K"), "rad:z2K");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("a%zzb%3"), "a%zzb%3");
     }
 
     #[test]

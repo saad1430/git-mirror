@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Settings: one collapsible card per topic. A row of chips at the top jumps to a topic (and opens it).
+     Each card's top row is item_section_header; SettingsPage fills in its texts and keeps what is open. -->
 <androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
@@ -11,8 +13,89 @@
         android:paddingTop="8dp"
         android:paddingBottom="24dp">
 
-        <!-- GitHub account -->
+        <!-- Jump to a topic -->
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:clipToPadding="false"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:scrollbars="none">
+
+            <com.google.android.material.chip.ChipGroup
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:singleLine="true">
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/jump_account"
+                    style="@style/Widget.Material3.Chip.Assist"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Account" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/jump_checking"
+                    style="@style/Widget.Material3.Chip.Assist"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Checking" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/jump_appearance"
+                    style="@style/Widget.Material3.Chip.Assist"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Appearance" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/jump_list"
+                    style="@style/Widget.Material3.Chip.Assist"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Mirror list" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/jump_background"
+                    style="@style/Widget.Material3.Chip.Assist"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Background" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/jump_data"
+                    style="@style/Widget.Material3.Chip.Assist"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Data" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/jump_updates"
+                    style="@style/Widget.Material3.Chip.Assist"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Updates" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/jump_session"
+                    style="@style/Widget.Material3.Chip.Assist"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="This session" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/jump_help"
+                    style="@style/Widget.Material3.Chip.Assist"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Troubleshooting" />
+
+            </com.google.android.material.chip.ChipGroup>
+        </HorizontalScrollView>
+
+        <!-- account -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/card_account"
             style="@style/GitMirror.Card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content">
@@ -20,14 +103,20 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="16dp">
+                android:orientation="vertical">
 
-                <TextView
-                    style="@style/GitMirror.SectionTitle"
-                    android:layout_width="wrap_content"
+                <include
+                    android:id="@+id/head_account"
+                    layout="@layout/item_section_header" />
+
+                <LinearLayout
+                    android:id="@+id/body_account"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="GitHub account" />
+                    android:orientation="vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="16dp">
 
                 <TextView
                     android:id="@+id/account_status"
@@ -56,6 +145,7 @@
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="0dp"
                     android:text="Use a personal access token instead" />
 
                 <com.google.android.material.button.MaterialButton
@@ -63,13 +153,16 @@
                     style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="0dp"
                     android:text="Sign out"
                     android:visibility="gone" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Checking -->
+        <!-- checking -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/card_checking"
             style="@style/GitMirror.Card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content">
@@ -77,20 +170,34 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="16dp">
+                android:orientation="vertical">
+
+                <include
+                    android:id="@+id/head_checking"
+                    layout="@layout/item_section_header" />
+
+                <LinearLayout
+                    android:id="@+id/body_checking"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="16dp">
 
                 <TextView
-                    style="@style/GitMirror.SectionTitle"
-                    android:layout_width="wrap_content"
+                    style="@style/GitMirror.SubTitle"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Checking for new releases" />
+                    android:layout_marginTop="4dp"
+                    android:text="Schedule" />
 
                 <com.google.android.material.textfield.TextInputLayout
                     android:id="@+id/interval_layout"
                     style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
                     android:hint="Check every">
 
                     <AutoCompleteTextView
@@ -101,10 +208,30 @@
                 </com.google.android.material.textfield.TextInputLayout>
 
                 <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/skip_metered"
+                    android:id="@+id/skip_startup_check"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
+                    android:text="Don't check when the app starts" />
+
+                <TextView
+                    style="@style/GitMirror.Hint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Opens Git Mirror without running a check. The first check happens on schedule, or when you press Check now." />
+
+                <TextView
+                    style="@style/GitMirror.SubTitle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:text="Hold back" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/skip_metered"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
                     android:text="Skip scheduled checks on mobile data and metered Wi-Fi" />
 
                 <TextView
@@ -125,24 +252,13 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="Checks you start yourself ask first." />
-
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/skip_startup_check"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:text="Don't check when the app starts" />
-
-                <TextView
-                    style="@style/GitMirror.Hint"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="Opens Git Mirror without running a check. The first check happens on schedule, or when you press Check now." />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Appearance -->
+        <!-- appearance -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/card_appearance"
             style="@style/GitMirror.Card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content">
@@ -150,14 +266,20 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="16dp">
+                android:orientation="vertical">
 
-                <TextView
-                    style="@style/GitMirror.SectionTitle"
-                    android:layout_width="wrap_content"
+                <include
+                    android:id="@+id/head_appearance"
+                    layout="@layout/item_section_header" />
+
+                <LinearLayout
+                    android:id="@+id/body_appearance"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Appearance" />
+                    android:orientation="vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="16dp">
 
                 <com.google.android.material.button.MaterialButtonToggleGroup
                     android:id="@+id/theme_group"
@@ -203,11 +325,13 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="Used whenever the dark theme is showing. Saves battery on OLED screens." />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Running in the background -->
+        <!-- list -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/card_list"
             style="@style/GitMirror.Card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content">
@@ -215,14 +339,91 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="16dp">
+                android:orientation="vertical">
+
+                <include
+                    android:id="@+id/head_list"
+                    layout="@layout/item_section_header" />
+
+                <LinearLayout
+                    android:id="@+id/body_list"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="16dp">
 
                 <TextView
-                    style="@style/GitMirror.SectionTitle"
-                    android:layout_width="wrap_content"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Running in the background" />
+                    android:text="Swipe a mirror's card sideways to do something with it quickly. Press and hold a card, then move it, to change the order mirrors are checked in."
+                    android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+                <com.google.android.material.textfield.TextInputLayout
+                    android:id="@+id/swipe_right_layout"
+                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:hint="Swipe right">
+
+                    <AutoCompleteTextView
+                        android:id="@+id/swipe_right"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:inputType="none" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <com.google.android.material.textfield.TextInputLayout
+                    android:id="@+id/swipe_left_layout"
+                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:hint="Swipe left">
+
+                    <AutoCompleteTextView
+                        android:id="@+id/swipe_left"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:inputType="none" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <TextView
+                    style="@style/GitMirror.Hint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Removing always asks first. Swiping is off while you are picking several mirrors." />
+                </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- background -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/card_background"
+            style="@style/GitMirror.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <include
+                    android:id="@+id/head_background"
+                    layout="@layout/item_section_header" />
+
+                <LinearLayout
+                    android:id="@+id/body_background"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="16dp">
 
                 <TextView
                     android:layout_width="match_parent"
@@ -237,11 +438,13 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
                     android:text="Open battery settings" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Storage -->
+        <!-- data -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/card_data"
             style="@style/GitMirror.Card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content">
@@ -249,14 +452,27 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="16dp">
+                android:orientation="vertical">
+
+                <include
+                    android:id="@+id/head_data"
+                    layout="@layout/item_section_header" />
+
+                <LinearLayout
+                    android:id="@+id/body_data"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="16dp">
 
                 <TextView
-                    style="@style/GitMirror.SectionTitle"
-                    android:layout_width="wrap_content"
+                    style="@style/GitMirror.SubTitle"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Storage" />
+                    android:layout_marginTop="4dp"
+                    android:text="Storage folder" />
 
                 <TextView
                     android:id="@+id/storage_path"
@@ -266,16 +482,16 @@
                     android:textIsSelectable="true" />
 
                 <TextView
+                    style="@style/GitMirror.Hint"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="Inside it: downloads, logs, cache, state, stats and backup. The GitHub sign-in always stays in the app's private storage."
-                    android:textAppearance="?attr/textAppearanceBodySmall" />
+                    android:text="Inside it: downloads, logs, cache, state, stats and backup. The GitHub sign-in always stays in the app's private storage." />
 
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
+                    android:layout_marginTop="8dp"
                     android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
@@ -295,25 +511,12 @@
                         android:layout_weight="1"
                         android:text="Use default" />
                 </LinearLayout>
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <!-- Backup -->
-        <com.google.android.material.card.MaterialCardView
-            style="@style/GitMirror.Card"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="16dp">
 
                 <TextView
-                    style="@style/GitMirror.SectionTitle"
-                    android:layout_width="wrap_content"
+                    style="@style/GitMirror.SubTitle"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
                     android:text="Backup and move to another device" />
 
                 <TextView
@@ -325,7 +528,7 @@
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
+                    android:layout_marginTop="8dp"
                     android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
@@ -349,6 +552,7 @@
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
                     android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
@@ -368,11 +572,35 @@
                         android:layout_weight="1"
                         android:text="Paste text" />
                 </LinearLayout>
+
+                <TextView
+                    style="@style/GitMirror.SubTitle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    android:text="Cache" />
+
+                <TextView
+                    android:id="@+id/cache_info"
+                    style="@style/GitMirror.Hint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Cache" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/cache_clear"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Clear cache" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Updates -->
+        <!-- updates -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/card_updates"
             style="@style/GitMirror.Card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content">
@@ -380,14 +608,20 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="16dp">
+                android:orientation="vertical">
 
-                <TextView
-                    style="@style/GitMirror.SectionTitle"
-                    android:layout_width="wrap_content"
+                <include
+                    android:id="@+id/head_updates"
+                    layout="@layout/item_section_header" />
+
+                <LinearLayout
+                    android:id="@+id/body_updates"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Updates" />
+                    android:orientation="vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="16dp">
 
                 <TextView
                     android:id="@+id/update_version"
@@ -406,6 +640,7 @@
                     android:id="@+id/update_prerelease"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="0dp"
                     android:text="Include pre-releases (release candidates)" />
 
                 <TextView
@@ -431,6 +666,7 @@
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
                     android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
@@ -450,11 +686,13 @@
                         android:layout_weight="1"
                         android:text="All releases" />
                 </LinearLayout>
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Troubleshooting -->
+        <!-- session -->
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/card_session"
             style="@style/GitMirror.Card"
             android:layout_width="match_parent"
             android:layout_height="wrap_content">
@@ -462,19 +700,114 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="16dp">
+                android:orientation="vertical">
+
+                <include
+                    android:id="@+id/head_session"
+                    layout="@layout/item_section_header" />
+
+                <LinearLayout
+                    android:id="@+id/body_session"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="16dp">
 
                 <TextView
-                    style="@style/GitMirror.SectionTitle"
-                    android:layout_width="wrap_content"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Troubleshooting" />
+                    android:text="These last until Git Mirror is closed. They are never saved: the next time it starts, they are off."
+                    android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/self_quit"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Quit after the next check" />
+
+                <TextView
+                    style="@style/GitMirror.Hint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="When a check finishes (or, if none is running, the next one does), you get 60 seconds to cancel. After that Git Mirror shuts down without asking. Cancel from the message at the bottom of the screen or from the notification." />
+
+                <com.google.android.material.card.MaterialCardView
+                    style="@style/Widget.Material3.CardView.Filled"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="16dp"
+                    app:cardBackgroundColor="?attr/colorErrorContainer">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Stop Git Mirror completely"
+                            android:textAppearance="?attr/textAppearanceTitleMedium"
+                            android:textColor="?attr/colorOnErrorContainer" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:text="Stops any running check, ends the background service, removes the notification and closes the app. Nothing is checked until you open Git Mirror again."
+                            android:textAppearance="?attr/textAppearanceBodyMedium"
+                            android:textColor="?attr/colorOnErrorContainer" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/quit"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:backgroundTint="?attr/colorError"
+                            android:text="Shutdown"
+                            android:textColor="?attr/colorOnError"
+                            app:icon="@drawable/ic_power"
+                            app:iconTint="?attr/colorOnError" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+                </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- help -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/card_help"
+            style="@style/GitMirror.Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <include
+                    android:id="@+id/head_help"
+                    layout="@layout/item_section_header" />
+
+                <LinearLayout
+                    android:id="@+id/body_help"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="16dp">
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/log_to_file"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="0dp"
                     android:text="Keep a log file" />
 
                 <TextView
@@ -484,10 +817,9 @@
                     android:text="Off by default. The file is kept inside the app (Android doesn't let apps write into shared folders as they go); save a copy wherever you like, or share it. Logs list repo names and errors, never your GitHub sign-in." />
 
                 <LinearLayout
-                    android:id="@+id/log_file_buttons"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
+                    android:layout_marginTop="8dp"
                     android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
@@ -507,63 +839,7 @@
                         android:layout_weight="1"
                         android:text="Share log file" />
                 </LinearLayout>
-
-                <TextView
-                    android:id="@+id/cache_info"
-                    style="@style/GitMirror.Hint"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
-                    android:text="Cache" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/cache_clear"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="Clear cache" />
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <!-- Kill switch -->
-        <com.google.android.material.card.MaterialCardView
-            style="@style/GitMirror.Card"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            app:cardBackgroundColor="?attr/colorErrorContainer">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="16dp">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Stop Git Mirror completely"
-                    android:textAppearance="?attr/textAppearanceTitleMedium"
-                    android:textColor="?attr/colorOnErrorContainer" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:text="Stops any running check, ends the background service, removes the notification and closes the app. Nothing is checked until you open Git Mirror again."
-                    android:textAppearance="?attr/textAppearanceBodyMedium"
-                    android:textColor="?attr/colorOnErrorContainer" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/quit"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:backgroundTint="?attr/colorError"
-                    android:text="Shutdown"
-                    android:textColor="?attr/colorOnError"
-                    app:icon="@drawable/ic_power"
-                    app:iconTint="?attr/colorOnError" />
+                </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

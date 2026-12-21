@@ -82,6 +82,61 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
         return out;
     }
 
+    // ---------- swiping ----------
+
+    /** The mirror shown at this position, or null. The swipe background reads what to say from it. */
+    JSONObject itemAt(int position) {
+        return position >= 0 && position < items.size() ? items.get(position) : null;
+    }
+
+    /** A card was swiped: does what Settings says for that direction. The card itself springs back. */
+    void swiped(int position, SwipeAction action) {
+        JSONObject m = itemAt(position);
+        if (m == null || action == SwipeAction.NONE) {
+            return;
+        }
+        String dst = m.optString("dst");
+        boolean enabled = m.optBoolean("enabled", true);
+        switch (action) {
+            case CHECK:
+                if (!enabled) {
+                    activity.message(dst + " is off. Turn it on first.");
+                } else if (m.optBoolean("running")) {
+                    activity.message(dst + " is being checked right now.");
+                } else {
+                    activity.checkNow(dst);
+                }
+                break;
+            case TOGGLE:
+                activity.background(
+                        () -> Native.request("set_enabled", Native.args("dst", dst, "on", !enabled)),
+                        v -> {
+                            activity.message(!enabled ? dst + " is on again." : dst + " is paused. It won't be checked until you turn it back on.");
+                            activity.refresh();
+                        });
+                break;
+            case OPEN_SRC:
+                activity.openUrl(m.optString("src_url"));
+                break;
+            case OPEN_DST:
+                activity.openUrl(m.optString("dst_url"));
+                break;
+            case ISSUES: {
+                boolean on = !m.optBoolean("issues");
+                activity.background(() -> Native.request("set_issues", Native.args("dst", dst, "on", on)),
+                        v -> activity.refresh());
+                break;
+            }
+            case SELECT:
+                startSelecting(dst);
+                break;
+            case REMOVE:
+                confirmRemove(Collections.singletonList(dst));
+                break;
+            default:
+        }
+    }
+
     // ---------- picking several ----------
 
     boolean isSelecting() {

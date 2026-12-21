@@ -1,21 +1,29 @@
 package com.saad1430.gitmirror;
 
 import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.SystemClock;
 import android.provider.Settings;
+import android.transition.AutoTransition;
+import android.transition.TransitionManager;
 import android.view.LayoutInflater;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
 import android.widget.AutoCompleteTextView;
+import android.widget.ImageView;
 import android.widget.TextView;
 
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AlertDialog;
 import androidx.core.content.FileProvider;
+import androidx.core.widget.NestedScrollView;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
@@ -39,7 +47,11 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
-/** Account, schedule, appearance, background running, backups, troubleshooting and the kill switch. */
+/**
+ * Account, schedule, appearance, mirror list gestures, background running, data (storage, backup, cache), updates,
+ * this session (quit after the next check, shutdown) and troubleshooting. Every topic is a card that folds away;
+ * the chips at the top jump to one.
+ */
 final class SettingsPage {
     private static final int[] MINUTES = {5, 15, 30, 60, 120, 360, 720, 1440};
 
@@ -68,6 +80,22 @@ final class SettingsPage {
     private final MaterialButton updateDownload;
     private final MaterialButton updateNow;
     private JSONObject update;
+    private final MaterialSwitch selfQuit;
+    private final AutoCompleteTextView swipeRight;
+    private final AutoCompleteTextView swipeLeft;
+    private final NestedScrollView scroll;
+    private final List<Section> sections = new ArrayList<>();
+    private Section account;
+    private Section checking;
+    private Section appearance;
+    private Section mirrorList;
+    private Section data;
+    private Section updates;
+    private Section session;
+    private Section help;
+    /** When the user last flipped "quit after the next check": the engine's answer may still be the old one. */
+    private long selfQuitTouched;
+    private String cacheText = "";
 
     private static final String NO_LOG_FILE =
             "There is no log file yet. Turn on “Keep a log file”, and it fills up as Git Mirror works.";
@@ -92,6 +120,10 @@ final class SettingsPage {
         themeGroup = root.findViewById(R.id.theme_group);
         amoled = root.findViewById(R.id.amoled);
         logToFile = root.findViewById(R.id.log_to_file);
+        selfQuit = root.findViewById(R.id.self_quit);
+        swipeRight = root.findViewById(R.id.swipe_right);
+        swipeLeft = root.findViewById(R.id.swipe_left);
+        scroll = (NestedScrollView) root;
 
         signIn.setOnClickListener(v -> activity.startSignIn());
         token.setOnClickListener(v -> activity.showTokenDialog());
@@ -177,10 +209,24 @@ final class SettingsPage {
         // old on/off state when the screen is rebuilt: it does that after bind has finished its work, and it
         // looks like a tap to the listeners. For the AMOLED switch a tap means "rebuild the screen", so after
         // turning it on the restored "on" rebuilt the screen again, and again, until the app was restarted.
-        for (View v : new View[] {skipMetered, skipStartupCheck, respectBattery, logToFile, amoled, updateCheck, updatePre, themeGroup,
+        for (View v : new View[] {skipMetered, skipStartupCheck, respectBattery, logToFile, amoled, updateCheck, updatePre, themeGroup, selfQuit,
                 root.findViewById(R.id.theme_system), root.findViewById(R.id.theme_light), root.findViewById(R.id.theme_dark)}) {
             v.setSaveEnabled(false);
         }
+
+        selfQuit.setOnCheckedChangeListener((b, on) -> {
+            if (binding) {
+                return;
+            }
+            selfQuitTouched = SystemClock.elapsedRealtime();
+            activity.background(() -> Native.requestObject("self_quit", Native.args("on", on)), r -> {
+                showSelfQuitSummary(r.optBoolean("armed"));
+                activity.refresh();
+            });
+        });
+        setUpSwipe(swipeRight, true);
+        setUpSwipe(swipeLeft, false);
+        setUpSections();
 
         saveBackup = activity.registerForActivityResult(
                 new ActivityResultContracts.CreateDocument("application/json"), this::writeBackup);
@@ -241,6 +287,109 @@ final class SettingsPage {
         ((TextView) root.findViewById(R.id.about)).setText("Git Mirror " + versionName());
     }
 
+    // ---------- the folding sections ----------
+
+    private SharedPreferences prefs() {
+        return activity.getSharedPreferences("ui", Context.MODE_PRIVATE);
+    }
+
+    /** One card of the page: its top row (icon, name, a line saying what is set) and the body that folds away. */
+    private final class Section {
+        final String key;
+        final View card;
+        final View body;
+        final ImageView chevron;
+        final TextView summary;
+
+        Section(String key, int cardId, int headId, int bodyId, String title, int icon, boolean openByDefault) {
+            this.key = key;
+            card = root.findViewById(cardId);
+            View head = root.findViewById(headId);
+            body = root.findViewById(bodyId);
+            chevron = head.findViewById(R.id.section_chevron);
+            summary = head.findViewById(R.id.section_summary);
+            ((TextView) head.findViewById(R.id.section_title)).setText(title);
+            ((ImageView) head.findViewById(R.id.section_icon)).setImageResource(icon);
+            boolean open = prefs().getBoolean("settings_open_" + key, openByDefault);
+            body.setVisibility(open ? View.VISIBLE : View.GONE);
+            chevron.setRotation(open ? 180f : 0f);
+            head.setOnClickListener(v -> setOpen(!isOpen()));
+            sections.add(this);
+        }
+
+        boolean isOpen() {
+            return body.getVisibility() == View.VISIBLE;
+        }
+
+        void setOpen(boolean open) {
+            if (open == isOpen()) {
+                return;
+            }
+            TransitionManager.beginDelayedTransition((ViewGroup) card.getParent(), new AutoTransition().setDuration(150));
+            body.setVisibility(open ? View.VISIBLE : View.GONE);
+            chevron.animate().rotation(open ? 180f : 0f).setDuration(150).start();
+            prefs().edit().putBoolean("settings_open_" + key, open).apply();
+        }
+
+        void setSummary(String text) {
+            summary.setText(text);
+            summary.setVisibility(text == null || text.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private void setUpSections() {
+        account = new Section("account", R.id.card_account, R.id.head_account, R.id.body_account, "GitHub account", R.drawable.ic_account, true);
+        checking = new Section("checking", R.id.card_checking, R.id.head_checking, R.id.body_checking, "Checking for new releases", R.drawable.ic_schedule, true);
+        appearance = new Section("appearance", R.id.card_appearance, R.id.head_appearance, R.id.body_appearance, "Appearance", R.drawable.ic_palette, false);
+        mirrorList = new Section("list", R.id.card_list, R.id.head_list, R.id.body_list, "Mirror list", R.drawable.ic_swipe, false);
+        Section background = new Section("background", R.id.card_background, R.id.head_background, R.id.body_background, "Running in the background", R.drawable.ic_battery, false);
+        background.setSummary("Keeps checking with the screen off");
+        data = new Section("data", R.id.card_data, R.id.head_data, R.id.body_data, "Storage, backup and cache", R.drawable.ic_storage, false);
+        updates = new Section("updates", R.id.card_updates, R.id.head_updates, R.id.body_updates, "Updates", R.drawable.ic_update, false);
+        session = new Section("session", R.id.card_session, R.id.head_session, R.id.body_session, "This session", R.drawable.ic_power, false);
+        help = new Section("help", R.id.card_help, R.id.head_help, R.id.body_help, "Troubleshooting", R.drawable.ic_build, false);
+
+        int[] chips = {R.id.jump_account, R.id.jump_checking, R.id.jump_appearance, R.id.jump_list, R.id.jump_background,
+                R.id.jump_data, R.id.jump_updates, R.id.jump_session, R.id.jump_help};
+        for (int i = 0; i < chips.length; i++) {
+            Section target = sections.get(i);
+            root.findViewById(chips[i]).setOnClickListener(v -> jumpTo(target));
+        }
+    }
+
+    /** Opens a topic and scrolls it to the top of the page. */
+    private void jumpTo(Section target) {
+        target.setOpen(true);
+        scroll.post(() -> scroll.smoothScrollTo(0, Math.max(0, target.card.getTop() - 8)));
+    }
+
+    private void setUpSwipe(AutoCompleteTextView view, boolean right) {
+        view.setOnItemClickListener((parent, v, position, id) -> {
+            if (binding || position >= SwipeAction.values().length) {
+                return;
+            }
+            SwipeAction action = SwipeAction.values()[position];
+            String key = right ? "swipe_right" : "swipe_left";
+            activity.background(() -> Native.request("save_settings", Native.args(key, action.id)), x -> {
+                if (right) {
+                    GitMirrorApp.swipeRight = action.id;
+                } else {
+                    GitMirrorApp.swipeLeft = action.id;
+                }
+                showSwipeSummary();
+            });
+        });
+    }
+
+    private void showSwipeSummary() {
+        mirrorList.setSummary("Swipe right: " + SwipeAction.of(GitMirrorApp.swipeRight).label
+                + "\nSwipe left: " + SwipeAction.of(GitMirrorApp.swipeLeft).label);
+    }
+
+    private void showSelfQuitSummary(boolean armed) {
+        session.setSummary(armed ? "Quits after the next check" : "Nothing planned. Shutdown is here too.");
+    }
+
     /** Fills the controls from the saved settings. */
     void load() {
         activity.background(() -> Native.requestObject("settings"), this::bind);
@@ -256,17 +405,26 @@ final class SettingsPage {
         new Thread(() -> {
             try {
                 JSONObject r = Native.requestObject("cache_size");
-                activity.main.post(() -> cacheInfo.setText(
-                        "Cache: " + r.optString("text", "0 B") + ". Git Mirror keeps a local copy of each source repository so a check "
-                                + "only downloads what changed. Clearing it frees the space; every mirror downloads its code again on its next check."));
+                activity.main.post(() -> {
+                    cacheText = r.optString("text", "0 B");
+                    cacheInfo.setText("Cache: " + cacheText + ". Git Mirror keeps a local copy of each source repository so a check "
+                            + "only downloads what changed. Clearing it frees the space; every mirror downloads its code again on its next check.");
+                    showDataSummary();
+                });
             } catch (Native.Failure ignored) {
                 // the line just keeps its old text
             }
         }, "git-mirror-cache-size").start();
     }
 
+    private void showDataSummary() {
+        boolean custom = StorageLocation.usesCustomFolder(activity);
+        data.setSummary((custom ? "Your own folder" : "App's own storage") + (cacheText.isEmpty() ? "" : " · cache " + cacheText));
+    }
+
     private void bind(JSONObject s) {
         binding = true;
+        GitMirrorApp.remember(s);
         int minutes = s.optInt("check_minutes", 30);
         intervalValues.clear();
         List<String> labels = new ArrayList<>();
@@ -294,7 +452,21 @@ final class SettingsPage {
         updatePre.setChecked(s.optBoolean("update_prerelease"));
         String theme = s.optString("theme", "system");
         themeGroup.check(theme.equals("light") ? R.id.theme_light : theme.equals("dark") ? R.id.theme_dark : R.id.theme_system);
+
+        // The dropdowns are given their list again each time: a list that was narrowed by the chosen text stays narrow
+        swipeRight.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_list_item_1, SwipeAction.labels()));
+        swipeLeft.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_list_item_1, SwipeAction.labels()));
+        swipeRight.setText(SwipeAction.of(GitMirrorApp.swipeRight).label, false);
+        swipeLeft.setText(SwipeAction.of(GitMirrorApp.swipeLeft).label, false);
         binding = false;
+
+        checking.setSummary("Every " + describe(minutes) + (s.optBoolean("skip_metered") || s.optBoolean("respect_battery_saver")
+                ? " · holds back on metered data or battery saver" : ""));
+        appearance.setSummary((theme.equals("light") ? "Light" : theme.equals("dark") ? "Dark" : "Follows the system")
+                + (s.optBoolean("amoled") ? " · pure black" : ""));
+        showSwipeSummary();
+        showDataSummary();
+        help.setSummary(s.optBoolean("log_to_file") ? "Keeping a log file" : "Log file off");
     }
 
     private void save(JSONObject changes) {
@@ -339,6 +511,17 @@ final class SettingsPage {
         token.setText(signInAvailable ? "Use a personal access token instead" : "Connect with a personal access token");
         signOut.setVisibility(tokenSet ? View.VISIBLE : View.GONE);
 
+        this.account.setSummary(accountStatus.getText().toString());
+
+        JSONObject quit = s.optJSONObject("self_quit");
+        boolean armed = quit != null && quit.optBoolean("armed");
+        if (selfQuit.isChecked() != armed && SystemClock.elapsedRealtime() - selfQuitTouched > 2500) {
+            binding = true; // showing what the engine says is not a tap
+            selfQuit.setChecked(armed);
+            binding = false;
+        }
+        showSelfQuitSummary(armed);
+
         meteredNow.setText(s.optBoolean("metered")
                 ? "Right now you're on a metered connection."
                 : "Right now you're on an unmetered connection.");
@@ -354,6 +537,8 @@ final class SettingsPage {
         String error = MainActivity.optString(s, "update_error");
         String version = update == null ? null : MainActivity.optString(update, "version");
 
+        updates.setSummary("Version " + s.optString("version") + (version != null ? " · " + version + " is available"
+                : error != null ? " · could not check" : checked != null ? " · up to date" : ""));
         updateNow.setEnabled(!checking);
         updateNow.setText(checking ? "Checking…" : "Check for updates");
         if (version != null) {

@@ -35,6 +35,20 @@
         <item name="android:textColor">?attr/colorOnSurfaceVariant</item>
     </style>
 
+    <!-- The tappable top row of a collapsible Settings section -->
+    <style name="GitMirror.SectionName" parent="">
+        <item name="android:textAppearance">?attr/textAppearanceTitleMedium</item>
+        <item name="android:textColor">?attr/colorPrimary</item>
+    </style>
+
+    <!-- A small heading inside a Settings section ("Schedule", "Hold back"...) -->
+    <style name="GitMirror.SubTitle" parent="">
+        <item name="android:textAppearance">?attr/textAppearanceLabelLarge</item>
+        <item name="android:textColor">?attr/colorOnSurface</item>
+        <item name="android:layout_marginTop">16dp</item>
+        <item name="android:layout_marginBottom">2dp</item>
+    </style>
+
     <style name="GitMirror.Card" parent="Widget.Material3.CardView.Filled">
         <item name="android:layout_marginStart">16dp</item>
         <item name="android:layout_marginEnd">16dp</item>

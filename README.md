@@ -11,7 +11,7 @@
 
 Git-Mirror copies the releases of a repository (files, notes, tags, code, and optionally issues and
 pull requests) from GitHub, Codeberg or another Forgejo/Gitea server into a repository of your own,
-and keeps it up to date.
+and keeps it up to date. Repositories on [Radicle](https://radicle.xyz) can be mirrored too (code and tags).
 
 Runs on **Windows**, **Linux**, **macOS** and **Android**.
 
@@ -68,12 +68,32 @@ install it. Tick "Include pre-releases" to also be offered release candidates (s
 | "Keep files" for a mirror     | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> | <abbr title="yes">✅</abbr> | <abbr title="no">❌</abbr> (no folder you could reach) |
 | Runs in the background        | tray    | window open | window open | foreground service |
 
+### Mirroring from Radicle
+
+Paste the repository's link from radicle.network as the source, for example
+`https://radicle.network/nodes/iris.radicle.network/rad%3Az2K8fticzSEZb5PF9YDFk2GHY3V3b`. The seed node in the link is
+the one Git-Mirror fetches from. The seed node's own address works as well:
+`https://iris.radicle.network/z2K8fticzSEZb5PF9YDFk2GHY3V3b.git`. A bare `rad:` id is not enough, because it doesn't say
+which seed node has the repository.
+
+Radicle has no releases, so a Radicle mirror copies the code (the default branch) and all tags. Issues and patches are
+not copied.
+
+### Quit after the next check
+
+Settings, "This session" (desktop) or "This session" (Android) has **Quit after the next check**. It is for this run only:
+it is off every time Git-Mirror starts. Once a check has finished (or, when none is running, the next one), a countdown
+of 60 seconds starts. Cancel it from the message on screen (Android: or the notification) and Git-Mirror stays open and
+the switch goes back to off. If you do nothing, Git-Mirror closes without asking anything. A check you stop yourself
+does not start the countdown, and a new check starting during it pauses it until that check is over too.
+
 ### Managing mirrors
 
 - **Remove several at once:** desktop, press **Select**, tick the mirrors, then **Remove selected**. Android: top-right menu, **Select mirrors to remove** (or "Select several to remove" in a mirror's menu).
 - **Clear the cache:** Settings has a **Clear cache** button (desktop: "Kept files and data"; Android: Troubleshooting). It deletes the local git copies; every mirror downloads its code again on its next check. It is refused while a check is running.
 - **Issues and pull requests** are copied after the code and releases of every mirror have been checked. They never hold up the schedule: when the next scheduled check is due, or you press "Check now" on a mirror, copying steps aside, keeps what it already copied, and carries on afterwards.
 - **Android:** tap a mirror to open or copy its source or destination link, or delete it. Press and hold a mirror, then move it, to change the order mirrors are checked in. A switched-off mirror is shown as a short card in portrait.
+- **Android, swipe actions:** swipe a mirror's card right or left to run an action on it. Settings, "Mirror list" sets what each direction does: check now (right, by default), turn on or off (left, by default), open either repo, turn issue copying on or off, start selecting several, or remove (which always asks first), or nothing.
 
 ### Android notes
 

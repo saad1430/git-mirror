@@ -358,6 +358,7 @@ fn copy_comments(ctx: &Ctx, item: &Item, dst_number: i64, since: Option<&str>, s
 
 pub(crate) fn sync_issues(ctx: &Ctx) -> Result<Ended> {
     if ctx.src_host.is_some() {
+        // Forgejo servers and Radicle seed nodes: their issues and patches are not copied
         logln!("\nIssues and pull requests: only GitHub sources are supported, skipping.");
         return Ok(Ended::Finished);
     }
