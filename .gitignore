@@ -11,3 +11,4 @@ android/local.properties
 *.keystore
 logs/
 patches/
+*.patch
