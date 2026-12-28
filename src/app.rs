@@ -6,7 +6,7 @@ use crate::store::{Scope, parse_backup, Export, Run, Settings, Store, Totals, Us
 use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::update::{self, Release};
 use crate::timefmt::{local_datetime, stored_datetime};
-use crate::{battery, metered, platform, selfquit, tray};
+use crate::{battery, lan, metered, platform, selfquit, tray};
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -34,11 +34,14 @@ enum Tab {
     Mirrors,
     Log,
     Stats,
+    Devices,
     Settings,
 }
 
 /// Results coming back from background jobs (creating a repo, file dialogs, token check).
 enum Note {
+    /// A network job with another device ended: what it showed (if anything) and the message.
+    Lan { state: Option<serde_json::Value>, message: std::result::Result<String, String> },
     Msg(String),
     AddMirror(Mirror, String),
     ImportReady { export: Export, skipped: usize },
@@ -168,6 +171,14 @@ pub struct App {
     update_progress: Option<(u64, Option<u64>)>,
     /// The new version is in place and started: close this copy so it can take over.
     restart_for_update: bool,
+
+    lan_code: String,
+    lan_address: String,
+    /// The mirrors of the connected device, as it last reported them.
+    lan_state: Option<serde_json::Value>,
+    lan_message: String,
+    lan_waiting: bool,
+    lan_polled: Option<Instant>,
 }
 
 impl App {
@@ -262,6 +273,12 @@ impl App {
             update_dismissed: None,
             update_progress: None,
             restart_for_update: false,
+            lan_code: String::new(),
+            lan_address: String::new(),
+            lan_state: None,
+            lan_message: String::new(),
+            lan_waiting: false,
+            lan_polled: None,
         };
         app.refresh_stats();
         let t = app.token_value();
@@ -271,6 +288,7 @@ impl App {
         tray::init(tray::hwnd_of(cc), app.cmd_tx.clone(), cc.egui_ctx.clone());
         crate::single::attach(cc.egui_ctx.clone());
         watch_self_quit(cc.egui_ctx.clone());
+        lan::start(app.store.clone(), engine);
         metered::watch();
         Ok(app)
     }
@@ -363,11 +381,22 @@ impl App {
                     self.status.insert(dst, text);
                 }
                 Event::NextCheck(t) => self.next_check = t,
+                Event::MirrorsChanged => self.reload(),
                 Event::Failed(..) => {} // the engine shows the system notification itself
             }
         }
         while let Ok(n) = self.note_rx.try_recv() {
             match n {
+                Note::Lan { state, message } => {
+                    self.lan_waiting = false;
+                    if state.is_some() {
+                        self.lan_state = state;
+                    }
+                    match message {
+                        Ok(m) if m.is_empty() => {}
+                        Ok(m) | Err(m) => self.lan_message = m,
+                    }
+                }
                 Note::Msg(s) => {
                     self.creating = false;
                     self.notice = s;
@@ -578,10 +607,8 @@ impl App {
                         ui.spinner();
                     } else {
                         let ready = self.token_set() && !self.mirrors.is_empty();
-                        ui.add_enabled_ui(ready, |ui| parts_menu(ui, &mut ask));
-                        if ui.add_enabled(ready, egui::Button::new("Check now")).clicked() {
-                            ask = Some(Cmd::CheckNow);
-                        }
+                        let issues = self.mirrors.iter().any(|m| m.issues);
+                        split_check(ui, ready, issues, &mut ask);
                     }
                     if self.metered {
                         ui.colored_label(AMBER, "Metered");
@@ -609,8 +636,8 @@ impl App {
     fn bottom_nav(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("nav").show(ctx, |ui| {
             ui.add_space(4.0);
-            ui.columns(4, |cols| {
-                for (i, (tab, label)) in [(Tab::Mirrors, "Mirrors"), (Tab::Log, "Console"), (Tab::Stats, "Stats"), (Tab::Settings, "Settings")].into_iter().enumerate() {
+            ui.columns(5, |cols| {
+                for (i, (tab, label)) in [(Tab::Mirrors, "Mirrors"), (Tab::Log, "Console"), (Tab::Stats, "Stats"), (Tab::Devices, "Devices"), (Tab::Settings, "Settings")].into_iter().enumerate() {
                     let width = cols[i].available_width();
                     let button = egui::Button::selectable(self.tab == tab, RichText::new(label).size(15.0));
                     if cols[i].add_sized([width, 46.0], button).clicked() {
@@ -636,6 +663,7 @@ impl App {
                 ui.selectable_value(&mut self.tab, Tab::Mirrors, "Mirrors");
                 ui.selectable_value(&mut self.tab, Tab::Log, "Console");
                 ui.selectable_value(&mut self.tab, Tab::Stats, "Stats");
+                ui.selectable_value(&mut self.tab, Tab::Devices, "Devices");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (hide_label, hide_tip) = if tray::AVAILABLE {
@@ -655,14 +683,8 @@ impl App {
                         ui.label("Syncing...");
                     } else {
                         let ready = self.token_set() && !self.mirrors.is_empty();
-                        ui.add_enabled_ui(ready, |ui| parts_menu(ui, &mut ask));
-                        if ui
-                            .add_enabled(ready, egui::Button::new("Check now"))
-                            .on_disabled_hover_text("Needs a token and at least one mirror")
-                            .clicked()
-                        {
-                            ask = Some(Cmd::CheckNow);
-                        }
+                        let issues = self.mirrors.iter().any(|m| m.issues);
+                        split_check(ui, ready, issues, &mut ask);
                         match (&self.next_check, self.token_set()) {
                             (_, false) => ui.label("Not connected"),
                             (Some(t), _) => ui.label(format!("Next check {}", t.format("%H:%M"))),
@@ -826,7 +848,7 @@ impl App {
             let w = (ui.available_width() - 36.0).max(24.0);
             ui.scope(|ui| {
                 ui.set_max_width(w);
-                ui.add(egui::Label::new(name).truncate()).on_hover_text(name);
+                ui.add(egui::Label::new(name).truncate()); // shows the full text on hover when cut off
             });
             let fresh = matches!(&self.copied, Some((k, t)) if k == key && t.elapsed() < Duration::from_millis(1500));
             let tip = if fresh { "Copied!".to_string() } else { format!("Copy {link}") };
@@ -870,7 +892,7 @@ impl App {
                 .column(Column::initial(100.0).at_least(70.0).clip(true))
                 // Takes whatever width is left, so the last column stays pinned to the right edge
                 .column(Column::remainder().at_least(110.0).resizable(false).clip(true))
-                .column(Column::exact(120.0))
+                .column(Column::exact(100.0))
                 .header(26.0, |mut h| {
                     if select {
                         h.col(|_| {});
@@ -890,10 +912,10 @@ impl App {
                         ui.strong("Into");
                     });
                     h.col(|ui| {
-                        ui.strong("Keep files").on_hover_text("Keep the downloaded release files on this PC after uploading them");
+                        ui.add(egui::Label::new(RichText::new("Keep files").strong()).show_tooltip_when_elided(false)).on_hover_text("Keep the downloaded release files on this PC after uploading them");
                     });
                     h.col(|ui| {
-                        ui.strong("Issues & PRs").on_hover_text("Also copy issues and pull requests (GitHub sources only)");
+                        ui.add(egui::Label::new(RichText::new("Issues & PRs").strong()).show_tooltip_when_elided(false)).on_hover_text("Also copy issues and pull requests (GitHub sources only)");
                     });
                     h.col(|ui| {
                         ui.strong("Status");
@@ -947,22 +969,27 @@ impl App {
                                 if m.enabled { "Waiting for the next check".into() } else { "Off".into() }
                             });
                             let color = if text.starts_with("Failed") { Color32::LIGHT_RED } else { ui.visuals().text_color() };
-                            ui.add(egui::Label::new(RichText::new(&text).color(color)).truncate()).on_hover_text(text);
+                            ui.add(egui::Label::new(RichText::new(&text).color(color)).truncate());
                         });
                         row.col(|ui| {
                             let running_this = current.as_deref() == Some(m.dst.as_str());
                             let tip = if running_this {
                                 "Running now"
                             } else if busy {
-                                "Check this one next, as soon as the current mirror is done"
+                                "Check this one next: choose what"
                             } else {
-                                "Check only this mirror now"
+                                "Check now: choose what"
                             };
-                            if icon_btn(ui, "\u{1F504}", tip, token_ok && !running_this) {
-                                change = Some(Change::CheckOne(m.dst.clone()));
+                            let check = action_icon(ui, Icon::Check, tip, token_ok && !running_this);
+                            egui::Popup::menu(&check).show(|ui| {
+                                if let Some(scope) = check_menu(ui, m.issues) {
+                                    change = Some(check_change(&m.dst, scope));
+                                }
+                            });
+                            if action_icon(ui, Icon::Edit, "Change the source", !running_this).clicked() {
+                                change = Some(Change::EditSource(m.dst.clone(), m.src.clone()));
                             }
-                            row_menu(ui, m, token_ok && !running_this, &mut change);
-                            if icon_btn(ui, "\u{1F5D1}", "Remove this mirror", true) {
+                            if action_icon(ui, Icon::Remove, "Remove this mirror", true).clicked() {
                                 remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), forget: false });
                             }
                         });
@@ -1024,9 +1051,12 @@ impl App {
                 ui.horizontal(|ui| {
                     let running_this = current.as_deref() == Some(m.dst.as_str());
                     let label = if running_this { "Running..." } else if busy { "Check next" } else { "Check now" };
-                    if ui.add_enabled(token_ok && !running_this, egui::Button::new(label).min_size(egui::vec2(120.0, 40.0))).clicked() {
-                        change = Some(Change::CheckOne(m.dst.clone()));
-                    }
+                    let check = ui.add_enabled(token_ok && !running_this, egui::Button::new(label).min_size(egui::vec2(120.0, 40.0)));
+                    egui::Popup::menu(&check).show(|ui| {
+                        if let Some(scope) = check_menu(ui, m.issues) {
+                            change = Some(check_change(&m.dst, scope));
+                        }
+                    });
                     if reorder {
                         if icon_btn(ui, "\u{2B06}", "Check this earlier", idx > 0) {
                             change = Some(Change::Move(m.dst.clone(), -1));
@@ -1035,9 +1065,11 @@ impl App {
                             change = Some(Change::Move(m.dst.clone(), 1));
                         }
                     }
-                    row_menu(ui, m, token_ok && !running_this, &mut change);
+                    if action_icon(ui, Icon::Edit, "Change the source", !running_this).clicked() {
+                        change = Some(Change::EditSource(m.dst.clone(), m.src.clone()));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_btn(ui, "\u{1F5D1}", "Remove this mirror", true) {
+                        if action_icon(ui, Icon::Remove, "Remove this mirror", true).clicked() {
                             remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), forget: false });
                         }
                     });
@@ -1397,6 +1429,134 @@ impl App {
     }
 
     // ---------- settings tab ----------
+
+    /// Runs a network job away from the window; `state` also reads the other device's mirrors afterwards.
+    fn lan_job(&mut self, ctx: &egui::Context, job: impl FnOnce() -> Result<String> + Send + 'static) {
+        if self.lan_waiting {
+            return;
+        }
+        self.lan_waiting = true;
+        self.lan_polled = Some(Instant::now());
+        let (tx, ctx) = (self.note_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut message = job().map_err(|e| format!("{e:#}"));
+            let state = match lan::remote("state", serde_json::json!({})) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    if lan::info().paired && message.is_ok() {
+                        message = Err(format!("{e:#}"));
+                    }
+                    None
+                }
+            };
+            tx.send(Note::Lan { state, message }).ok();
+            ctx.request_repaint();
+        });
+    }
+
+    fn lan_command(&mut self, ctx: &egui::Context, method: &'static str, args: serde_json::Value) {
+        self.lan_waiting = false; // a click is not held up by the automatic refresh
+        self.lan_job(ctx, move || lan::remote(method, args).map(|_| String::new()));
+    }
+
+    fn devices_tab(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let info = lan::info();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.heading("Share this device");
+            let mut on = info.sharing;
+            if ui.checkbox(&mut on, "Let another device on this network sync with and control this one").changed() {
+                if let Err(e) = lan::set_sharing(on) {
+                    self.lan_message = format!("{e:#}");
+                }
+            }
+            if info.sharing {
+                ui.horizontal(|ui| {
+                    ui.label("Pairing code:");
+                    ui.monospace(&info.code);
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(info.code.clone());
+                    }
+                    if ui.button("New code").on_hover_text("Disconnects devices that use the old one").clicked() {
+                        lan::reset_code().ok();
+                    }
+                });
+                if let Some(a) = &info.address {
+                    ui.label(format!("Address: {a} (port {})", lan::PORT));
+                }
+                if let Some(e) = &info.error {
+                    ui.colored_label(AMBER, e);
+                }
+            }
+            ui.separator();
+            ui.heading("Connect to another device");
+            if !info.paired {
+                ui.add(egui::TextEdit::singleline(&mut self.lan_code).hint_text("Pairing code shown on the other device"));
+                ui.add(egui::TextEdit::singleline(&mut self.lan_address).hint_text("Address (only if it is not found)"));
+                if ui.add_enabled(!self.lan_waiting, egui::Button::new("Connect and sync")).clicked() {
+                    let (code, address) = (self.lan_code.clone(), self.lan_address.clone());
+                    self.lan_message = "Looking for the device...".into();
+                    self.lan_job(&ctx, move || lan::pair(&code, &address).and_then(|()| lan::sync_now()));
+                }
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let mut auto = info.auto;
+                    if ui.checkbox(&mut auto, "Sync mirror lists automatically").changed() {
+                        lan::set_auto(auto).ok();
+                    }
+                    if ui.button("Sync now").clicked() {
+                        self.lan_waiting = false;
+                        self.lan_job(&ctx, lan::sync_now);
+                    }
+                    if ui.button("Disconnect").clicked() {
+                        lan::unpair().ok();
+                        self.lan_state = None;
+                        self.lan_message.clear();
+                    }
+                });
+                ui.label(RichText::new(&info.last).weak());
+                if self.lan_polled.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+                    self.lan_job(&ctx, || Ok(String::new()));
+                }
+                ctx.request_repaint_after(Duration::from_secs(4));
+                self.remote_mirrors(ui);
+            }
+            if !self.lan_message.is_empty() {
+                ui.colored_label(AMBER, &self.lan_message);
+            }
+        });
+    }
+
+    fn remote_mirrors(&mut self, ui: &mut egui::Ui) {
+        let Some(state) = self.lan_state.clone() else { return };
+        let ctx = ui.ctx().clone();
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong("Mirrors on the other device");
+            if state["busy"] == true {
+                ui.spinner();
+                if ui.button("Stop").clicked() {
+                    self.lan_command(&ctx, "stop", serde_json::json!({}));
+                }
+            } else if ui.button("Check all").clicked() {
+                self.lan_command(&ctx, "check", serde_json::json!({}));
+            }
+        });
+        for m in state["mirrors"].as_array().into_iter().flatten() {
+            let dst = m["dst"].as_str().unwrap_or("").to_string();
+            ui.horizontal(|ui| {
+                let mut on = m["enabled"] == true;
+                if ui.checkbox(&mut on, "").changed() {
+                    self.lan_command(&ctx, "set_enabled", serde_json::json!({ "dst": dst, "on": on }));
+                }
+                if action_icon(ui, Icon::Check, "Check this one on the other device", true).clicked() {
+                    self.lan_command(&ctx, "check", serde_json::json!({ "dst": dst }));
+                }
+                ui.label(RichText::new(&dst).strong());
+                ui.add(egui::Label::new(m["status"].as_str().unwrap_or("")).truncate());
+            });
+        }
+    }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         const N: usize = SETTINGS_SECTIONS.len();
@@ -2233,32 +2393,106 @@ impl App {
     }
 }
 
-/// The less common things to do with one mirror.
-fn row_menu(ui: &mut egui::Ui, m: &Mirror, can_check: bool, change: &mut Option<Change>) {
-    ui.menu_button("...", |ui| {
-        for (label, scope) in [("Check source only", SOURCE_ONLY), ("Check releases only", RELEASES_ONLY)] {
-            if ui.add_enabled(can_check, egui::Button::new(label)).clicked() {
-                *change = Some(Change::CheckPart(m.dst.clone(), scope));
-                ui.close();
-            }
-        }
-        if ui.button("Change source...").clicked() {
-            *change = Some(Change::EditSource(m.dst.clone(), m.src.clone()));
+/// What to check. `issues` says whether there are issues and pull requests to copy.
+fn check_menu(ui: &mut egui::Ui, issues: bool) -> Option<Scope> {
+    let mut picked = None;
+    let choices = [
+        ("Everything", Scope::ALL, true),
+        ("Source and releases", Scope { code: true, releases: true, issues: false }, true),
+        ("Source only", SOURCE_ONLY, true),
+        ("Releases only", RELEASES_ONLY, true),
+        ("Issues and PRs only", Scope { code: false, releases: false, issues: true }, issues),
+    ];
+    for (label, scope, enabled) in choices {
+        if ui.add_enabled(enabled, egui::Button::new(label)).on_disabled_hover_text("Turn on Issues & PRs first").clicked() {
+            picked = Some(scope);
             ui.close();
+        }
+    }
+    picked
+}
+
+fn check_change(dst: &str, scope: Scope) -> Change {
+    if scope == Scope::ALL {
+        Change::CheckOne(dst.to_string())
+    } else {
+        Change::CheckPart(dst.to_string(), scope)
+    }
+}
+
+/// One split button: "Check now" and, joined to it, the arrow that asks what to check. For right-to-left rows.
+fn split_check(ui: &mut egui::Ui, ready: bool, issues: bool, ask: &mut Option<Cmd>) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.0;
+        let arrow = action_icon(ui, Icon::Down, "Choose what to check", ready);
+        egui::Popup::menu(&arrow).show(|ui| {
+            if let Some(scope) = check_menu(ui, issues) {
+                *ask = Some(if scope == Scope::ALL { Cmd::CheckNow } else { Cmd::CheckParts(None, scope) });
+            }
+        });
+        if ui
+            .add_enabled(ready, egui::Button::new("Check now").min_size(egui::vec2(0.0, ICON_SIZE)))
+            .on_disabled_hover_text("Needs a token and at least one mirror")
+            .clicked()
+        {
+            *ask = Some(Cmd::CheckNow);
         }
     });
 }
 
-/// Next to "Check now": every mirror, one part only.
-fn parts_menu(ui: &mut egui::Ui, ask: &mut Option<Cmd>) {
-    ui.menu_button("Only...", |ui| {
-        for (label, scope) in [("Source only", SOURCE_ONLY), ("Releases only", RELEASES_ONLY)] {
-            if ui.button(label).clicked() {
-                *ask = Some(Cmd::CheckParts(None, scope));
-                ui.close();
+const ICON_SIZE: f32 = 26.0;
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Check,
+    Edit,
+    Remove,
+    Down,
+}
+
+/// A square button with its icon drawn by hand: every icon has the same size on every system, whatever
+/// fonts it has.
+fn action_icon(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool) -> egui::Response {
+    let width = if matches!(icon, Icon::Down) { 20.0 } else { ICON_SIZE };
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ICON_SIZE), sense);
+    if ui.is_rect_visible(rect) {
+        let look = if enabled { ui.style().interact(&resp) } else { &ui.visuals().widgets.noninteractive };
+        let ink = if enabled { look.fg_stroke.color } else { ui.visuals().weak_text_color().gamma_multiply(0.6) };
+        let p = ui.painter();
+        p.rect_filled(rect, egui::CornerRadius::same(4), look.weak_bg_fill);
+        let c = rect.center();
+        let at = |x: f32, y: f32| c + egui::vec2(x, y);
+        let stroke = egui::Stroke::new(1.6_f32, ink);
+        let line = |points: Vec<egui::Pos2>| {
+            p.add(egui::Shape::line(points, stroke));
+        };
+        match icon {
+            Icon::Check => {
+                // Two arcs with an arrow head each
+                for turn in [0.0, std::f32::consts::PI] {
+                    let arc: Vec<egui::Pos2> = (0..=10).map(|i| turn + 0.35 + i as f32 * 0.23).map(|a| at(6.0 * a.cos(), 6.0 * a.sin())).collect();
+                    let end = turn + 0.35 + 2.3;
+                    let tip = at(6.0 * end.cos(), 6.0 * end.sin());
+                    let ahead = egui::vec2(-end.sin(), end.cos());
+                    let side = egui::vec2(end.cos(), end.sin());
+                    line(arc);
+                    line(vec![tip - ahead * 3.0 + side * 2.5, tip, tip - ahead * 3.0 - side * 2.5]);
+                }
             }
+            Icon::Edit => {
+                line(vec![at(-6.0, 6.0), at(-5.0, 2.0), at(3.0, -6.0), at(6.0, -3.0), at(-2.0, 5.0), at(-6.0, 6.0)]);
+                line(vec![at(1.0, -4.0), at(4.0, -1.0)]);
+            }
+            Icon::Remove => {
+                line(vec![at(-6.0, -4.0), at(6.0, -4.0)]);
+                line(vec![at(-2.0, -4.0), at(-2.0, -6.0), at(2.0, -6.0), at(2.0, -4.0)]);
+                line(vec![at(-4.5, -4.0), at(-3.5, 6.0), at(3.5, 6.0), at(4.5, -4.0)]);
+            }
+            Icon::Down => line(vec![at(-4.0, -2.0), at(0.0, 2.0), at(4.0, -2.0)]),
         }
-    });
+    }
+    resp.on_hover_text(tip).on_disabled_hover_text(tip)
 }
 
 /// Wakes the window when "quit after the next check" runs out, so it can close itself. A window hidden in the tray
@@ -2461,6 +2695,7 @@ impl eframe::App for App {
             Tab::Mirrors => self.mirrors_tab(ui),
             Tab::Log => self.log_tab(ui),
             Tab::Stats => self.stats_tab(ui),
+            Tab::Devices => self.devices_tab(ui),
             Tab::Settings => self.settings_tab(ui),
         });
         self.dialogs(ctx);
