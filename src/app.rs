@@ -102,6 +102,9 @@ pub struct App {
 
     new_src: String,
     new_dst: String,
+    /// The owner picked in the list; empty means "Custom": the box holds owner/name.
+    new_owner: String,
+    new_create: bool,
     new_private: bool,
     new_keep: bool,
     new_issues: bool,
@@ -205,6 +208,8 @@ impl App {
             next_check: None,
             new_src: String::new(),
             new_dst: String::new(),
+            new_owner: String::new(),
+            new_create: true,
             new_private: false,
             new_keep: false,
             new_issues: false,
@@ -532,7 +537,10 @@ impl App {
 
     fn validated_new(&self) -> std::result::Result<Mirror, String> {
         let src = self.new_src.trim().to_string();
-        let dst = self.new_dst.trim().to_string();
+        let mut dst = self.new_dst.trim().to_string();
+        if !dst.is_empty() && !dst.contains('/') && !self.new_owner.is_empty() {
+            dst = format!("{}/{dst}", self.new_owner);
+        }
         if src.is_empty() || dst.is_empty() {
             return Err("Fill in both boxes: where to copy from, and which repo to copy into.".into());
         }
@@ -1068,6 +1076,8 @@ impl App {
             ui.add_space(6.0);
             if ui.add(egui::Button::new(RichText::new("+   Add a mirror").size(17.0)).min_size(egui::vec2(250.0, 44.0))).clicked() {
                 self.show_add = true;
+                self.new_private = self.settings.new_private;
+                self.new_owner = self.default_owner();
             }
             return;
         }
@@ -1100,40 +1110,41 @@ impl App {
             ui.add_space(4.0);
 
             ui.label(RichText::new("Into").strong().size(15.0));
+            let choices = self.owner_choices();
+            let shown = |o: &str| if o.is_empty() { "Custom (type owner/name)".to_string() } else { o.to_string() };
+            egui::ComboBox::from_id_salt("add_owner").selected_text(shown(&self.new_owner)).show_ui(ui, |ui| {
+                for o in choices.iter().map(String::as_str).chain(std::iter::once("")) {
+                    ui.selectable_value(&mut self.new_owner, o.to_string(), shown(o));
+                }
+            });
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_dst)
-                    .hint_text("your-account/new-repo-name")
+                    .hint_text(if self.new_owner.is_empty() { "owner/new-repo-name" } else { "new-repo-name" })
                     .margin(field_margin)
                     .desired_width(f32::INFINITY),
             );
-            ui.label(RichText::new("Your own GitHub repo that receives the copy. It can be created for you.").small().weak());
+            ui.label(RichText::new("The GitHub repo that receives the copy, under you or an organization.").small().weak());
             ui.add_space(4.0);
 
             ui.label(RichText::new("Options").strong().size(15.0));
             ui.checkbox(&mut self.new_keep, "Keep the downloaded files on this PC");
             ui.checkbox(&mut self.new_issues, "Also copy issues and pull requests (slow, GitHub sources only)");
-            ui.checkbox(&mut self.new_private, "Make the new repo private (only when it is created for you)");
+            ui.checkbox(&mut self.new_create, "Create the repo for me if it doesn't exist");
+            ui.add_enabled(self.new_create, egui::Checkbox::new(&mut self.new_private, "Make the new repo private"));
             ui.add_space(8.0);
 
             let narrow = self.narrow;
             let layout = if narrow { egui::Layout::top_down(egui::Align::Min) } else { egui::Layout::left_to_right(egui::Align::Center) };
             ui.with_layout(layout, |ui| {
-                let can_create = self.token_set() && !self.creating;
                 let width = if narrow { ui.available_width() } else { 250.0 };
-                let big = |t: &str| egui::Button::new(RichText::new(t).size(15.0)).min_size(egui::vec2(width, 42.0));
-                if ui
-                    .add_enabled(can_create, big("Create the repo and add"))
-                    .on_hover_text("Creates an empty repo under that name on GitHub, then starts mirroring into it")
-                    .on_disabled_hover_text("Connect your GitHub token first (Settings)")
-                    .clicked()
-                {
+                let button = egui::Button::new(RichText::new("Add").size(15.0)).min_size(egui::vec2(width, 42.0));
+                if ui.add_enabled(!self.creating, button).clicked() {
                     match self.validated_new() {
                         Err(e) => self.notice = e,
-                        Ok(m) => self.start_create(m),
-                    }
-                }
-                if ui.add(big("Add (repo already exists)")).clicked() {
-                    match self.validated_new() {
+                        Ok(_) if self.new_create && !self.token_set() => {
+                            self.notice = "Connect your GitHub account in Settings first, or untick \"Create the repo for me\".".into();
+                        }
+                        Ok(m) if self.new_create => self.start_create(m),
                         Ok(m) => match self.store.add_mirror(&m) {
                             Ok(()) => {
                                 self.new_src.clear();
@@ -1144,7 +1155,6 @@ impl App {
                             }
                             Err(e) => self.notice = format!("{e:#}"),
                         },
-                        Err(e) => self.notice = e,
                     }
                 }
                 if self.creating {
@@ -1155,6 +1165,22 @@ impl App {
                 ui.colored_label(AMBER, &self.notice);
             }
         });
+    }
+
+    /// The signed-in account and the saved owners, the default one first.
+    fn owner_choices(&self) -> Vec<String> {
+        let mut list: Vec<String> = Vec::new();
+        let preferred = self.settings.default_owner.trim().to_string();
+        for o in std::iter::once(preferred).chain(self.gh_login.clone()).chain(self.settings.owners()) {
+            if !o.is_empty() && !list.iter().any(|x| x.eq_ignore_ascii_case(&o)) {
+                list.push(o);
+            }
+        }
+        list
+    }
+
+    fn default_owner(&self) -> String {
+        self.owner_choices().into_iter().next().unwrap_or_default()
     }
 
     fn start_create(&mut self, m: Mirror) {
@@ -1646,6 +1672,14 @@ impl App {
                 .checkbox(&mut self.settings.skip_metered, "Skip scheduled checks on a metered connection")
                 .on_hover_text("For a phone hotspot or a limited data plan. Checks you start yourself ask first.")
                 .changed();
+            if self.settings.skip_metered {
+                ui.indent("metered_parts", |ui| {
+                    ui.label("Still update these on a metered connection (none ticked: skip the check):");
+                    changed |= ui.checkbox(&mut self.settings.metered_code, "Source code").changed();
+                    changed |= ui.checkbox(&mut self.settings.metered_releases, "Releases (includes the source code)").changed();
+                    changed |= ui.checkbox(&mut self.settings.metered_issues, "Issues and pull requests").changed();
+                });
+            }
             ui.label(
                 RichText::new(format!(
                     "Right now Windows reports your connection as {}.",
@@ -1680,6 +1714,23 @@ impl App {
                     .checkbox(&mut self.settings.close_to_tray, "The close button hides Git-Mirror to the tray instead of quitting")
                     .changed();
             }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.strong("Adding mirrors");
+            ui.label("Your users and organizations, separated by commas");
+            changed |= ui.add(egui::TextEdit::singleline(&mut self.settings.dst_owners).hint_text("my-org, other-user")).changed();
+            let owners = self.settings.owners();
+            let mine = |o: &str| if o.is_empty() { "My account".to_string() } else { o.to_string() };
+            ui.horizontal(|ui| {
+                ui.label("Default owner");
+                egui::ComboBox::from_id_salt("default_owner").selected_text(mine(&self.settings.default_owner)).show_ui(ui, |ui| {
+                    for o in std::iter::once("").chain(owners.iter().map(String::as_str)) {
+                        changed |= ui.selectable_value(&mut self.settings.default_owner, o.to_string(), mine(o)).changed();
+                    }
+                });
+            });
+            changed |= ui.checkbox(&mut self.settings.new_private, "Make new repos private by default").changed();
             if changed {
                 self.save_settings();
             }
@@ -2040,6 +2091,8 @@ impl App {
 
         if self.pending_metered.is_some() {
             let mut choice = None;
+            let mut limited = false;
+            let can_limit = !self.pending_for_battery && self.settings.metered_scope().any();
             let for_battery = self.pending_for_battery;
             let title = if for_battery { "Battery saver is on" } else { "Metered connection" };
             egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -2051,6 +2104,10 @@ impl App {
                     ui.label("A check can download and upload a lot of data. Check anyway?");
                 }
                 ui.horizontal(|ui| {
+                    if can_limit && ui.button("Only the allowed parts").clicked() {
+                        choice = Some(true);
+                        limited = true;
+                    }
                     if ui.button("Check anyway").clicked() {
                         choice = Some(true);
                     }
@@ -2062,6 +2119,11 @@ impl App {
             if let Some(yes) = choice {
                 if let Some(cmd) = self.pending_metered.take() {
                     if yes {
+                        let cmd = match cmd {
+                            Cmd::CheckOne(d) if limited => Cmd::CheckLimited(Some(d)),
+                            _ if limited => Cmd::CheckLimited(None),
+                            other => other,
+                        };
                         self.cmd_tx.send(cmd).ok();
                     }
                 }

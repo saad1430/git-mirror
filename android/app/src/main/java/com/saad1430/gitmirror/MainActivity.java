@@ -64,6 +64,8 @@ public class MainActivity extends AppCompatActivity {
 
     private MaterialToolbar toolbar;
     private LinearProgressIndicator topProgress;
+    private View topStatus;
+    private TextView topAction;
     private View content;
     private ExtendedFloatingActionButton fab;
     private BottomNavigationView nav;
@@ -110,6 +112,8 @@ public class MainActivity extends AppCompatActivity {
 
         toolbar = findViewById(R.id.toolbar);
         topProgress = findViewById(R.id.top_progress);
+        topStatus = findViewById(R.id.top_status);
+        topAction = findViewById(R.id.top_action);
         content = findViewById(R.id.content);
         fab = findViewById(R.id.fab_add);
         nav = findViewById(R.id.bottom_nav);
@@ -304,7 +308,7 @@ public class MainActivity extends AppCompatActivity {
         } else {
             toolbar.setSubtitle(null);
         }
-        topProgress.setVisibility(busy && page != R.id.nav_mirrors ? View.VISIBLE : View.GONE);
+        showTopStatus(s);
         updateMenu();
 
         if (GitMirrorApp.quitIfDue(this, this, s)) {
@@ -328,6 +332,40 @@ public class MainActivity extends AppCompatActivity {
                 lastNoticeId = id;
                 message(notice.optString("text"));
             }
+        }
+    }
+
+    /** The one progress bar: what is being done right now, and how far along it is. */
+    private void showTopStatus(JSONObject s) {
+        boolean busy = s.optBoolean("busy");
+        if (!busy && !s.optBoolean("creating")) {
+            topStatus.setVisibility(View.GONE);
+            return;
+        }
+        JSONObject progress = busy ? s.optJSONObject("progress") : null;
+        String text = optString(progress, "label");
+        if (text == null) {
+            String current = optString(s, "current");
+            text = !busy ? "Creating the repo on GitHub…" : current != null ? "Checking " + current + "…" : "Checking your mirrors…";
+        }
+        if (s.optBoolean("metered")) {
+            text += " · Metered";
+        }
+        if (s.optBoolean("battery_saver")) {
+            text += " · Battery saver";
+        }
+        topAction.setText(text);
+        topStatus.setVisibility(View.VISIBLE);
+
+        // The indicator only changes between known and unknown length while it is not drawn
+        boolean unknown = progress == null || progress.isNull("frac");
+        if (unknown != topProgress.isIndeterminate()) {
+            topProgress.setVisibility(View.INVISIBLE);
+            topProgress.setIndeterminate(unknown);
+            topProgress.setVisibility(View.VISIBLE);
+        }
+        if (!unknown) {
+            topProgress.setProgressCompat((int) Math.round(progress.optDouble("frac", 0) * 100), true);
         }
     }
 
@@ -386,9 +424,6 @@ public class MainActivity extends AppCompatActivity {
             statsPage.load();
         } else if (id == R.id.nav_settings) {
             settingsPage.load();
-        }
-        if (state != null) {
-            topProgress.setVisibility(state.optBoolean("busy") && id != R.id.nav_mirrors ? View.VISIBLE : View.GONE);
         }
         updateMenu();
     }
@@ -469,6 +504,9 @@ public class MainActivity extends AppCompatActivity {
         menu.findItem(R.id.action_stop).setVisible(!selecting && busy);
         menu.findItem(R.id.action_clear_log).setVisible(onActivity);
         menu.findItem(R.id.action_quit).setVisible(!selecting);
+        MenuItem after = menu.findItem(R.id.action_quit_after);
+        after.setVisible(!selecting);
+        after.setTitle(quitArmed() ? "Don't quit after the check" : busy ? "Quit after this check" : "Quit after next check");
         menu.findItem(R.id.action_select).setVisible(!selecting && onMirrors && mirrorsPage.mirrorCount() > 1);
         menu.findItem(R.id.action_select_all).setVisible(selecting);
         menu.findItem(R.id.action_invert_selection).setVisible(selecting);
@@ -493,6 +531,11 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private boolean quitArmed() {
+        JSONObject q = state == null ? null : state.optJSONObject("self_quit");
+        return q != null && q.optBoolean("armed");
+    }
+
     private boolean onMenuItem(MenuItem item) {
         int id = item.getItemId();
         if (id == R.id.action_check) {
@@ -511,6 +554,17 @@ public class MainActivity extends AppCompatActivity {
             mirrorsPage.removeSelected();
         } else if (id == R.id.action_clear_log) {
             activityPage.clear();
+        } else if (id == R.id.action_quit_after) {
+            if (quitArmed()) {
+                cancelSelfQuit();
+            } else {
+                background(() -> Native.request("self_quit", Native.args("on", true)), v -> {
+                    message(state != null && state.optBoolean("busy")
+                            ? "Git Mirror will quit after this check."
+                            : "Git Mirror will quit after the next check.");
+                    refresh();
+                });
+            }
         } else if (id == R.id.action_quit) {
             confirmQuit();
         } else {
@@ -523,25 +577,35 @@ public class MainActivity extends AppCompatActivity {
 
     /** Checks every mirror (dst == null) or one. On a metered connection, asks first when the user wants that. */
     void checkNow(String dst) {
-        check(dst, false);
+        check(dst, false, false, false);
     }
 
-    private void check(String dst, boolean force) {
+    private void check(String dst, boolean force, boolean limited, boolean ignoreBattery) {
         String method = dst == null ? "check_now" : "check_one";
-        JSONObject args = dst == null ? Native.args("force", force) : Native.args("dst", dst, "force", force);
+        JSONObject args = Native.args("force", force, "limited", limited, "ignore_battery", ignoreBattery);
+        if (dst != null) {
+            try {
+                args.put("dst", dst);
+            } catch (org.json.JSONException e) {
+                throw new IllegalArgumentException(e);
+            }
+        }
         background(() -> Native.requestObject(method, args), r -> {
             if (r.optBoolean("metered")) {
-                new MaterialAlertDialogBuilder(this)
+                MaterialAlertDialogBuilder ask = new MaterialAlertDialogBuilder(this)
                         .setTitle("You're on a metered connection")
-                        .setMessage("Checking may download and upload release files over mobile data or metered Wi-Fi. Check anyway?")
-                        .setPositiveButton("Check anyway", (d, w) -> check(dst, true))
-                        .setNegativeButton("Not now", null)
-                        .show();
+                        .setMessage("A check may download and upload a lot over mobile data or metered Wi-Fi. What should it do?")
+                        .setPositiveButton("Check everything", (d, w) -> check(dst, true, false, false))
+                        .setNegativeButton("Not now", null);
+                if (r.optBoolean("can_limit")) {
+                    ask.setNeutralButton("Allowed parts only", (d, w) -> check(dst, false, true, false));
+                }
+                ask.show();
             } else if (r.optBoolean("battery_saver")) {
                 new MaterialAlertDialogBuilder(this)
                         .setTitle("Battery saver is on")
                         .setMessage("You asked Git Mirror to hold back while battery saver is on. A check uses the network and the processor for a while. Check anyway?")
-                        .setPositiveButton("Check anyway", (d, w) -> check(dst, true))
+                        .setPositiveButton("Check anyway", (d, w) -> check(dst, !limited, limited, true))
                         .setNegativeButton("Not now", null)
                         .show();
             } else {
@@ -684,7 +748,25 @@ public class MainActivity extends AppCompatActivity {
 
     // ---------- adding a mirror ----------
 
+    /** The saved users and organizations, cleaned up the same way the engine does it. */
+    static java.util.List<String> owners(String raw) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (String part : raw.split("[,\\s]+")) {
+            String o = part.startsWith("@") ? part.substring(1) : part;
+            if (o.matches("[A-Za-z0-9-]+") && out.stream().noneMatch(o::equalsIgnoreCase)) {
+                out.add(o);
+            }
+        }
+        return out;
+    }
+
+    private static final String CUSTOM_OWNER = "Custom (type owner/repo)";
+
     private void showAddMirror() {
+        background(() -> Native.requestObject("settings"), settings -> showAddMirror(settings));
+    }
+
+    private void showAddMirror(JSONObject settings) {
         View view = LayoutInflater.from(this).inflate(R.layout.dialog_add_mirror, null);
         TextInputLayout srcLayout = view.findViewById(R.id.add_src_layout);
         TextInputLayout dstLayout = view.findViewById(R.id.add_dst_layout);
@@ -695,12 +777,43 @@ public class MainActivity extends AppCompatActivity {
         MaterialCheckBox issues = view.findViewById(R.id.add_issues);
 
         String login = state == null ? null : optString(state, "login");
+        priv.setChecked(settings.optBoolean("new_private"));
+
+        // The default owner first, then the signed-in account, then the other saved ones
+        java.util.List<String> choices = new java.util.ArrayList<>();
+        java.util.List<String> all = new java.util.ArrayList<>();
+        all.add(settings.optString("default_owner"));
+        all.add(login == null ? "" : login);
+        all.addAll(owners(settings.optString("dst_owners")));
+        for (String o : all) {
+            if (!o.isEmpty() && choices.stream().noneMatch(o::equalsIgnoreCase)) {
+                choices.add(o);
+            }
+        }
+        choices.add(CUSTOM_OWNER);
+        android.widget.AutoCompleteTextView owner = view.findViewById(R.id.add_owner);
+        owner.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_list_item_1, choices));
+        String[] picked = {choices.get(0).equals(CUSTOM_OWNER) ? null : choices.get(0)};
+        owner.setText(choices.get(0), false);
+        dstLayout.setHint(picked[0] == null ? "Owner/repo" : "Repo name");
+        owner.setOnItemClickListener((parent, v, position, id) -> {
+            String before = picked[0];
+            picked[0] = choices.get(position).equals(CUSTOM_OWNER) ? null : choices.get(position);
+            String typed = text(dst);
+            if (picked[0] != null) {
+                dst.setText(typed.substring(typed.indexOf('/') + 1));
+            } else if (before != null && !typed.isEmpty() && !typed.contains("/")) {
+                dst.setText(before + "/" + typed);
+            }
+            dstLayout.setHint(picked[0] == null ? "Owner/repo" : "Repo name");
+        });
+
         boolean[] dstTyped = {false};
         src.addTextChangedListener(new SimpleWatcher(text -> {
             srcLayout.setError(null);
             String name = repoName(text);
-            if (!dstTyped[0] && login != null && name != null) {
-                dst.setText(login + "/" + name);
+            if (!dstTyped[0] && name != null) {
+                dst.setText(picked[0] != null || login == null ? name : login + "/" + name);
             }
         }));
         dst.addTextChangedListener(new SimpleWatcher(text -> {
@@ -719,7 +832,8 @@ public class MainActivity extends AppCompatActivity {
                 .show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String s = text(src);
-            String d = text(dst);
+            String typed = text(dst);
+            String d = typed.isEmpty() || typed.contains("/") || picked[0] == null ? typed : picked[0] + "/" + typed;
             if (s.isEmpty()) {
                 srcLayout.setError("Where should releases be copied from?");
                 return;

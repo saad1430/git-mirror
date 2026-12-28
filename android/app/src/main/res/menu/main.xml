@@ -45,6 +45,10 @@
         android:visible="false"
         app:showAsAction="never" />
     <item
+        android:id="@+id/action_quit_after"
+        android:title="Quit after next check"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_quit"
         android:icon="@drawable/ic_power"
         android:title="Shutdown"

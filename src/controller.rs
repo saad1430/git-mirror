@@ -299,8 +299,8 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             })?;
             Ok(Value::Null)
         }
-        "check_now" => check(Cmd::CheckNow, args["force"].as_bool().unwrap_or(false)),
-        "check_one" => check(Cmd::CheckOne(str_arg(args, "dst")?.to_string()), args["force"].as_bool().unwrap_or(false)),
+        "check_now" => check(Cmd::CheckNow, args),
+        "check_one" => check(Cmd::CheckOne(str_arg(args, "dst")?.to_string()), args),
         "stop" => {
             sync::request_stop();
             Ok(Value::Null)
@@ -424,17 +424,29 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
     }
 }
 
-fn check(cmd: Cmd, force: bool) -> Result<Value> {
+/// `force` checks everything now. `limited` accepts a metered connection but keeps to the allowed parts.
+/// `ignore_battery` is the answer to the battery saver question.
+fn check(mut cmd: Cmd, args: &Value) -> Result<Value> {
     let c = ctl()?;
     if token_value().is_empty() {
         return Err(anyhow!("Connect your GitHub account first."));
     }
+    let flag = |k: &str| args[k].as_bool().unwrap_or(false);
+    let force = flag("force");
     let settings = c.store.load_settings();
     if !force && settings.skip_metered && crate::metered::is_metered() {
-        with_shared(|s| s.metered = true)?;
-        return Ok(json!({ "metered": true, "battery_saver": false })); // the app asks first, then calls again with force
+        let can_limit = settings.metered_scope().any();
+        if !(flag("limited") && can_limit) {
+            with_shared(|s| s.metered = true)?;
+            // the app asks first, then calls again with "force" or "limited"
+            return Ok(json!({ "metered": true, "battery_saver": false, "can_limit": can_limit }));
+        }
+        cmd = match cmd {
+            Cmd::CheckOne(d) => Cmd::CheckLimited(Some(d)),
+            _ => Cmd::CheckLimited(None),
+        };
     }
-    if !force && settings.respect_battery_saver && crate::battery::is_saving() {
+    if !force && !flag("ignore_battery") && settings.respect_battery_saver && crate::battery::is_saving() {
         return Ok(json!({ "metered": false, "battery_saver": true })); // same: the app asks first
     }
     send(cmd)?;

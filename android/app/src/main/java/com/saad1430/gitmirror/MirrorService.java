@@ -173,7 +173,7 @@ public class MirrorService extends Service {
             return;
         }
         try {
-            JSONObject r = Native.requestObject("check_now", Native.args("force", false));
+            JSONObject r = Native.requestObject("check_now", Native.args("force", false, "limited", true));
             if (r.optBoolean("metered")) {
                 toast("Not checking: this connection is metered. Open Git Mirror to check anyway.");
             } else if (r.optBoolean("battery_saver")) {

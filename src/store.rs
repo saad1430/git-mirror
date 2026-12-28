@@ -64,6 +64,17 @@ pub struct Settings {
     pub amoled: bool,
     /// Skip scheduled checks while the connection is metered.
     pub skip_metered: bool,
+    /// What a held-back check may still do on a metered connection. All off means the check is skipped.
+    pub metered_code: bool,
+    /// Releases need their tags, so this includes the source code.
+    pub metered_releases: bool,
+    pub metered_issues: bool,
+    /// Whether "Make the new repo private" starts out ticked.
+    pub new_private: bool,
+    /// Users and organizations offered when adding a mirror, separated by commas or spaces.
+    pub dst_owners: String,
+    /// The owner picked first when adding a mirror. Empty means the signed-in account.
+    pub default_owner: String,
     /// Skip scheduled checks while the system's battery saver is on.
     pub respect_battery_saver: bool,
     /// Open without running a check at start-up: the first check waits for the schedule (or "Check now").
@@ -91,6 +102,12 @@ impl Default for Settings {
             check_minutes: 30,
             amoled: false,
             skip_metered: false,
+            metered_code: false,
+            metered_releases: false,
+            metered_issues: false,
+            new_private: false,
+            dst_owners: String::new(),
+            default_owner: String::new(),
             respect_battery_saver: false,
             skip_startup_check: false,
             close_to_tray: false,
@@ -100,6 +117,42 @@ impl Default for Settings {
             swipe_left: "toggle".into(),
             downloads_dir: String::new(),
         }
+    }
+}
+
+/// Which parts of a mirror a check works on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scope {
+    pub code: bool,
+    pub releases: bool,
+    pub issues: bool,
+}
+
+impl Scope {
+    pub const ALL: Scope = Scope { code: true, releases: true, issues: true };
+
+    pub fn any(self) -> bool {
+        self.code || self.releases || self.issues
+    }
+}
+
+impl Settings {
+    /// What may still be updated while the connection is metered.
+    pub fn metered_scope(&self) -> Scope {
+        Scope { code: self.metered_code || self.metered_releases, releases: self.metered_releases, issues: self.metered_issues }
+    }
+
+    /// The saved destination owners, cleaned up and without repeats.
+    pub fn owners(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for o in self.dst_owners.split(|c: char| c == ',' || c.is_whitespace()) {
+            let o = o.trim_start_matches('@');
+            let valid = !o.is_empty() && o.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            if valid && !out.iter().any(|x| x.eq_ignore_ascii_case(o)) {
+                out.push(o.to_string());
+            }
+        }
+        out
     }
 }
 
@@ -350,6 +403,12 @@ impl Store {
             skip_metered: self.get("skip_metered").map(|v| v == "1").unwrap_or(d.skip_metered),
             respect_battery_saver: self.get("respect_battery_saver").map(|v| v == "1").unwrap_or(d.respect_battery_saver),
             skip_startup_check: self.get("skip_startup_check").map(|v| v == "1").unwrap_or(d.skip_startup_check),
+            metered_code: self.get("metered_code").map(|v| v == "1").unwrap_or(d.metered_code),
+            metered_releases: self.get("metered_releases").map(|v| v == "1").unwrap_or(d.metered_releases),
+            metered_issues: self.get("metered_issues").map(|v| v == "1").unwrap_or(d.metered_issues),
+            new_private: self.get("new_private").map(|v| v == "1").unwrap_or(d.new_private),
+            dst_owners: self.get("dst_owners").unwrap_or(d.dst_owners),
+            default_owner: self.get("default_owner").unwrap_or(d.default_owner),
             close_to_tray: self.get("close_to_tray").map(|v| v == "1").unwrap_or(d.close_to_tray),
             amoled: self.get("amoled").map(|v| v == "1").unwrap_or(d.amoled),
             update_check: self.get("update_check").map(|v| v == "1").unwrap_or(d.update_check),
@@ -371,6 +430,12 @@ impl Store {
         self.set("close_to_tray", if s.close_to_tray { "1" } else { "0" })?;
         self.set("update_check", if s.update_check { "1" } else { "0" })?;
         self.set("update_prerelease", if s.update_prerelease { "1" } else { "0" })?;
+        self.set("metered_code", if s.metered_code { "1" } else { "0" })?;
+        self.set("metered_releases", if s.metered_releases { "1" } else { "0" })?;
+        self.set("metered_issues", if s.metered_issues { "1" } else { "0" })?;
+        self.set("new_private", if s.new_private { "1" } else { "0" })?;
+        self.set("dst_owners", s.dst_owners.trim())?;
+        self.set("default_owner", s.default_owner.trim())?;
         self.set("swipe_right", &s.swipe_right)?;
         self.set("swipe_left", &s.swipe_left)?;
         self.set("downloads_dir", s.downloads_dir.trim())?;
@@ -621,6 +686,14 @@ mod tests {
     }
 
     #[test]
+    fn owners_are_cleaned_and_releases_bring_the_code() {
+        let s = Settings { dst_owners: "@a, b\nA  bad/name".into(), metered_releases: true, ..Default::default() };
+        assert_eq!(s.owners(), ["a", "b"]);
+        assert_eq!(s.metered_scope(), Scope { code: true, releases: true, issues: false });
+        assert!(!Settings::default().metered_scope().any());
+    }
+
+    #[test]
     fn settings_and_history_persist() {
         let s = temp_store("persist");
         let st = Settings {
@@ -637,6 +710,12 @@ mod tests {
             swipe_right: "open_dst".into(),
             swipe_left: "remove".into(),
             downloads_dir: String::new(),
+            metered_code: true,
+            metered_releases: true,
+            metered_issues: true,
+            new_private: true,
+            dst_owners: "my-org, other".into(),
+            default_owner: "my-org".into(),
         };
         s.save_settings(&st).unwrap();
         assert_eq!(s.load_settings(), st);

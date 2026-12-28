@@ -64,6 +64,13 @@ final class SettingsPage {
     private final View signOut;
     private final AutoCompleteTextView interval;
     private final MaterialSwitch skipMetered;
+    private final View meteredParts;
+    private final MaterialSwitch meteredCode;
+    private final MaterialSwitch meteredReleases;
+    private final MaterialSwitch meteredIssues;
+    private final MaterialSwitch newPrivate;
+    private final TextInputEditText dstOwners;
+    private final AutoCompleteTextView defaultOwner;
     private final MaterialSwitch skipStartupCheck;
     private final MaterialSwitch respectBattery;
     private final TextView meteredNow;
@@ -115,6 +122,27 @@ final class SettingsPage {
         interval = root.findViewById(R.id.interval);
         skipMetered = root.findViewById(R.id.skip_metered);
         skipStartupCheck = root.findViewById(R.id.skip_startup_check);
+        meteredParts = root.findViewById(R.id.metered_parts);
+        meteredCode = root.findViewById(R.id.metered_code);
+        meteredReleases = root.findViewById(R.id.metered_releases);
+        meteredIssues = root.findViewById(R.id.metered_issues);
+        newPrivate = root.findViewById(R.id.new_private);
+        dstOwners = root.findViewById(R.id.dst_owners);
+        defaultOwner = root.findViewById(R.id.default_owner);
+        saveOnToggle(meteredCode, "metered_code");
+        saveOnToggle(meteredReleases, "metered_releases");
+        saveOnToggle(meteredIssues, "metered_issues");
+        saveOnToggle(newPrivate, "new_private");
+        dstOwners.setSaveEnabled(false);
+        defaultOwner.setSaveEnabled(false);
+        dstOwners.addTextChangedListener(new MainActivity.SimpleWatcher(text -> {
+            if (!binding) {
+                save(Native.args("dst_owners", text));
+                showOwnerChoices(text);
+            }
+        }));
+        defaultOwner.setOnItemClickListener((parent, view, position, id) ->
+                save(Native.args("default_owner", position == 0 ? "" : (String) parent.getItemAtPosition(position))));
         respectBattery = root.findViewById(R.id.respect_battery_saver);
         meteredNow = root.findViewById(R.id.metered_now);
         themeGroup = root.findViewById(R.id.theme_group);
@@ -135,6 +163,7 @@ final class SettingsPage {
             }
         });
         skipMetered.setOnCheckedChangeListener((b, on) -> {
+            meteredParts.setVisibility(on ? View.VISIBLE : View.GONE);
             if (!binding) {
                 save(Native.args("skip_metered", on));
             }
@@ -390,6 +419,22 @@ final class SettingsPage {
         session.setSummary(armed ? "Quits after the next check" : "Nothing planned. Shutdown is here too.");
     }
 
+    private void saveOnToggle(MaterialSwitch toggle, String key) {
+        toggle.setSaveEnabled(false);
+        toggle.setOnCheckedChangeListener((b, on) -> {
+            if (!binding) {
+                save(Native.args(key, on));
+            }
+        });
+    }
+
+    private void showOwnerChoices(String raw) {
+        List<String> choices = new ArrayList<>();
+        choices.add("My account");
+        choices.addAll(MainActivity.owners(raw));
+        defaultOwner.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_list_item_1, choices));
+    }
+
     /** Fills the controls from the saved settings. */
     void load() {
         activity.background(() -> Native.requestObject("settings"), this::bind);
@@ -445,6 +490,15 @@ final class SettingsPage {
 
         skipMetered.setChecked(s.optBoolean("skip_metered"));
         skipStartupCheck.setChecked(s.optBoolean("skip_startup_check"));
+        meteredParts.setVisibility(s.optBoolean("skip_metered") ? View.VISIBLE : View.GONE);
+        meteredCode.setChecked(s.optBoolean("metered_code"));
+        meteredReleases.setChecked(s.optBoolean("metered_releases"));
+        meteredIssues.setChecked(s.optBoolean("metered_issues"));
+        newPrivate.setChecked(s.optBoolean("new_private"));
+        dstOwners.setText(s.optString("dst_owners"));
+        showOwnerChoices(s.optString("dst_owners"));
+        String owner = s.optString("default_owner");
+        defaultOwner.setText(owner.isEmpty() ? "My account" : owner, false);
         respectBattery.setChecked(s.optBoolean("respect_battery_saver"));
         logToFile.setChecked(s.optBoolean("log_to_file"));
         amoled.setChecked(s.optBoolean("amoled"));

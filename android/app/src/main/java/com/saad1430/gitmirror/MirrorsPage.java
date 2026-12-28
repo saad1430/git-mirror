@@ -17,7 +17,6 @@ import androidx.recyclerview.widget.ItemTouchHelper;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
-import com.google.android.material.chip.Chip;
 import com.google.android.material.color.MaterialColors;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
 
@@ -33,12 +32,6 @@ final class MirrorsPage {
     private final View connectCard;
     private final TextView connectTitle;
     private final TextView connectBody;
-    private final View statusCard;
-    private final TextView statusTitle;
-    private final TextView statusDetail;
-    private final LinearProgressIndicator statusProgress;
-    private final Chip meteredChip;
-    private final Chip batteryChip;
     private final SwipeRefreshLayout refresh;
     private final View empty;
     private final MirrorAdapter adapter;
@@ -51,6 +44,7 @@ final class MirrorsPage {
     private String lastMirrors = "";
     private final GridLayoutManager grid;
     private final RecyclerView list;
+    private ItemTouchHelper touchHelper;
     private final NestedScrollView scroller;
     /** A card is being dragged: the list must not be rebuilt under the finger. */
     private boolean dragging;
@@ -71,12 +65,6 @@ final class MirrorsPage {
         connectCard = root.findViewById(R.id.connect_card);
         connectTitle = root.findViewById(R.id.connect_title);
         connectBody = root.findViewById(R.id.connect_body);
-        statusCard = root.findViewById(R.id.status_card);
-        statusTitle = root.findViewById(R.id.status_title);
-        statusDetail = root.findViewById(R.id.status_detail);
-        statusProgress = root.findViewById(R.id.status_progress);
-        meteredChip = root.findViewById(R.id.status_metered);
-        batteryChip = root.findViewById(R.id.status_battery);
         empty = root.findViewById(R.id.mirror_empty);
 
         updateCard = root.findViewById(R.id.update_card);
@@ -110,7 +98,7 @@ final class MirrorsPage {
             } else {
                 activity.checkNow(null);
             }
-            // The status card above shows the check itself, so the spinner only has to confirm the pull
+            // The bar at the top shows the check itself, so the spinner only has to confirm the pull
             refresh.postDelayed(() -> refresh.setRefreshing(false), 700);
         });
         grid = new GridLayoutManager(activity, 1);
@@ -120,7 +108,8 @@ final class MirrorsPage {
         list.setItemAnimator(null); // cards are rebound every second; animations would flicker
         adapter = new MirrorAdapter(activity);
         list.setAdapter(adapter);
-        new ItemTouchHelper(dragCallback).attachToRecyclerView(list);
+        touchHelper = new ItemTouchHelper(dragCallback);
+        touchHelper.attachToRecyclerView(list);
     }
 
     /**
@@ -171,9 +160,21 @@ final class MirrorsPage {
         public void onSwiped(@NonNull RecyclerView.ViewHolder vh, int direction) {
             int position = vh.getBindingAdapterPosition();
             SwipeAction action = SwipeAction.of(direction == ItemTouchHelper.RIGHT ? GitMirrorApp.swipeRight : GitMirrorApp.swipeLeft);
-            adapter.swiped(position, action);
-            // The card does not leave the list: put it back where it was
-            adapter.notifyItemChanged(position);
+            // The card does not leave the list, but the helper keeps a swiped card off to the side until its view
+            // is detached, which never happens here (and clearView, which lets updates through again, is not
+            // called). Detaching the helper ends the swipe; then the action runs.
+            list.post(() -> {
+                touchHelper.attachToRecyclerView(null);
+                vh.itemView.setTranslationX(0f);
+                touchHelper.attachToRecyclerView(list);
+                swiping = false;
+                swipeArmed = false;
+                refresh.setEnabled(true);
+                lastMirrors = "";
+                adapter.notifyItemChanged(position);
+                list.invalidate();
+                adapter.swiped(position, action);
+            });
         }
 
         @Override
@@ -378,7 +379,6 @@ final class MirrorsPage {
 
     void update(JSONObject s) {
         updateConnect(s);
-        updateStatus(s);
         showUpdate(s);
 
         JSONArray mirrors = s.optJSONArray("mirrors");
@@ -476,49 +476,6 @@ final class MirrorsPage {
             connectBody.setText(why != null ? why : "Connect again to keep your mirrors up to date.");
         } else {
             connectCard.setVisibility(View.GONE);
-        }
-    }
-
-    private void updateStatus(JSONObject s) {
-        boolean busy = s.optBoolean("busy");
-        String current = MainActivity.optString(s, "current");
-        JSONObject progress = s.optJSONObject("progress");
-
-        // The card is only there while something is happening. When idle, the toolbar subtitle already
-        // says when the next check is, so the card would only repeat it.
-        boolean working = busy || s.optBoolean("creating");
-        statusCard.setVisibility(working ? View.VISIBLE : View.GONE);
-        if (!working) {
-            statusProgress.setVisibility(View.GONE);
-            return;
-        }
-
-        meteredChip.setVisibility(s.optBoolean("metered") ? View.VISIBLE : View.GONE);
-        batteryChip.setVisibility(s.optBoolean("battery_saver") ? View.VISIBLE : View.GONE);
-
-        if (busy) {
-            statusTitle.setText(current != null ? "Checking " + current : "Checking your mirrors");
-            String label = progress == null ? null : MainActivity.optString(progress, "label");
-            statusDetail.setText(label != null ? label : "Looking for new releases…");
-            statusProgress.setVisibility(View.VISIBLE);
-            if (progress != null && !progress.isNull("frac")) {
-                int pct = (int) Math.round(progress.optDouble("frac", 0) * 100);
-                if (statusProgress.isIndeterminate()) {
-                    statusProgress.setVisibility(View.INVISIBLE);
-                    statusProgress.setIndeterminate(false);
-                    statusProgress.setVisibility(View.VISIBLE);
-                }
-                statusProgress.setProgressCompat(pct, true);
-            } else if (!statusProgress.isIndeterminate()) {
-                statusProgress.setVisibility(View.INVISIBLE);
-                statusProgress.setIndeterminate(true);
-                statusProgress.setVisibility(View.VISIBLE);
-            }
-        } else {
-            // Only "creating a repo" gets here: the card is hidden when nothing is happening
-            statusProgress.setVisibility(View.GONE);
-            statusTitle.setText("Setting up your new repo");
-            statusDetail.setText("Creating it on GitHub…");
         }
     }
 }
