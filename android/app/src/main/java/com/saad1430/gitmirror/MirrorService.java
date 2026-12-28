@@ -36,6 +36,11 @@ public class MirrorService extends Service {
     private static final String ACTION_ALARM = "com.saad1430.gitmirror.CHECK_DUE";
     private static final String ACTION_KEEP = "com.saad1430.gitmirror.KEEP_RUNNING";
     private static final int NOTIFICATION_ID = 1;
+    private static final int FAILURE_ID = 2;
+    private static final String FAILURE_CHANNEL_ID = "failures";
+    /** While a check runs: if the process is ended mid-check, the alarm brings it back after about this long. */
+    private static final long WATCHDOG_MS = 15 * 60 * 1000;
+    private long lastFailure;
     /** How often the notification is refreshed while a check is running, and while nothing is. */
     private static final long BUSY_MS = 2000;
     private static final long IDLE_MS = 10000;
@@ -75,12 +80,36 @@ public class MirrorService extends Service {
         ContextCompat.startForegroundService(context, new Intent(context, MirrorService.class));
     }
 
-    /** Called by the alarm: keep the processor running for a minute so a due check can start. */
+    /** False once the user pressed Shutdown: then neither alarms nor a reboot bring the service back. */
+    static boolean wanted(Context context) {
+        return context.getSharedPreferences("service", MODE_PRIVATE).getBoolean("wanted", false);
+    }
+
+    static void setWanted(Context context, boolean on) {
+        context.getSharedPreferences("service", MODE_PRIVATE).edit().putBoolean("wanted", on).commit();
+    }
+
+    /** Starts the service from the background. Android refuses that unless battery optimisation is off for the app. */
+    static void revive(Context context, String action) {
+        try {
+            ContextCompat.startForegroundService(context, new Intent(context, MirrorService.class).setAction(action));
+        } catch (RuntimeException refused) {
+            android.util.Log.w("git-mirror", "Android did not allow the service to restart", refused);
+        }
+    }
+
+    /**
+     * Called by the alarm: keep the processor running for a minute so a due check can start. If Android had ended
+     * the app in the meantime, this is also what brings the service back.
+     */
     static void onAlarm(Context context) {
-        if (!running || !GitMirrorApp.engineStarted() || GitMirrorApp.isQuitting()) {
-            return; // the process was restarted by the alarm: nothing is running that could check
+        if (!GitMirrorApp.engineStarted() || GitMirrorApp.isQuitting() || !wanted(context)) {
+            return;
         }
         holdAwake(context, ALARM_WAKE_MS);
+        if (!running) {
+            revive(context, ACTION_ALARM);
+        }
     }
 
     private static synchronized void holdAwake(Context context, long ms) {
@@ -117,9 +146,13 @@ public class MirrorService extends Service {
         }
 
         running = true;
+        setWanted(this, true);
         manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         manager.createNotificationChannel(
                 new NotificationChannel(CHANNEL_ID, "Mirroring", NotificationManager.IMPORTANCE_LOW));
+
+        manager.createNotificationChannel(
+                new NotificationChannel(FAILURE_CHANNEL_ID, "Failed mirrors", NotificationManager.IMPORTANCE_DEFAULT));
 
         int immutable = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         openIntent = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), immutable);
@@ -155,15 +188,16 @@ public class MirrorService extends Service {
             thread.start();
             handler = new Handler(thread.getLooper());
         }
-        if (ACTION_CHECK.equals(action)) {
+        // A restart by the alarm means a check is due (if the start-up check is already running, this is ignored)
+        if (ACTION_CHECK.equals(action) || ACTION_ALARM.equals(action)) {
             handler.post(this::checkFromNotification);
         } else if (ACTION_KEEP.equals(action)) {
             handler.post(this::keepRunning);
         }
         handler.removeCallbacks(refresh);
         handler.post(refresh);
-        // If Android ever kills the process, don't bring back a notification without an engine behind it
-        return START_NOT_STICKY;
+        // If Android ends the process, start the service again; the engine starts with the process
+        return START_STICKY;
     }
 
     /** "Check now" in the notification: every enabled mirror, as with the button in the app. */
@@ -245,6 +279,8 @@ public class MirrorService extends Service {
             return IDLE_MS;
         }
 
+        showFailure(s.optJSONObject("failure"));
+
         // "Quit after the next check": when the countdown has run out, shut down the same way the button does
         if (GitMirrorApp.quitIfDue(this, null, s)) {
             return IDLE_MS;
@@ -300,7 +336,12 @@ public class MirrorService extends Service {
             awakeForCheck = false;
             letSleep(); // the short hold after an alarm is left to run out on its own
         }
-        scheduleAlarm(s.optLong("next_check_ms", 0));
+        long now = System.currentTimeMillis();
+        if (!busy) {
+            scheduleAlarm(s.optLong("next_check_ms", 0));
+        } else if (alarmAt < now + WATCHDOG_MS / 3) {
+            scheduleAlarm(now + WATCHDOG_MS); // moved ahead now and then, so it rarely fires while all is well
+        }
 
         if (!title.equals(shownTitle) || !text.equals(shownText) || percent != shownProgress || busy != shownBusy
                 || closing != shownClosing) {
@@ -312,6 +353,23 @@ public class MirrorService extends Service {
             manager.notify(NOTIFICATION_ID, build(title, text, percent, busy, closing));
         }
         return closing ? CLOSING_MS : busy ? BUSY_MS : IDLE_MS;
+    }
+
+    /** One notification for what failed in the last check; it stays until swiped away. */
+    private void showFailure(JSONObject failure) {
+        if (failure == null || failure.optLong("id") == lastFailure) {
+            return;
+        }
+        lastFailure = failure.optLong("id");
+        String text = failure.optString("text");
+        manager.notify(FAILURE_ID, new NotificationCompat.Builder(this, FAILURE_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_mirror)
+                .setContentTitle(failure.optString("title"))
+                .setContentText(text)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
+                .setContentIntent(openIntent)
+                .setAutoCancel(true)
+                .build());
     }
 
     /**
@@ -395,7 +453,10 @@ public class MirrorService extends Service {
     private void stopRefreshing() {
         destroyed = true;
         running = false;
-        cancelAlarm();
+        // The alarm stays unless the user shut the app down: it is what recovers a service Android ended
+        if (!wanted(this)) {
+            cancelAlarm();
+        }
         letSleep();
         if (handler != null) {
             handler.removeCallbacksAndMessages(null);

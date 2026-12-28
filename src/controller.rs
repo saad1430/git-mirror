@@ -3,7 +3,7 @@
 use crate::account;
 use crate::config::{self, parse_src, validate_dst, Mirror};
 use crate::stats::{self, fmt_bytes, fmt_duration, Snapshot};
-use crate::store::{self, Settings, Store};
+use crate::store::{self, Scope, Settings, Store};
 use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::timefmt::parse_stored;
 use crate::{selfquit, update};
@@ -48,6 +48,8 @@ struct Shared {
     sign_in_error: Option<String>,
     creating: bool,
     notice: Option<(u64, String)>,
+    /// The newest failure notification for the app to show: (number, title, details).
+    failure: Option<(u64, String, String)>,
     base: Snapshot,
     update: Option<update::Release>,
     update_checking: bool,
@@ -191,6 +193,7 @@ fn apply_event(s: &mut Shared, e: Event) {
         }
         Event::Busy(b) => s.busy = b,
         Event::Current(c) => s.current = c,
+        Event::Failed(title, text) => s.failure = Some((NOTICE_ID.fetch_add(1, Ordering::SeqCst) + 1, title, text)),
         Event::RunFinished => s.base = stats::snapshot(),
         Event::Metered(m) => s.metered = m,
         Event::Progress { label, frac } => s.progress = Some((label, frac)),
@@ -327,6 +330,15 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             Ok(Value::Null)
         }
         "add_mirror" => add_mirror(args),
+        "set_source" => {
+            let dst = str_arg(args, "dst")?;
+            if with_shared(|s| s.busy && s.current.as_deref() == Some(dst))? {
+                return Err(anyhow!("{dst} is being checked right now. Stop the check or wait for it to finish."));
+            }
+            c.store.set_source(dst, str_arg(args, "src")?)?;
+            with_shared(|s| s.status.remove(dst))?;
+            Ok(Value::Null)
+        }
         "remove" => {
             let dst = str_arg(args, "dst")?;
             c.store.remove_mirror(dst, args["forget"].as_bool().unwrap_or(false))?;
@@ -424,7 +436,7 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
     }
 }
 
-/// `force` checks everything now. `limited` accepts a metered connection but keeps to the allowed parts.
+/// `parts` ("code" or "releases") narrows the check. `force` accepts a metered connection and battery saver. `limited` accepts a metered connection but keeps to the allowed parts.
 /// `ignore_battery` is the answer to the battery saver question.
 fn check(mut cmd: Cmd, args: &Value) -> Result<Value> {
     let c = ctl()?;
@@ -434,20 +446,28 @@ fn check(mut cmd: Cmd, args: &Value) -> Result<Value> {
     let flag = |k: &str| args[k].as_bool().unwrap_or(false);
     let force = flag("force");
     let settings = c.store.load_settings();
+    let mut parts = match args["parts"].as_str() {
+        Some("code") => Some(Scope { code: true, releases: false, issues: false }),
+        Some("releases") => Some(Scope { code: false, releases: true, issues: false }),
+        _ => None,
+    };
     if !force && settings.skip_metered && crate::metered::is_metered() {
-        let can_limit = settings.metered_scope().any();
+        let can_limit = parts.is_none() && settings.metered_scope().any();
         if !(flag("limited") && can_limit) {
             with_shared(|s| s.metered = true)?;
             // the app asks first, then calls again with "force" or "limited"
             return Ok(json!({ "metered": true, "battery_saver": false, "can_limit": can_limit }));
         }
-        cmd = match cmd {
-            Cmd::CheckOne(d) => Cmd::CheckLimited(Some(d)),
-            _ => Cmd::CheckLimited(None),
-        };
+        parts = Some(settings.metered_scope());
     }
     if !force && !flag("ignore_battery") && settings.respect_battery_saver && crate::battery::is_saving() {
         return Ok(json!({ "metered": false, "battery_saver": true })); // same: the app asks first
+    }
+    if let Some(scope) = parts {
+        cmd = match cmd {
+            Cmd::CheckOne(d) => Cmd::CheckParts(Some(d), scope),
+            _ => Cmd::CheckParts(None, scope),
+        };
     }
     send(cmd)?;
     Ok(json!({ "metered": false, "battery_saver": false }))
@@ -506,6 +526,7 @@ fn state() -> Result<Value> {
             "sign_in_error": s.sign_in_error,
             "creating": s.creating,
             "notice": s.notice.as_ref().map(|(id, text)| json!({ "id": id, "text": text })),
+            "failure": s.failure.as_ref().map(|(id, title, text)| json!({ "id": id, "title": title, "text": text })),
             "log_end": s.log_start + s.log.len() as u64,
             "mirrors": list,
             "version": update::CURRENT,

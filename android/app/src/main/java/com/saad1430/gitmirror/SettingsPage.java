@@ -8,7 +8,6 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.SystemClock;
-import android.provider.Settings;
 import android.transition.AutoTransition;
 import android.transition.TransitionManager;
 import android.view.LayoutInflater;
@@ -69,6 +68,7 @@ final class SettingsPage {
     private final MaterialSwitch meteredReleases;
     private final MaterialSwitch meteredIssues;
     private final MaterialSwitch newPrivate;
+    private final MaterialSwitch notifyFailures;
     private final TextInputEditText dstOwners;
     private final AutoCompleteTextView defaultOwner;
     private final MaterialSwitch skipStartupCheck;
@@ -133,6 +133,8 @@ final class SettingsPage {
         saveOnToggle(meteredReleases, "metered_releases");
         saveOnToggle(meteredIssues, "metered_issues");
         saveOnToggle(newPrivate, "new_private");
+        notifyFailures = root.findViewById(R.id.notify_failures);
+        saveOnToggle(notifyFailures, "notify_failures");
         dstOwners.setSaveEnabled(false);
         defaultOwner.setSaveEnabled(false);
         dstOwners.addTextChangedListener(new MainActivity.SimpleWatcher(text -> {
@@ -192,13 +194,7 @@ final class SettingsPage {
                     v -> GitMirrorApp.applyTheme(theme));
         });
 
-        root.findViewById(R.id.battery_settings).setOnClickListener(v -> {
-            try {
-                activity.startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-            } catch (Exception e) {
-                activity.startActivity(new Intent(Settings.ACTION_SETTINGS));
-            }
-        });
+        root.findViewById(R.id.battery_settings).setOnClickListener(v -> activity.askToIgnoreBatteryOptimisation());
         updateCheck = root.findViewById(R.id.update_check);
         updatePre = root.findViewById(R.id.update_prerelease);
         updateStatus = root.findViewById(R.id.update_status);
@@ -494,6 +490,7 @@ final class SettingsPage {
         meteredCode.setChecked(s.optBoolean("metered_code"));
         meteredReleases.setChecked(s.optBoolean("metered_releases"));
         meteredIssues.setChecked(s.optBoolean("metered_issues"));
+        notifyFailures.setChecked(s.optBoolean("notify_failures", true));
         newPrivate.setChecked(s.optBoolean("new_private"));
         dstOwners.setText(s.optString("dst_owners"));
         showOwnerChoices(s.optString("dst_owners"));

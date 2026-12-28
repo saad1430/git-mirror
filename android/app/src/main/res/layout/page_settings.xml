@@ -208,6 +208,13 @@
                 </com.google.android.material.textfield.TextInputLayout>
 
                 <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/notify_failures"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Notify me when a mirror fails" />
+
+                <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/skip_startup_check"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -504,7 +511,7 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="The “Git Mirror is running” notification lets your phone keep checking with the screen off. If checks stop on their own, let Git Mirror ignore battery optimisation."
+                    android:text="The “Git Mirror is running” notification lets your phone keep checking with the screen off. Allow it to ignore battery optimisation, or Android may stop it after a few hours. Some phones also need “Autostart” or “No restrictions” in their own settings."
                     android:textAppearance="?attr/textAppearanceBodyMedium" />
 
                 <com.google.android.material.button.MaterialButton
@@ -513,7 +520,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
-                    android:text="Open battery settings" />
+                    android:text="Allow running in the background" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>

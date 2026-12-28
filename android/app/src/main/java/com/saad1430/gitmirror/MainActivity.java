@@ -209,6 +209,34 @@ public class MainActivity extends AppCompatActivity {
         if (!GitMirrorApp.isQuitting()) {
             MirrorService.start(this);
         }
+        android.content.SharedPreferences ui = getSharedPreferences("ui", MODE_PRIVATE);
+        if (!ignoresBatteryOptimisation() && !ui.getBoolean("asked_battery", false)) {
+            ui.edit().putBoolean("asked_battery", true).apply();
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("Keep checking in the background?")
+                    .setMessage("Android ends apps like this after a while to save battery. Allow Git Mirror to run in the "
+                            + "background so scheduled checks keep happening. It only keeps the phone awake while a check runs.")
+                    .setPositiveButton("Allow", (d, w) -> askToIgnoreBatteryOptimisation())
+                    .setNegativeButton("Not now", null)
+                    .show();
+        }
+    }
+
+    boolean ignoresBatteryOptimisation() {
+        android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    /** Android's own yes/no question; the list in Settings when it is already allowed or the question can't be shown. */
+    void askToIgnoreBatteryOptimisation() {
+        try {
+            startActivity(ignoresBatteryOptimisation()
+                    ? new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    : new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:" + getPackageName())));
+        } catch (ActivityNotFoundException e) {
+            startActivity(new Intent(android.provider.Settings.ACTION_SETTINGS));
+        }
     }
 
     @Override
@@ -502,6 +530,8 @@ public class MainActivity extends AppCompatActivity {
 
         menu.findItem(R.id.action_check).setVisible(!selecting && !busy && (onMirrors || onActivity));
         menu.findItem(R.id.action_stop).setVisible(!selecting && busy);
+        menu.findItem(R.id.action_check_code).setVisible(!selecting && !busy && (onMirrors || onActivity));
+        menu.findItem(R.id.action_check_releases).setVisible(!selecting && !busy && (onMirrors || onActivity));
         menu.findItem(R.id.action_clear_log).setVisible(onActivity);
         menu.findItem(R.id.action_quit).setVisible(!selecting);
         MenuItem after = menu.findItem(R.id.action_quit_after);
@@ -540,6 +570,10 @@ public class MainActivity extends AppCompatActivity {
         int id = item.getItemId();
         if (id == R.id.action_check) {
             checkNow(null);
+        } else if (id == R.id.action_check_code) {
+            checkOnly(null, "code");
+        } else if (id == R.id.action_check_releases) {
+            checkOnly(null, "releases");
         } else if (id == R.id.action_stop) {
             background(() -> Native.request("stop"), v -> message("Stopping after the current file…"));
         } else if (id == R.id.action_select) {
@@ -577,12 +611,17 @@ public class MainActivity extends AppCompatActivity {
 
     /** Checks every mirror (dst == null) or one. On a metered connection, asks first when the user wants that. */
     void checkNow(String dst) {
-        check(dst, false, false, false);
+        check(dst, "", false, false, false);
     }
 
-    private void check(String dst, boolean force, boolean limited, boolean ignoreBattery) {
+    /** parts: "code" (source only) or "releases". */
+    void checkOnly(String dst, String parts) {
+        check(dst, parts, false, false, false);
+    }
+
+    private void check(String dst, String parts, boolean force, boolean limited, boolean ignoreBattery) {
         String method = dst == null ? "check_now" : "check_one";
-        JSONObject args = Native.args("force", force, "limited", limited, "ignore_battery", ignoreBattery);
+        JSONObject args = Native.args("force", force, "limited", limited, "ignore_battery", ignoreBattery, "parts", parts);
         if (dst != null) {
             try {
                 args.put("dst", dst);
@@ -595,17 +634,17 @@ public class MainActivity extends AppCompatActivity {
                 MaterialAlertDialogBuilder ask = new MaterialAlertDialogBuilder(this)
                         .setTitle("You're on a metered connection")
                         .setMessage("A check may download and upload a lot over mobile data or metered Wi-Fi. What should it do?")
-                        .setPositiveButton("Check everything", (d, w) -> check(dst, true, false, false))
+                        .setPositiveButton("Check everything", (d, w) -> check(dst, parts, true, false, false))
                         .setNegativeButton("Not now", null);
                 if (r.optBoolean("can_limit")) {
-                    ask.setNeutralButton("Allowed parts only", (d, w) -> check(dst, false, true, false));
+                    ask.setNeutralButton("Allowed parts only", (d, w) -> check(dst, parts, false, true, false));
                 }
                 ask.show();
             } else if (r.optBoolean("battery_saver")) {
                 new MaterialAlertDialogBuilder(this)
                         .setTitle("Battery saver is on")
                         .setMessage("You asked Git Mirror to hold back while battery saver is on. A check uses the network and the processor for a while. Check anyway?")
-                        .setPositiveButton("Check anyway", (d, w) -> check(dst, !limited, limited, true))
+                        .setPositiveButton("Check anyway", (d, w) -> check(dst, parts, !limited, limited, true))
                         .setNegativeButton("Not now", null)
                         .show();
             } else {

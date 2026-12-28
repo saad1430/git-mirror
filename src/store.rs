@@ -75,6 +75,8 @@ pub struct Settings {
     pub dst_owners: String,
     /// The owner picked first when adding a mirror. Empty means the signed-in account.
     pub default_owner: String,
+    /// Show a system notification when a mirror fails.
+    pub notify_failures: bool,
     /// Skip scheduled checks while the system's battery saver is on.
     pub respect_battery_saver: bool,
     /// Open without running a check at start-up: the first check waits for the schedule (or "Check now").
@@ -108,6 +110,7 @@ impl Default for Settings {
             new_private: false,
             dst_owners: String::new(),
             default_owner: String::new(),
+            notify_failures: true,
             respect_battery_saver: false,
             skip_startup_check: false,
             close_to_tray: false,
@@ -301,6 +304,25 @@ impl Store {
         Ok(())
     }
 
+    /// Points a mirror at another source, keeping its place and settings. When that is really a different repo
+    /// or server, the record of copied releases is dropped: the new host describes the same files differently, so
+    /// each release is checked against the destination again and files already there are not uploaded twice.
+    pub fn set_source(&self, dst: &str, src: &str) -> Result<()> {
+        let src = src.trim();
+        let new = crate::config::parse_src(src)?;
+        let Some(old) = self.list_mirrors()?.into_iter().find(|m| m.dst.eq_ignore_ascii_case(dst)) else {
+            bail!("there is no mirror into {dst}");
+        };
+        let mut c = self.conn()?;
+        let tx = c.transaction()?;
+        tx.execute("UPDATE mirrors SET src=?1 WHERE dst=?2", params![src, dst])?;
+        if crate::config::parse_src(&old.src).ok() != Some(new) {
+            tx.execute("DELETE FROM synced WHERE dst=?1", params![dst])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn remove_mirror(&self, dst: &str, forget_history: bool) -> Result<()> {
         let c = self.conn()?;
         c.execute("DELETE FROM mirrors WHERE dst=?1", params![dst])?;
@@ -409,6 +431,7 @@ impl Store {
             new_private: self.get("new_private").map(|v| v == "1").unwrap_or(d.new_private),
             dst_owners: self.get("dst_owners").unwrap_or(d.dst_owners),
             default_owner: self.get("default_owner").unwrap_or(d.default_owner),
+            notify_failures: self.get("notify_failures").map(|v| v == "1").unwrap_or(d.notify_failures),
             close_to_tray: self.get("close_to_tray").map(|v| v == "1").unwrap_or(d.close_to_tray),
             amoled: self.get("amoled").map(|v| v == "1").unwrap_or(d.amoled),
             update_check: self.get("update_check").map(|v| v == "1").unwrap_or(d.update_check),
@@ -434,6 +457,7 @@ impl Store {
         self.set("metered_releases", if s.metered_releases { "1" } else { "0" })?;
         self.set("metered_issues", if s.metered_issues { "1" } else { "0" })?;
         self.set("new_private", if s.new_private { "1" } else { "0" })?;
+        self.set("notify_failures", if s.notify_failures { "1" } else { "0" })?;
         self.set("dst_owners", s.dst_owners.trim())?;
         self.set("default_owner", s.default_owner.trim())?;
         self.set("swipe_right", &s.swipe_right)?;
@@ -694,6 +718,19 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_source_forgets_releases_only_when_the_repo_differs() {
+        let s = temp_store("source");
+        s.add_mirror(&Mirror { src: "a/b".into(), dst: "me/x".into(), enabled: true, keep_files: false, issues: false }).unwrap();
+        s.mark_done("me/x", "v1", &[("f".to_string(), 5u64)].into()).unwrap();
+        s.set_source("me/x", "https://github.com/a/b").unwrap(); // the same repo, written differently
+        assert_eq!(s.load_done("me/x").unwrap().len(), 1);
+        assert!(s.set_source("me/x", "nonsense").is_err());
+        s.set_source("me/x", "https://codefloe.com/a/b").unwrap();
+        assert!(s.load_done("me/x").unwrap().is_empty());
+        assert_eq!(s.list_mirrors().unwrap()[0].src, "https://codefloe.com/a/b");
+    }
+
+    #[test]
     fn settings_and_history_persist() {
         let s = temp_store("persist");
         let st = Settings {
@@ -714,6 +751,7 @@ mod tests {
             metered_releases: true,
             metered_issues: true,
             new_private: true,
+            notify_failures: false,
             dst_owners: "my-org, other".into(),
             default_owner: "my-org".into(),
         };

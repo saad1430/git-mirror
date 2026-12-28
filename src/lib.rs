@@ -9,6 +9,8 @@ pub mod config;
 pub mod controller;
 pub mod errors;
 pub mod metered;
+#[cfg(not(target_os = "android"))]
+pub mod notify;
 pub mod platform;
 pub mod selfquit;
 pub mod stats;

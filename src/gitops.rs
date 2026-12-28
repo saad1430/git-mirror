@@ -159,17 +159,44 @@ pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Resul
 
 /// Sends the default branch and all tags to the destination. Anything the server refuses is reported.
 pub fn push_destination(cache: &Path, dst_url: &str, token: &str, branch: &str) -> Result<()> {
+    push(cache, dst_url, token, branch, true)
+}
+
+/// For a releases-only check: sends the tags the releases hang on and leaves the branch alone. A destination that
+/// has no branch yet gets it too, because a repository without one can't show releases properly.
+pub fn push_tags(cache: &Path, dst_url: &str, token: &str, branch: &str) -> Result<()> {
+    let mut remote = git2::Remote::create_detached(dst_url)?;
+    let mut cb = RemoteCallbacks::new();
+    auth(&mut cb, Some(token.to_string()));
+    let has_branch = {
+        let conn = remote
+            .connect_auth(git2::Direction::Fetch, Some(cb), None)
+            .with_context(|| format!("pushing to {dst_url}"))?;
+        let found = conn.list()?.iter().any(|h| h.name().starts_with("refs/heads/"));
+        found
+    };
+    push(cache, dst_url, token, branch, !has_branch)
+}
+
+fn push(cache: &Path, dst_url: &str, token: &str, branch: &str, with_branch: bool) -> Result<()> {
     let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
     let repo = open_cache(cache).context("opening the local copy of the source")?;
-    if repo.find_reference(&format!("refs/heads/{branch}")).is_err() {
+    if with_branch && repo.find_reference(&format!("refs/heads/{branch}")).is_err() {
         let have = branch_names(cache).unwrap_or_default().join(", ");
         bail!("the source has no branch called \"{branch}\" (branches found: {})", if have.is_empty() { "none" } else { &have });
     }
     // The branch is never forced, so different history at the destination is refused instead of overwritten.
     // Tags are forced: the source is the truth, and a tag moved upstream must move here too, not fail the sync.
-    let mut specs = vec![format!("refs/heads/{branch}:refs/heads/{branch}")];
+    let mut specs = Vec::new();
+    if with_branch {
+        specs.push(format!("refs/heads/{branch}:refs/heads/{branch}"));
+    }
     for tag in repo.tag_names(None)?.iter().flatten() {
         specs.push(format!("+refs/tags/{tag}:refs/tags/{tag}"));
+    }
+    if specs.is_empty() {
+        logln!("  the source has no tags to send");
+        return Ok(());
     }
     let mut remote = repo.remote_anonymous(dst_url)?;
 
@@ -365,6 +392,30 @@ mod tests {
             fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
             assert!(!is_first_download(&cache));
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_tags_only_push_leaves_an_existing_branch_alone() {
+        let base = temp("tagsonly");
+        let src = base.join("src");
+        let dst = base.join("dst.git");
+        let cache = base.join("cache.git");
+        let repo = Repository::init(&src).unwrap();
+        let first = commit(&repo, "a.txt", "one", "first");
+        let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        Repository::init_bare(&dst).unwrap();
+        let dst_url = dst.to_str().unwrap();
+        fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
+        push_destination(&cache, dst_url, "unused", &branch).unwrap();
+
+        let second = commit(&repo, "a.txt", "two", "second");
+        repo.tag_lightweight("v2", &repo.find_object(second, None).unwrap(), false).unwrap();
+        fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
+        push_tags(&cache, dst_url, "unused", &branch).unwrap();
+        let out = Repository::open_bare(&dst).unwrap();
+        assert!(out.find_reference("refs/tags/v2").is_ok());
+        assert_eq!(out.find_reference(&format!("refs/heads/{branch}")).unwrap().target(), Some(first));
         let _ = fs::remove_dir_all(&base);
     }
 
