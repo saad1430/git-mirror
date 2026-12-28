@@ -138,6 +138,7 @@ public class GitMirrorApp extends Application {
         }
         quitting = true;
         Context app = context.getApplicationContext();
+        MirrorService.setWanted(app, false);
         Handler main = new Handler(Looper.getMainLooper());
         new Thread(() -> {
             if (startError == null) {
@@ -150,7 +151,7 @@ public class GitMirrorApp extends Application {
                 app.stopService(new Intent(app, MirrorService.class));
                 NotificationManager nm = (NotificationManager) app.getSystemService(Context.NOTIFICATION_SERVICE);
                 if (nm != null) {
-                    nm.cancelAll();
+                    nm.cancel(1); // the running notification; a failure notice stays to be read
                 }
                 if (activity != null) {
                     activity.finishAndRemoveTask();

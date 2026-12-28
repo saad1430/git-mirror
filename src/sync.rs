@@ -27,6 +27,8 @@ pub enum Event {
     NextCheck(Option<chrono::DateTime<chrono::Local>>),
     /// The mirror (by destination) being worked on right now.
     Current(Option<String>),
+    /// Mirrors that failed in the round that just ended: (title, details) for a notification.
+    Failed(String, String),
     /// A check finished and its numbers were saved.
     RunFinished,
     /// The connection became metered (true) or not.
@@ -37,8 +39,8 @@ pub enum Cmd {
     CheckNow,
     /// Check just this mirror (by destination), even while another check is running.
     CheckOne(String),
-    /// A check limited to what the settings allow on a metered connection: every mirror, or just one.
-    CheckLimited(Option<String>),
+    /// A check of some parts only (source, releases, or what a metered connection allows): every mirror, or one.
+    CheckParts(Option<String>, Scope),
 }
 
 /// Sends commands to the worker. Sending also raises a flag, so an issue copy that is in progress notices that
@@ -466,7 +468,8 @@ fn check_destination(ctx: &Ctx) -> Result<()> {
     }
 }
 
-fn mirror_git(ctx: &Ctx) -> Result<()> {
+/// `with_branch` false sends only the tags (a releases-only check).
+fn mirror_git(ctx: &Ctx, with_branch: bool) -> Result<()> {
     let src = &ctx.src;
     let src_url = match &ctx.src_host {
         Some(h) => format!("https://{h}/{src}.git"),
@@ -482,7 +485,12 @@ fn mirror_git(ctx: &Ctx) -> Result<()> {
 
     let branch = default_branch(ctx, remote_head)?;
     logln!("Sending to {} ...", ctx.dst);
-    crate::gitops::push_destination(&cache, &format!("https://github.com/{}.git", ctx.dst), &ctx.token, &branch)
+    let dst_url = format!("https://github.com/{}.git", ctx.dst);
+    if with_branch {
+        crate::gitops::push_destination(&cache, &dst_url, &ctx.token, &branch)
+    } else {
+        crate::gitops::push_tags(&cache, &dst_url, &ctx.token, &branch)
+    }
 }
 
 // ---------- releases ----------
@@ -709,11 +717,11 @@ fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path, prev: Option<&Signatur
 
 fn run_cycle(ctx: &Ctx, state: &mut State, scope: Scope) -> Result<()> {
     check_destination(ctx)?;
-    if scope.code {
-        mirror_git(ctx)?;
+    if scope.code || scope.releases {
+        mirror_git(ctx, scope.code)?;
     }
     if !scope.releases {
-        logln!("Releases wait for an unmetered connection.");
+        logln!("Releases are left out of this check.");
         return Ok(());
     }
     if ctx.kind == SourceKind::Radicle {
@@ -805,8 +813,8 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
     let mut kind = "startup";
     // "Don't check when the app starts": the first round is left out and the schedule counts from now
     let mut skip_startup = store.load_settings().skip_startup_check;
-    // The next manual round keeps to what is allowed on a metered connection
-    let mut limited = false;
+    // What the next manual round covers
+    let mut parts = Scope::ALL;
     loop {
         // `anchor` is when the code and release part of the round ended. The next scheduled check counts from
         // there, not from the end of the issue and pull request copying that follows it, so a long issue copy
@@ -815,7 +823,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
             logln!("Skipped the start-up check. The first check runs on schedule, or when you press Check now.");
             None
         } else if kind == "manual" {
-            sync_all(&client, &dir, &store, &token, &rx, None, kind, None, std::mem::take(&mut limited))
+            sync_all(&client, &dir, &store, &token, &rx, None, kind, None, std::mem::replace(&mut parts, Scope::ALL))
         } else {
             run_due(&client, &dir, &store, &token, &rx, kind)
         };
@@ -838,19 +846,19 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                     kind = "manual";
                     break;
                 }
-                Ok(Cmd::CheckLimited(None)) => {
+                Ok(Cmd::CheckParts(None, scope)) => {
                     kind = "manual";
-                    limited = true;
+                    parts = scope;
                     break;
                 }
                 Ok(Cmd::CheckOne(dst)) => {
                     // Just this one; the schedule for the full check stays as it was
-                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next), false);
+                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next), Scope::ALL);
                     while rx.try_recv().is_ok() {}
                     announce(next_wall);
                 }
-                Ok(Cmd::CheckLimited(Some(dst))) => {
-                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next), true);
+                Ok(Cmd::CheckParts(Some(dst), scope)) => {
+                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next), scope);
                     while rx.try_recv().is_ok() {}
                     announce(next_wall);
                 }
@@ -902,7 +910,7 @@ fn sync_all(
     only: Option<&str>,
     kind: &str,
     fixed_next: Option<Instant>,
-    limited: bool,
+    round: Scope,
 ) -> Option<Instant> {
     CANCEL.store(false, Ordering::SeqCst);
     CMD_PENDING.store(false, Ordering::SeqCst);
@@ -934,39 +942,38 @@ fn sync_all(
                     mirrors.iter().cloned().collect()
                 }
             };
-            // Mirrors asked for in full while a limited round runs
-            let mut full: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let allowed = store.load_settings().metered_scope();
+            // Mirrors asked for while the round runs, with the parts that request named
+            let mut asked_parts: std::collections::HashMap<String, Scope> = std::collections::HashMap::new();
+            let mut failures: Vec<(String, String)> = Vec::new();
             // Mirrors whose issues and pull requests are waiting for all the other work to finish
             let mut issue_queue: std::collections::VecDeque<Mirror> = std::collections::VecDeque::new();
             loop {
                 CMD_PENDING.store(false, Ordering::SeqCst);
                 while let Ok(cmd) = rx.try_recv() {
                     let asked = match cmd {
-                        Cmd::CheckOne(d) => Some((d, true)),
-                        Cmd::CheckLimited(Some(d)) => Some((d, false)),
+                        Cmd::CheckOne(d) => Some((d, Scope::ALL)),
+                        Cmd::CheckParts(Some(d), s) => Some((d, s)),
                         _ => None,
                     };
-                    if let Some((d, everything)) = asked {
+                    if let Some((d, wanted)) = asked {
                         if let Some(m) = mirrors.iter().find(|m| m.dst == d) {
                             logln!("Check requested for {d}: it runs next.");
                             queue.retain(|q| q.dst != d);
                             issue_queue.retain(|q| q.dst != d); // its issues are queued again behind this check
                             queue.push_front(m.clone());
-                            if everything {
-                                full.insert(d.clone());
-                            }
+                            asked_parts.insert(d.clone(), wanted);
                             forced.insert(d);
                         }
                     }
                 }
                 if let Some(m) = queue.pop_front() {
                     let forced_now = forced.contains(&m.dst);
-                    let scope = if limited && !full.contains(&m.dst) { allowed } else { Scope::ALL };
+                    let scope = asked_parts.get(&m.dst).copied().unwrap_or(round);
                     let out = sync_one(client, dir, store, &token, &m, forced_now, scope);
                     if out.counted {
                         checked += 1;
                     }
+                    note_outcome(&m.dst, out.error, kind, &mut failures);
                     if out.ok && m.issues && scope.issues && (m.enabled || forced_now) && !issue_queue.iter().any(|q| q.dst == m.dst) {
                         issue_queue.push_back(m);
                     }
@@ -994,9 +1001,15 @@ fn sync_all(
                     );
                     break;
                 }
-                if let IssueEnd::Yielded = sync_issues_for(client, dir, store, &token, &m) {
-                    issue_queue.push_back(m); // after whatever asked it to step aside
+                let key = format!("{} (issues)", m.dst);
+                match sync_issues_for(client, dir, store, &token, &m) {
+                    IssueEnd::Yielded => issue_queue.push_back(m), // after whatever asked it to step aside
+                    IssueEnd::Failed(why) => note_outcome(&key, Some(why), kind, &mut failures),
+                    IssueEnd::Done => note_outcome(&key, None, kind, &mut failures),
                 }
+            }
+            if !failures.is_empty() && store.load_settings().notify_failures {
+                report_failures(&failures);
             }
         }
     }
@@ -1031,6 +1044,36 @@ fn sync_all(
     if fixed_next.is_none() { anchor } else { None }
 }
 
+/// The last failure seen per mirror, so scheduled checks don't repeat the same notification every round.
+static FAILING: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+fn note_outcome(key: &str, error: Option<String>, kind: &str, failures: &mut Vec<(String, String)>) {
+    let mut seen = FAILING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(why) = error else {
+        seen.remove(key);
+        return;
+    };
+    let repeat = seen.insert(key.to_string(), why.clone()).as_deref() == Some(why.as_str());
+    // A check the user asked for always reports
+    if !repeat || matches!(kind, "manual" | "single") {
+        failures.push((key.to_string(), why));
+    }
+}
+
+fn report_failures(failures: &[(String, String)]) {
+    let title = match failures {
+        [(dst, _)] => format!("{dst} failed"),
+        _ => format!("{} mirrors failed", failures.len()),
+    };
+    let body = match failures {
+        [(_, why)] => why.clone(),
+        _ => failures.iter().map(|(dst, why)| format!("{dst}: {why}")).collect::<Vec<_>>().join("\n"),
+    };
+    #[cfg(not(target_os = "android"))]
+    crate::notify::show(title.clone(), body.clone());
+    emit(Event::Failed(title, body));
+}
+
 /// A check that was due but skipped because the connection is metered.
 fn record_skip(dir: &Path, store: &Store, why: &str) {
     let run = Run { started: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), kind: format!("skipped ({why})"), ..Default::default() };
@@ -1056,7 +1099,8 @@ fn run_due(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<St
     if limited {
         logln!("The connection is metered: only what Settings allows is updated.");
     }
-    sync_all(client, dir, store, token, rx, None, kind, None, limited)
+    let scope = if limited { settings.metered_scope() } else { Scope::ALL };
+    sync_all(client, dir, store, token, rx, None, kind, None, scope)
 }
 
 /// What happened to one mirror's code and releases.
@@ -1065,6 +1109,8 @@ struct Checked {
     counted: bool,
     /// It finished without an error, so its issues and pull requests can follow.
     ok: bool,
+    /// Why it failed, in plain words.
+    error: Option<String>,
 }
 
 fn make_ctx(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror) -> Result<Ctx> {
@@ -1088,16 +1134,16 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
     let status = |text: String| emit(Event::Status { dst: m.dst.clone(), text });
     if !m.enabled && !force {
         status("Off".into());
-        return Checked { counted: false, ok: false };
+        return Checked { counted: false, ok: false, error: None };
     }
     if !scope.code && !scope.releases && !(scope.issues && m.issues) {
         status("Waiting for an unmetered connection".into());
-        return Checked { counted: false, ok: false };
+        return Checked { counted: false, ok: false, error: None };
     }
     emit(Event::Current(Some(m.dst.clone())));
     if cancelled() {
         status("Skipped (stopped)".into());
-        return Checked { counted: false, ok: false };
+        return Checked { counted: false, ok: false, error: None };
     }
     logln!("\n==================== {} -> {} ====================", m.src, m.dst);
     status("Checking...".into());
@@ -1107,7 +1153,7 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
             logln!("Bad source: {e:#}");
             status(format!("Failed: {e}"));
             stats::ERRORS.fetch_add(1, Ordering::Relaxed);
-            return Checked { counted: true, ok: false };
+            return Checked { counted: true, ok: false, error: Some(e.to_string()) };
         }
     };
     let before = stats::snapshot();
@@ -1117,21 +1163,26 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
             logln!("Could not read sync history: {e:#}");
             status(format!("Failed: {e}"));
             stats::ERRORS.fetch_add(1, Ordering::Relaxed);
-            return Checked { counted: true, ok: false };
+            return Checked { counted: true, ok: false, error: Some(e.to_string()) };
         }
     };
-    let outcome = run_cycle(&ctx, &mut state, scope);
+    // A bug hit by one repo must not take the whole engine down without a word
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_cycle(&ctx, &mut state, scope)))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("something went wrong inside Git Mirror")));
     let used = stats::snapshot().since(&before);
     let ok = outcome.is_ok();
     if !ok {
         stats::ERRORS.fetch_add(1, Ordering::Relaxed);
     }
     store.add_mirror_usage(&m.dst, used.releases as i64, used.down as i64, used.up as i64, ok).ok();
+    let mut error = None;
     match outcome {
         Ok(()) => {
             let when = chrono::Local::now().format("%H:%M");
             status(if !scope.releases {
-                format!("{} at {when}; releases wait (metered)", if scope.code { "Code updated" } else { "Checked" })
+                format!("{} at {when} (releases not checked)", if scope.code { "Source updated" } else { "Checked" })
+            } else if !scope.code {
+                format!("Releases checked at {when}")
             } else if m.issues && scope.issues { format!("Up to date (checked {when}). Issues and PRs are queued") } else { format!("Up to date (checked {when})") });
         }
         Err(e) if cancelled() => {
@@ -1146,15 +1197,17 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
             }
             logln!("Other mirrors continue; this one retries on the next check.");
             status(format!("Failed: {plain}"));
+            error = Some(plain);
         }
     }
-    Checked { counted: true, ok }
+    Checked { counted: true, ok, error }
 }
 
 /// How one mirror's issue and pull request copying ended.
 enum IssueEnd {
-    /// Finished, paused on purpose (hourly budget, GitHub asked for a break) or failed: nothing to queue again now.
+    /// Finished or paused on purpose (hourly budget, GitHub asked for a break): nothing to queue again now.
     Done,
+    Failed(String),
     /// Stepped aside for something more important; it should be queued again behind that work.
     Yielded,
 }
@@ -1204,7 +1257,7 @@ fn sync_issues_for(client: &ureq::Agent, dir: &Path, store: &Store, token: &str,
                 logln!("  Technical details: {e:#}");
             }
             status(format!("Failed: {plain}"));
-            IssueEnd::Done
+            IssueEnd::Failed(plain)
         }
     }
 }

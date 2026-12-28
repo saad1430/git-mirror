@@ -329,6 +329,7 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
                 "Copy source repo link",
                 "Open destination repo",
                 "Copy destination repo link",
+                "Change source",
                 "Delete this mirror"
         };
         new MaterialAlertDialogBuilder(activity)
@@ -349,6 +350,9 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
                             activity.copy("Destination repo link", dstUrl);
                             activity.message("Destination repo link copied.");
                             break;
+                        case 4:
+                            changeSource(dst, m.optString("src"));
+                            break;
                         default:
                             confirmRemove(Collections.singletonList(dst));
                     }
@@ -361,6 +365,9 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
         PopupMenu popup = new PopupMenu(activity, anchor);
         popup.inflate(R.menu.mirror_item);
         Menu menu = popup.getMenu();
+        boolean canCheck = m.optBoolean("enabled", true) && !m.optBoolean("running");
+        menu.findItem(R.id.mirror_check_code).setEnabled(canCheck);
+        menu.findItem(R.id.mirror_check_releases).setEnabled(canCheck);
         menu.findItem(R.id.mirror_issues).setChecked(m.optBoolean("issues"));
         menu.findItem(R.id.mirror_up).setVisible(position > 0);
         menu.findItem(R.id.mirror_down).setVisible(position >= 0 && position < items.size() - 1);
@@ -371,6 +378,12 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
                 activity.openUrl(m.optString("dst_url"));
             } else if (id == R.id.mirror_open_src) {
                 activity.openUrl(m.optString("src_url"));
+            } else if (id == R.id.mirror_check_code) {
+                activity.checkOnly(dst, "code");
+            } else if (id == R.id.mirror_check_releases) {
+                activity.checkOnly(dst, "releases");
+            } else if (id == R.id.mirror_source) {
+                changeSource(dst, m.optString("src"));
             } else if (id == R.id.mirror_issues) {
                 boolean on = !m.optBoolean("issues");
                 activity.background(() -> Native.request("set_issues", Native.args("dst", dst, "on", on)),
@@ -389,6 +402,32 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
             return true;
         });
         popup.show();
+    }
+
+    /** Points a mirror at another repo or server, without removing it first. */
+    private void changeSource(String dst, String current) {
+        android.widget.EditText input = new android.widget.EditText(activity);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        input.setText(current);
+        int pad = Math.round(24 * activity.getResources().getDisplayMetrics().density);
+        android.widget.FrameLayout box = new android.widget.FrameLayout(activity);
+        box.setPadding(pad, 0, pad, 0);
+        box.addView(input);
+        androidx.appcompat.app.AlertDialog dialog = new MaterialAlertDialogBuilder(activity)
+                .setTitle("Change source")
+                .setMessage("Copy into " + dst + " from:")
+                .setView(box)
+                .setPositiveButton("Save", null)
+                .setNegativeButton("Cancel", null)
+                .show();
+        dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String src = MainActivity.text(input);
+            activity.background(() -> Native.request("set_source", Native.args("dst", dst, "src", src)), x -> {
+                dialog.dismiss();
+                activity.message("Source changed. It is used from the next check.");
+                activity.refresh();
+            }, input::setError);
+        });
     }
 
     /** Removing one mirror or several: the same question, worded for how many. */

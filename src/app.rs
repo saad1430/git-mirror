@@ -2,7 +2,7 @@
 use crate::account::{self, DeviceCode, TOKEN_PAGE};
 use crate::config::{forget_token, initial_token, parse_src, save_token, validate_dst, Mirror, CRED_STORE_NAME, HAS_CRED_STORE};
 use crate::stats::{self, fmt_bytes, fmt_duration, Snapshot};
-use crate::store::{parse_backup, Export, Run, Settings, Store, Totals, Usage};
+use crate::store::{Scope, parse_backup, Export, Run, Settings, Store, Totals, Usage};
 use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::update::{self, Release};
 use crate::timefmt::{local_datetime, stored_datetime};
@@ -59,12 +59,17 @@ enum Note {
 enum Change {
     Move(String, i32),
     CheckOne(String),
+    CheckPart(String, Scope),
+    EditSource(String, String),
     Enabled(String, bool),
     KeepFiles(String, bool),
     Issues(String, bool),
     /// Ticks or unticks a mirror while picking several to remove.
     Select(String, bool),
 }
+
+const SOURCE_ONLY: Scope = Scope { code: true, releases: false, issues: false };
+const RELEASES_ONLY: Scope = Scope { code: false, releases: true, issues: false };
 
 struct PendingRemove {
     /// What to remove (one or several mirrors, by destination), in list order.
@@ -134,6 +139,8 @@ pub struct App {
     creating: bool,
     notice: String,
     pending_remove: Option<PendingRemove>,
+    /// A mirror whose source is being changed: (destination, text in the box, why it was refused).
+    edit_source: Option<(String, String, String)>,
     pending_import: Option<(Export, usize)>,
 
     token_input: String,
@@ -236,6 +243,7 @@ impl App {
             creating: false,
             notice,
             pending_remove: None,
+            edit_source: None,
             pending_import: None,
             token_input: String::new(),
             remember_token: HAS_CRED_STORE,
@@ -355,6 +363,7 @@ impl App {
                     self.status.insert(dst, text);
                 }
                 Event::NextCheck(t) => self.next_check = t,
+                Event::Failed(..) => {} // the engine shows the system notification itself
             }
         }
         while let Ok(n) = self.note_rx.try_recv() {
@@ -569,6 +578,7 @@ impl App {
                         ui.spinner();
                     } else {
                         let ready = self.token_set() && !self.mirrors.is_empty();
+                        ui.add_enabled_ui(ready, |ui| parts_menu(ui, &mut ask));
                         if ui.add_enabled(ready, egui::Button::new("Check now")).clicked() {
                             ask = Some(Cmd::CheckNow);
                         }
@@ -645,6 +655,7 @@ impl App {
                         ui.label("Syncing...");
                     } else {
                         let ready = self.token_set() && !self.mirrors.is_empty();
+                        ui.add_enabled_ui(ready, |ui| parts_menu(ui, &mut ask));
                         if ui
                             .add_enabled(ready, egui::Button::new("Check now"))
                             .on_disabled_hover_text("Needs a token and at least one mirror")
@@ -859,7 +870,7 @@ impl App {
                 .column(Column::initial(100.0).at_least(70.0).clip(true))
                 // Takes whatever width is left, so the last column stays pinned to the right edge
                 .column(Column::remainder().at_least(110.0).resizable(false).clip(true))
-                .column(Column::exact(80.0))
+                .column(Column::exact(120.0))
                 .header(26.0, |mut h| {
                     if select {
                         h.col(|_| {});
@@ -950,6 +961,7 @@ impl App {
                             if icon_btn(ui, "\u{1F504}", tip, token_ok && !running_this) {
                                 change = Some(Change::CheckOne(m.dst.clone()));
                             }
+                            row_menu(ui, m, token_ok && !running_this, &mut change);
                             if icon_btn(ui, "\u{1F5D1}", "Remove this mirror", true) {
                                 remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), forget: false });
                             }
@@ -1023,6 +1035,7 @@ impl App {
                             change = Some(Change::Move(m.dst.clone(), 1));
                         }
                     }
+                    row_menu(ui, m, token_ok && !running_this, &mut change);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_btn(ui, "\u{1F5D1}", "Remove this mirror", true) {
                             remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), forget: false });
@@ -1040,6 +1053,14 @@ impl App {
             let r = match c {
                 Change::CheckOne(d) => {
                     self.request_check(Cmd::CheckOne(d));
+                    Ok(())
+                }
+                Change::CheckPart(d, scope) => {
+                    self.request_check(Cmd::CheckParts(Some(d), scope));
+                    Ok(())
+                }
+                Change::EditSource(d, src) => {
+                    self.edit_source = Some((d, src, String::new()));
                     Ok(())
                 }
                 Change::Move(d, delta) => self.store.move_mirror(&d, delta),
@@ -1714,6 +1735,7 @@ impl App {
                     .checkbox(&mut self.settings.close_to_tray, "The close button hides Git-Mirror to the tray instead of quitting")
                     .changed();
             }
+            changed |= ui.checkbox(&mut self.settings.notify_failures, "Notify me when a mirror fails").changed();
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(2.0);
@@ -2092,7 +2114,9 @@ impl App {
         if self.pending_metered.is_some() {
             let mut choice = None;
             let mut limited = false;
-            let can_limit = !self.pending_for_battery && self.settings.metered_scope().any();
+            let chosen = matches!(self.pending_metered, Some(Cmd::CheckParts(..)));
+            let allowed = self.settings.metered_scope();
+            let can_limit = !self.pending_for_battery && !chosen && allowed.any();
             let for_battery = self.pending_for_battery;
             let title = if for_battery { "Battery saver is on" } else { "Metered connection" };
             egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -2120,13 +2144,48 @@ impl App {
                 if let Some(cmd) = self.pending_metered.take() {
                     if yes {
                         let cmd = match cmd {
-                            Cmd::CheckOne(d) if limited => Cmd::CheckLimited(Some(d)),
-                            _ if limited => Cmd::CheckLimited(None),
+                            Cmd::CheckOne(d) if limited => Cmd::CheckParts(Some(d), allowed),
+                            _ if limited => Cmd::CheckParts(None, allowed),
                             other => other,
                         };
                         self.cmd_tx.send(cmd).ok();
                     }
                 }
+            }
+        }
+
+        if let Some((dst, src, error)) = &mut self.edit_source {
+            let mut save = None;
+            egui::Window::new("Change the source").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(format!("Where should {dst} be copied from?"));
+                ui.add(egui::TextEdit::singleline(src).desired_width(360.0));
+                if !error.is_empty() {
+                    ui.colored_label(AMBER, error.as_str());
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        save = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        save = Some(false);
+                    }
+                });
+            });
+            if save == Some(true) {
+                if self.busy && self.current.as_deref() == Some(dst.as_str()) {
+                    *error = "This mirror is being checked right now. Try again when it has finished.".into();
+                } else {
+                    match self.store.set_source(dst, src) {
+                        Ok(()) => {
+                            self.status.remove(dst.as_str());
+                            self.edit_source = None;
+                            self.reload();
+                        }
+                        Err(e) => *error = format!("{e:#}"),
+                    }
+                }
+            } else if save == Some(false) {
+                self.edit_source = None;
             }
         }
 
@@ -2172,6 +2231,34 @@ impl App {
             });
         }
     }
+}
+
+/// The less common things to do with one mirror.
+fn row_menu(ui: &mut egui::Ui, m: &Mirror, can_check: bool, change: &mut Option<Change>) {
+    ui.menu_button("...", |ui| {
+        for (label, scope) in [("Check source only", SOURCE_ONLY), ("Check releases only", RELEASES_ONLY)] {
+            if ui.add_enabled(can_check, egui::Button::new(label)).clicked() {
+                *change = Some(Change::CheckPart(m.dst.clone(), scope));
+                ui.close();
+            }
+        }
+        if ui.button("Change source...").clicked() {
+            *change = Some(Change::EditSource(m.dst.clone(), m.src.clone()));
+            ui.close();
+        }
+    });
+}
+
+/// Next to "Check now": every mirror, one part only.
+fn parts_menu(ui: &mut egui::Ui, ask: &mut Option<Cmd>) {
+    ui.menu_button("Only...", |ui| {
+        for (label, scope) in [("Source only", SOURCE_ONLY), ("Releases only", RELEASES_ONLY)] {
+            if ui.button(label).clicked() {
+                *ask = Some(Cmd::CheckParts(None, scope));
+                ui.close();
+            }
+        }
+    });
 }
 
 /// Wakes the window when "quit after the next check" runs out, so it can close itself. A window hidden in the tray

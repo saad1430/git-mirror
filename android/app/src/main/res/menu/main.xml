@@ -29,6 +29,14 @@
         android:title="Check now"
         app:showAsAction="ifRoom" />
     <item
+        android:id="@+id/action_check_code"
+        android:title="Check source only"
+        app:showAsAction="never" />
+    <item
+        android:id="@+id/action_check_releases"
+        android:title="Check releases only"
+        app:showAsAction="never" />
+    <item
         android:id="@+id/action_stop"
         android:icon="@drawable/ic_stop"
         android:title="Stop the check"

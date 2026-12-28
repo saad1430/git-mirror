@@ -7,6 +7,15 @@
         android:id="@+id/mirror_open_src"
         android:title="Open the source repo" />
     <item
+        android:id="@+id/mirror_check_code"
+        android:title="Check source only" />
+    <item
+        android:id="@+id/mirror_check_releases"
+        android:title="Check releases only" />
+    <item
+        android:id="@+id/mirror_source"
+        android:title="Change source" />
+    <item
         android:id="@+id/mirror_issues"
         android:checkable="true"
         android:title="Also copy issues and PRs" />
