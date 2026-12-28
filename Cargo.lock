@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "git-mirror"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -1564,6 +1564,7 @@ dependencies = [
  "openssl",
  "raw-window-handle",
  "rfd",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

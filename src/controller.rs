@@ -130,6 +130,9 @@ fn start_with(data_dir: PathBuf, initial: String) -> Result<()> {
         return Ok(()); // another thread won the race; its engine is the one running
     }
     crate::metered::watch();
+    if let Ok(c) = ctl() {
+        crate::lan::start(c.store.clone(), engine);
+    }
     if !initial.is_empty() {
         verify_in_background(initial);
     }
@@ -202,6 +205,7 @@ fn apply_event(s: &mut Shared, e: Event) {
             s.status.insert(dst, text);
         }
         Event::NextCheck(t) => s.next_check = t,
+        Event::MirrorsChanged => {} // the screens read the list again anyway
     }
 }
 
@@ -432,6 +436,30 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             std::thread::spawn(|| check_for_update(true));
             Ok(Value::Null)
         }
+        // Other devices on the network (see lan.rs)
+        "lan_info" => Ok(serde_json::to_value(crate::lan::info())?),
+        "lan_share" => {
+            crate::lan::set_sharing(args["on"].as_bool().unwrap_or(false))?;
+            Ok(Value::Null)
+        }
+        "lan_new_code" => {
+            crate::lan::reset_code()?;
+            Ok(Value::Null)
+        }
+        "lan_auto" => {
+            crate::lan::set_auto(args["on"].as_bool().unwrap_or(true))?;
+            Ok(Value::Null)
+        }
+        "lan_pair" => {
+            crate::lan::pair(str_arg(args, "code")?, args["address"].as_str().unwrap_or(""))?;
+            crate::lan::sync_now().map(Value::String)
+        }
+        "lan_unpair" => {
+            crate::lan::unpair()?;
+            Ok(Value::Null)
+        }
+        "lan_sync" => crate::lan::sync_now().map(Value::String),
+        "lan_remote" => crate::lan::remote(str_arg(args, "method")?, args["args"].clone()),
         _ => Err(anyhow!("unknown request: {method}")),
     }
 }

@@ -404,11 +404,11 @@ impl Store {
 
     // ---- settings ----
 
-    fn get(&self, key: &str) -> Option<String> {
+    pub(crate) fn get(&self, key: &str) -> Option<String> {
         self.conn().ok()?.query_row("SELECT value FROM settings WHERE key=?1", params![key], |r| r.get(0)).ok()
     }
 
-    fn set(&self, key: &str, value: &str) -> Result<()> {
+    pub(crate) fn set(&self, key: &str, value: &str) -> Result<()> {
         self.conn()?.execute(
             "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![key, value],

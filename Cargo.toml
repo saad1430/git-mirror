@@ -6,7 +6,7 @@ resolver = "2"
 
 [package]
 name = "git-mirror"
-version = "0.10.1"
+version = "0.10.2"
 description = "Mirror releases from GitHub and other Git servers into your own repositories"
 authors = ["Saad1430"]
 edition = "2021"
@@ -24,6 +24,7 @@ anyhow = "1"
 chrono = "0.4"
 dirs = "7"
 git2 = { version = "0.20", default-features = false, features = ["https", "vendored-libgit2"] }
+ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

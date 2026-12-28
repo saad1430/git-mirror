@@ -8,6 +8,7 @@ pub mod app;
 pub mod config;
 pub mod controller;
 pub mod errors;
+pub mod lan;
 pub mod metered;
 #[cfg(not(target_os = "android"))]
 pub mod notify;

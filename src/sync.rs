@@ -33,6 +33,8 @@ pub enum Event {
     RunFinished,
     /// The connection became metered (true) or not.
     Metered(bool),
+    /// Another device changed the mirror list.
+    MirrorsChanged,
 }
 
 pub enum Cmd {
@@ -79,8 +81,31 @@ pub fn is_busy() -> bool {
 }
 static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// The last status line of each mirror and the one being checked, for a connected device to read.
+static STATUSES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static CURRENT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn statuses() -> std::collections::HashMap<String, String> {
+    STATUSES.lock().map(|s| s.iter().cloned().collect()).unwrap_or_default()
+}
+
+pub fn current_mirror() -> Option<String> {
+    CURRENT.lock().ok().and_then(|c| c.clone())
+}
+
 pub fn emit(e: Event) {
     match &e {
+        Event::Status { dst, text } => {
+            if let Ok(mut all) = STATUSES.lock() {
+                all.retain(|(d, _)| d != dst);
+                all.push((dst.clone(), text.clone()));
+            }
+        }
+        Event::Current(c) => {
+            if let Ok(mut now) = CURRENT.lock() {
+                now.clone_from(c);
+            }
+        }
         Event::Busy(b) => BUSY.store(*b, Ordering::SeqCst),
         Event::Metered(m) => METERED.store(*m, Ordering::SeqCst),
         _ => {}

@@ -588,6 +588,8 @@ public class MainActivity extends AppCompatActivity {
             mirrorsPage.removeSelected();
         } else if (id == R.id.action_clear_log) {
             activityPage.clear();
+        } else if (id == R.id.action_devices) {
+            LanDialog.show(this);
         } else if (id == R.id.action_quit_after) {
             if (quitArmed()) {
                 cancelSelfQuit();

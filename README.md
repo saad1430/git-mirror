@@ -134,6 +134,19 @@ does not start the countdown, and a new check starting during it pauses it until
 - **Updating:** install a newer APK over the old one. This only works if both were signed with the same key
   (see "Build the Android app yourself").
 
+## Two devices on one network
+
+Sync the mirror list between, say, a PC and a phone, and control one from the other.
+
+1. On the device to be controlled, turn on **Share this device** (desktop: **Devices** tab; Android: menu, **Other devices**). It shows a pairing code.
+2. On the other one, enter that code and press **Connect and sync**. Type the address too if it is not found.
+
+Lists then sync about every 30 seconds: sources, destinations, on/off and issue copying. Tokens, settings and "Keep files" stay on
+each device. On the first sync the lists are joined; where both have the same destination, the sharing device wins.
+Traffic is encrypted with the pairing code. Sharing uses TCP and UDP port 47615, so allow Git-Mirror on private
+networks if Windows asks. Both devices still run their own checks: turn off scheduled mirrors on one, or give it
+a long interval, so they don't push to the same repo at once.
+
 ## Where your data lives
 
 | System  | Folder |
