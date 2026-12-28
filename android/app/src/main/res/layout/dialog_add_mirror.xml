@@ -29,13 +29,27 @@
         </com.google.android.material.textfield.TextInputLayout>
 
         <com.google.android.material.textfield.TextInputLayout
+            style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:hint="Owner">
+
+            <AutoCompleteTextView
+                android:id="@+id/add_owner"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:inputType="none" />
+        </com.google.android.material.textfield.TextInputLayout>
+
+        <com.google.android.material.textfield.TextInputLayout
             android:id="@+id/add_dst_layout"
             style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:hint="Into repo"
-            app:helperText="owner/repo-name on GitHub. The owner can be you or an organization you belong to.">
+            app:helperText="The GitHub repo that receives the copy. Save your organizations in Settings.">
 
             <com.google.android.material.textfield.TextInputEditText
                 android:id="@+id/add_dst"

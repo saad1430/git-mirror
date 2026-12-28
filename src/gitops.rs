@@ -19,15 +19,47 @@ static OWNER_CHECK: Mutex<()> = Mutex::new(());
 /// this folder, libgit2's ownership check is switched off.
 fn open_cache(path: &Path) -> Result<Repository> {
     match Repository::open_bare(path) {
-        Err(e) if e.code() == git2::ErrorCode::Owner => {
-            let _guard = OWNER_CHECK.lock().unwrap_or_else(|p| p.into_inner());
-            unsafe { git2::opts::set_verify_owner_validation(false).ok() };
-            let repo = Repository::open_bare(path);
-            unsafe { git2::opts::set_verify_owner_validation(true).ok() };
-            Ok(repo?)
-        }
+        Err(e) if e.code() == git2::ErrorCode::Owner => Ok(without_owner_check(|| Repository::open_bare(path))?),
         other => Ok(other?),
     }
+}
+
+/// Creates the local copy. libgit2 opens what it just made and checks who owns it, which fails on Android's
+/// shared storage, so the same exception as in `open_cache` applies.
+fn create_cache(path: &Path) -> Result<Repository> {
+    fs::create_dir_all(path)?;
+    match Repository::init_bare(path) {
+        Err(e) if e.code() == git2::ErrorCode::Owner => Ok(without_owner_check(|| Repository::init_bare(path))?),
+        other => Ok(other?),
+    }
+}
+
+fn without_owner_check<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = OWNER_CHECK.lock().unwrap_or_else(|p| p.into_inner());
+    unsafe { git2::opts::set_verify_owner_validation(false).ok() };
+    let out = f();
+    unsafe { git2::opts::set_verify_owner_validation(true).ok() };
+    out
+}
+
+/// True when nothing was downloaded into the local copy yet (also after a first download that was cut off).
+pub fn is_first_download(cache: &Path) -> bool {
+    branch_names(cache).map(|b| b.is_empty()).unwrap_or(true)
+}
+
+/// "owner/name" from a repository address, for progress messages.
+fn repo_label(url: &str) -> String {
+    let p = url.trim_end_matches('/').trim_end_matches(".git");
+    let mut parts = p.rsplit(['/', '\\']);
+    let name = parts.next().unwrap_or(p);
+    match parts.next() {
+        Some(owner) => format!("{owner}/{name}"),
+        None => name.to_string(),
+    }
+}
+
+fn progress(label: String, done: usize, total: usize) {
+    emit(Event::Progress { label, frac: Some(done as f32 / total.max(1) as f32) });
 }
 
 fn size(n: usize) -> String {
@@ -63,16 +95,20 @@ pub fn branch_names(cache: &Path) -> Result<Vec<String>> {
 /// `token` is only for GitHub sources (it lets private repos the token can read be mirrored).
 /// Returns the branch the server's own HEAD points at, when it said.
 pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Result<Option<String>> {
+    let first = is_first_download(cache);
     let repo = if cache.join("HEAD").exists() {
         open_cache(cache).context("opening the local copy of the source")?
     } else {
-        fs::create_dir_all(cache)?;
-        Repository::init_bare(cache).context("creating the local copy of the source")?
+        create_cache(cache).context("creating the local copy of the source")?
     };
+    let name = repo_label(src_url);
+    let doing = if first { format!("Downloading source of {name}") } else { format!("Getting updates for {name}") };
+    emit(Event::Progress { label: format!("Connecting to {name}..."), frac: None });
     let mut remote = repo.remote_anonymous(src_url)?;
 
     let last = Cell::new(0usize);
     let last_pct = Cell::new(-1i64);
+    let shown = Cell::new(0usize);
     let mut cb = RemoteCallbacks::new();
     cb.transfer_progress(|p| {
         let got = p.received_bytes();
@@ -80,12 +116,18 @@ pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Resul
         last.set(got);
         let total = p.total_objects().max(1);
         let pct = (p.received_objects() * 100 / total) as i64;
-        if pct != last_pct.get() {
+        // After the last object arrives, unpacking can take a while on a phone: say so instead of sitting at 100%
+        let (done, all) = (p.indexed_deltas(), p.total_deltas());
+        if p.received_objects() == p.total_objects() && all > 0 {
+            let pct = (done * 100 / all) as i64;
+            if 100 + pct != last_pct.get() {
+                last_pct.set(100 + pct);
+                progress(format!("Unpacking {name}: {pct}%"), done, all);
+            }
+        } else if pct != last_pct.get() || got >= shown.get() + 512 * 1024 {
             last_pct.set(pct);
-            emit(Event::Progress {
-                label: format!("Getting the source repo: {pct}% ({})", size(got)),
-                frac: Some(pct as f32 / 100.0),
-            });
+            shown.set(got);
+            progress(format!("{doing}: {pct}% ({} so far)", size(got)), p.received_objects(), total);
         }
         !cancelled()
     });
@@ -134,18 +176,25 @@ pub fn push_destination(cache: &Path, dst_url: &str, token: &str, branch: &str) 
     let mut rejected: Vec<String> = Vec::new();
     let sent = Cell::new(0usize);
     let last_pct = Cell::new(-1i64);
+    let name = repo_label(dst_url);
+    emit(Event::Progress { label: format!("Sending code to {name}..."), frac: None });
+    let packed = Cell::new(-1i64);
     {
         let mut cb = RemoteCallbacks::new();
+        cb.pack_progress(|_, current, total| {
+            let pct = (current * 100 / total.max(1)) as i64;
+            if total > 0 && pct != packed.get() {
+                packed.set(pct);
+                progress(format!("Preparing the upload to {name}: {pct}%"), current, total);
+            }
+        });
         cb.push_transfer_progress(|current, total, bytes| {
             stats::add_up(bytes.saturating_sub(sent.get()) as u64);
             sent.set(bytes);
             let pct = (current * 100 / total.max(1)) as i64;
             if bytes > 0 && pct != last_pct.get() {
                 last_pct.set(pct);
-                emit(Event::Progress {
-                    label: format!("Sending the code: {pct}% ({})", size(bytes)),
-                    frac: Some(pct as f32 / 100.0),
-                });
+                progress(format!("Uploading code to {name}: {pct}% ({} sent)", size(bytes)), current, total);
             }
         });
         cb.push_update_reference(|name, status| {
@@ -298,6 +347,23 @@ mod tests {
         assert_eq!(names, want);
         if let Some(h) = head {
             assert_eq!(h, branch); // when the server says, it says the branch HEAD points at
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Only root can hand a folder to another user, so elsewhere this checks nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_download_works_in_a_folder_owned_by_someone_else() {
+        let base = temp("owner");
+        let src = base.join("src");
+        let cache = base.join("cache.git");
+        let repo = Repository::init(&src).unwrap();
+        commit(&repo, "a.txt", "x", "c");
+        fs::create_dir_all(&cache).unwrap();
+        if std::os::unix::fs::chown(&cache, Some(65534), Some(65534)).is_ok() {
+            fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
+            assert!(!is_first_download(&cache));
         }
         let _ = fs::remove_dir_all(&base);
     }

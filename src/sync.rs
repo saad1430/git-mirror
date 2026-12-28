@@ -1,7 +1,7 @@
 //! The sync engine. Runs on a background thread and talks to the window through events.
 use crate::config::{parse_src, Mirror, SourceKind};
 use crate::stats;
-use crate::store::{Run, Signature, Store};
+use crate::store::{Run, Scope, Signature, Store};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -37,6 +37,8 @@ pub enum Cmd {
     CheckNow,
     /// Check just this mirror (by destination), even while another check is running.
     CheckOne(String),
+    /// A check limited to what the settings allow on a metered connection: every mirror, or just one.
+    CheckLimited(Option<String>),
 }
 
 /// Sends commands to the worker. Sending also raises a flag, so an issue copy that is in progress notices that
@@ -472,8 +474,8 @@ fn mirror_git(ctx: &Ctx) -> Result<()> {
     };
     let _cache_guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cache = ctx.cache();
-    let first = !cache.join("HEAD").exists();
-    logln!("{}", if first { "Getting the source repo (the first time takes longest)..." } else { "Checking the source repo for updates..." });
+    let first = crate::gitops::is_first_download(&cache);
+    logln!("{}", if first { "Downloading the whole source repo (the first time takes longest)..." } else { "Checking the source repo for updates..." });
     // The token only ever goes to GitHub, never to another server
     let src_token = ctx.src_host.is_none().then(|| ctx.token.clone());
     let remote_head = crate::gitops::fetch_source(&cache, &src_url, src_token)?;
@@ -522,7 +524,7 @@ fn get_release(ctx: &Ctx, tag: &str) -> Result<Option<Release>> {
     })
 }
 
-fn download(ctx: &Ctx, a: &Asset, path: &Path) -> Result<()> {
+fn download(ctx: &Ctx, tag: &str, a: &Asset, path: &Path) -> Result<()> {
     logln!("  downloading {} ({})...", a.name, fmt_size(a.size));
     let link = if ctx.src_host.is_some() { &a.browser_download_url } else { &a.url };
     let resp = ctx
@@ -544,7 +546,7 @@ fn download(ctx: &Ctx, a: &Asset, path: &Path) -> Result<()> {
         let pct = if a.size > 0 { (got * 100 / a.size) as i64 } else { 0 };
         if pct != last {
             emit(Event::Progress {
-                label: format!("Downloading {} ({} / {})", a.name, fmt_size(got), fmt_size(a.size)),
+                label: format!("Downloading release {tag} from {}: {} ({} / {})", ctx.src, a.name, fmt_size(got), fmt_size(a.size)),
                 frac: Some(pct as f32 / 100.0),
             });
             last = pct;
@@ -567,7 +569,8 @@ struct ProgressReader<R> {
     sent: u64,
     total: u64,
     last: i64,
-    name: String,
+    /// "Uploading release v1 to me/repo: app.apk"
+    what: String,
 }
 
 impl<R: Read> Read for ProgressReader<R> {
@@ -582,7 +585,7 @@ impl<R: Read> Read for ProgressReader<R> {
         if pct != self.last {
             self.last = pct;
             emit(Event::Progress {
-                label: format!("Uploading {} ({} / {})", self.name, fmt_size(self.sent), fmt_size(self.total)),
+                label: format!("{} ({} / {})", self.what, fmt_size(self.sent), fmt_size(self.total)),
                 frac: Some(pct as f32 / 100.0),
             });
         }
@@ -590,7 +593,7 @@ impl<R: Read> Read for ProgressReader<R> {
     }
 }
 
-fn upload(ctx: &Ctx, rel_id: u64, upload_url: &str, a: &Asset, path: &Path) -> Result<()> {
+fn upload(ctx: &Ctx, tag: &str, rel_id: u64, upload_url: &str, a: &Asset, path: &Path) -> Result<()> {
     let dst = &ctx.dst;
     let cur: Vec<Asset> = ctx
         .req("GET", &format!("{API}/repos/{dst}/releases/{rel_id}/assets"))
@@ -607,7 +610,8 @@ fn upload(ctx: &Ctx, rel_id: u64, upload_url: &str, a: &Asset, path: &Path) -> R
     }
 
     logln!("  uploading {} ({})...", a.name, fmt_size(a.size));
-    emit(Event::Progress { label: format!("Uploading {} (starting...)", a.name), frac: Some(0.0) });
+    let what = format!("Uploading release {tag} to {dst}: {}", a.name);
+    emit(Event::Progress { label: what.clone(), frac: Some(0.0) });
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     ctx.req("POST", upload_url)
@@ -615,7 +619,7 @@ fn upload(ctx: &Ctx, rel_id: u64, upload_url: &str, a: &Asset, path: &Path) -> R
         .set("Content-Type", a.content_type.as_deref().unwrap_or("application/octet-stream"))
         .set("Content-Length", &len.to_string())
         .timeout(Duration::from_secs(900))
-        .send(ProgressReader { inner: file, sent: 0, total: len, last: -1, name: a.name.clone() })?; // streamed from disk, not loaded into RAM
+        .send(ProgressReader { inner: file, sent: 0, total: len, last: -1, what: what.clone() })?; // streamed from disk, not loaded into RAM
     emit(Event::ProgressClear);
     Ok(())
 }
@@ -689,9 +693,9 @@ fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path, prev: Option<&Signatur
         if keep_dir.is_some() && on_disk && !replaced {
             logln!("  using the copy already on this PC: {}", a.name);
         } else {
-            with_retry(|| download(ctx, a, &path))?;
+            with_retry(|| download(ctx, tag, a, &path))?;
         }
-        with_retry(|| upload(ctx, new.id, &upload_url, a, &path))?;
+        with_retry(|| upload(ctx, tag, new.id, &upload_url, a, &path))?;
         if keep_dir.is_none() {
             fs::remove_file(&path).ok();
         }
@@ -703,15 +707,22 @@ fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path, prev: Option<&Signatur
     Ok(())
 }
 
-fn run_cycle(ctx: &Ctx, state: &mut State) -> Result<()> {
+fn run_cycle(ctx: &Ctx, state: &mut State, scope: Scope) -> Result<()> {
     check_destination(ctx)?;
-    mirror_git(ctx)?;
+    if scope.code {
+        mirror_git(ctx)?;
+    }
+    if !scope.releases {
+        logln!("Releases wait for an unmetered connection.");
+        return Ok(());
+    }
     if ctx.kind == SourceKind::Radicle {
         // Radicle has no releases to copy; the tags that went along with the code are what shows up on GitHub
         logln!("\nRadicle repositories have no releases, so only the code and its tags were copied.");
         return Ok(());
     }
     logln!("\nFetching release list from source...");
+    emit(Event::Progress { label: format!("Reading the releases of {}...", ctx.src), frac: None });
     let mut releases: Vec<Release> = list_source_releases(ctx)?.into_iter().filter(|r| !r.draft).collect();
     releases.sort_by_key(|r| chrono::DateTime::parse_from_rfc3339(&r.created_at).map(|d| d.timestamp()).unwrap_or(0)); // oldest first so newest ends up "Latest"
 
@@ -794,6 +805,8 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
     let mut kind = "startup";
     // "Don't check when the app starts": the first round is left out and the schedule counts from now
     let mut skip_startup = store.load_settings().skip_startup_check;
+    // The next manual round keeps to what is allowed on a metered connection
+    let mut limited = false;
     loop {
         // `anchor` is when the code and release part of the round ended. The next scheduled check counts from
         // there, not from the end of the issue and pull request copying that follows it, so a long issue copy
@@ -802,7 +815,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
             logln!("Skipped the start-up check. The first check runs on schedule, or when you press Check now.");
             None
         } else if kind == "manual" {
-            sync_all(&client, &dir, &store, &token, &rx, None, kind, None)
+            sync_all(&client, &dir, &store, &token, &rx, None, kind, None, std::mem::take(&mut limited))
         } else {
             run_due(&client, &dir, &store, &token, &rx, kind)
         };
@@ -825,9 +838,19 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                     kind = "manual";
                     break;
                 }
+                Ok(Cmd::CheckLimited(None)) => {
+                    kind = "manual";
+                    limited = true;
+                    break;
+                }
                 Ok(Cmd::CheckOne(dst)) => {
                     // Just this one; the schedule for the full check stays as it was
-                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next));
+                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next), false);
+                    while rx.try_recv().is_ok() {}
+                    announce(next_wall);
+                }
+                Ok(Cmd::CheckLimited(Some(dst))) => {
+                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next), true);
                     while rx.try_recv().is_ok() {}
                     announce(next_wall);
                 }
@@ -879,6 +902,7 @@ fn sync_all(
     only: Option<&str>,
     kind: &str,
     fixed_next: Option<Instant>,
+    limited: bool,
 ) -> Option<Instant> {
     CANCEL.store(false, Ordering::SeqCst);
     CMD_PENDING.store(false, Ordering::SeqCst);
@@ -910,28 +934,40 @@ fn sync_all(
                     mirrors.iter().cloned().collect()
                 }
             };
+            // Mirrors asked for in full while a limited round runs
+            let mut full: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let allowed = store.load_settings().metered_scope();
             // Mirrors whose issues and pull requests are waiting for all the other work to finish
             let mut issue_queue: std::collections::VecDeque<Mirror> = std::collections::VecDeque::new();
             loop {
                 CMD_PENDING.store(false, Ordering::SeqCst);
                 while let Ok(cmd) = rx.try_recv() {
-                    if let Cmd::CheckOne(d) = cmd {
+                    let asked = match cmd {
+                        Cmd::CheckOne(d) => Some((d, true)),
+                        Cmd::CheckLimited(Some(d)) => Some((d, false)),
+                        _ => None,
+                    };
+                    if let Some((d, everything)) = asked {
                         if let Some(m) = mirrors.iter().find(|m| m.dst == d) {
                             logln!("Check requested for {d}: it runs next.");
                             queue.retain(|q| q.dst != d);
                             issue_queue.retain(|q| q.dst != d); // its issues are queued again behind this check
                             queue.push_front(m.clone());
+                            if everything {
+                                full.insert(d.clone());
+                            }
                             forced.insert(d);
                         }
                     }
                 }
                 if let Some(m) = queue.pop_front() {
                     let forced_now = forced.contains(&m.dst);
-                    let out = sync_one(client, dir, store, &token, &m, forced_now);
+                    let scope = if limited && !full.contains(&m.dst) { allowed } else { Scope::ALL };
+                    let out = sync_one(client, dir, store, &token, &m, forced_now, scope);
                     if out.counted {
                         checked += 1;
                     }
-                    if out.ok && m.issues && (m.enabled || forced_now) && !issue_queue.iter().any(|q| q.dst == m.dst) {
+                    if out.ok && m.issues && scope.issues && (m.enabled || forced_now) && !issue_queue.iter().any(|q| q.dst == m.dst) {
                         issue_queue.push_back(m);
                     }
                     continue;
@@ -1006,7 +1042,8 @@ fn record_skip(dir: &Path, store: &Store, why: &str) {
 /// Scheduled and startup checks respect the "skip on metered connections" and "battery saver" settings.
 fn run_due(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<String>>, rx: &Receiver<Cmd>, kind: &str) -> Option<Instant> {
     let settings = store.load_settings();
-    if settings.skip_metered && crate::metered::is_metered() {
+    let limited = settings.skip_metered && crate::metered::is_metered();
+    if limited && !settings.metered_scope().any() {
         logln!("Skipped this check: the connection is metered. (You can change this in Settings.)");
         record_skip(dir, store, "metered");
         return None;
@@ -1016,7 +1053,10 @@ fn run_due(client: &ureq::Agent, dir: &Path, store: &Store, token: &Arc<Mutex<St
         record_skip(dir, store, "battery saver");
         return None;
     }
-    sync_all(client, dir, store, token, rx, None, kind, None)
+    if limited {
+        logln!("The connection is metered: only what Settings allows is updated.");
+    }
+    sync_all(client, dir, store, token, rx, None, kind, None, limited)
 }
 
 /// What happened to one mirror's code and releases.
@@ -1044,10 +1084,14 @@ fn make_ctx(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
     })
 }
 
-fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror, force: bool) -> Checked {
+fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror, force: bool, scope: Scope) -> Checked {
     let status = |text: String| emit(Event::Status { dst: m.dst.clone(), text });
     if !m.enabled && !force {
         status("Off".into());
+        return Checked { counted: false, ok: false };
+    }
+    if !scope.code && !scope.releases && !(scope.issues && m.issues) {
+        status("Waiting for an unmetered connection".into());
         return Checked { counted: false, ok: false };
     }
     emit(Event::Current(Some(m.dst.clone())));
@@ -1076,7 +1120,7 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
             return Checked { counted: true, ok: false };
         }
     };
-    let outcome = run_cycle(&ctx, &mut state);
+    let outcome = run_cycle(&ctx, &mut state, scope);
     let used = stats::snapshot().since(&before);
     let ok = outcome.is_ok();
     if !ok {
@@ -1086,7 +1130,9 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
     match outcome {
         Ok(()) => {
             let when = chrono::Local::now().format("%H:%M");
-            status(if m.issues { format!("Up to date (checked {when}). Issues and PRs are queued") } else { format!("Up to date (checked {when})") });
+            status(if !scope.releases {
+                format!("{} at {when}; releases wait (metered)", if scope.code { "Code updated" } else { "Checked" })
+            } else if m.issues && scope.issues { format!("Up to date (checked {when}). Issues and PRs are queued") } else { format!("Up to date (checked {when})") });
         }
         Err(e) if cancelled() => {
             logln!("Stopped: {e:#}");
