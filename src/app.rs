@@ -40,8 +40,11 @@ enum Tab {
 
 /// Results coming back from background jobs (creating a repo, file dialogs, token check).
 enum Note {
-    /// A network job with another device ended: what it showed (if anything) and the message.
-    Lan { state: Option<serde_json::Value>, message: std::result::Result<String, String> },
+    /// A network job with the connected device ended: what a click on this page led to (None for the regular
+    /// refresh), and that device's mirrors or why they could not be read.
+    Lan { action: Option<std::result::Result<(), String>>, state: std::result::Result<serde_json::Value, String> },
+    /// The shared devices on this network.
+    LanFound(Vec<lan::Found>),
     Msg(String),
     AddMirror(Mirror, String),
     ImportReady { export: Export, skipped: usize },
@@ -175,9 +178,18 @@ pub struct App {
     lan_address: String,
     /// The mirrors of the connected device, as it last reported them.
     lan_state: Option<serde_json::Value>,
+    /// Why the last click on the Devices tab failed.
     lan_message: String,
+    /// Why the connected device can't be read right now.
+    lan_offline: String,
+    /// A click is being carried out. The regular refresh waits for it, and never holds up a click.
     lan_waiting: bool,
     lan_polled: Option<Instant>,
+    lan_found: Vec<lan::Found>,
+    lan_searched: Option<Instant>,
+    lan_searching: bool,
+    /// The found device whose code is being asked for.
+    lan_picked: Option<lan::Found>,
 }
 
 impl App {
@@ -275,8 +287,13 @@ impl App {
             lan_address: String::new(),
             lan_state: None,
             lan_message: String::new(),
+            lan_offline: String::new(),
             lan_waiting: false,
             lan_polled: None,
+            lan_found: Vec::new(),
+            lan_searched: None,
+            lan_searching: false,
+            lan_picked: None,
         };
         app.refresh_stats();
         let t = app.token_value();
@@ -394,15 +411,29 @@ impl App {
         }
         while let Ok(n) = self.note_rx.try_recv() {
             match n {
-                Note::Lan { state, message } => {
-                    self.lan_waiting = false;
-                    if state.is_some() {
-                        self.lan_state = state;
+                Note::Lan { action, state } => {
+                    if let Some(done) = action {
+                        self.lan_waiting = false;
+                        self.lan_message = done.err().unwrap_or_default();
                     }
-                    match message {
-                        Ok(m) if m.is_empty() => {}
-                        Ok(m) | Err(m) => self.lan_message = m,
+                    match state {
+                        Ok(s) => {
+                            self.lan_state = Some(s);
+                            self.lan_offline.clear();
+                        }
+                        Err(e) => {
+                            self.lan_state = None;
+                            self.lan_offline = e;
+                        }
                     }
+                    if lan::info().paired {
+                        self.lan_code.clear();
+                        self.lan_picked = None;
+                    }
+                }
+                Note::LanFound(found) => {
+                    self.lan_searching = false;
+                    self.lan_found = found;
                 }
                 Note::Msg(s) => {
                     self.creating = false;
@@ -968,9 +999,7 @@ impl App {
                             }
                         });
                         row.col(|ui| {
-                            let text = self.status.get(&m.dst).cloned().unwrap_or_else(|| {
-                                if m.enabled { "Waiting for the next check".into() } else { "Off".into() }
-                            });
+                            let text = sync::shown_status(&m.dst, m.enabled, self.status.get(&m.dst).map(String::as_str));
                             let color = if text.starts_with("Failed") { Color32::LIGHT_RED } else { ui.visuals().text_color() };
                             ui.add(egui::Label::new(RichText::new(&text).color(color)).truncate());
                         });
@@ -1034,9 +1063,7 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(&m.dst).strong().size(15.0)).truncate());
                 });
                 ui.label(RichText::new(format!("copied from {}", m.src)).small().weak());
-                let text = self.status.get(&m.dst).cloned().unwrap_or_else(|| {
-                    if m.enabled { "Waiting for the next check".into() } else { "Off".into() }
-                });
+                let text = sync::shown_status(&m.dst, m.enabled, self.status.get(&m.dst).map(String::as_str));
                 let color = if text.starts_with("Failed") { Color32::LIGHT_RED } else { ui.visuals().text_color() };
                 ui.label(RichText::new(text).color(color));
 
@@ -1433,148 +1460,315 @@ impl App {
 
     // ---------- settings tab ----------
 
-    /// Runs a network job away from the window; `state` also reads the other device's mirrors afterwards.
-    fn lan_job(&mut self, ctx: &egui::Context, job: impl FnOnce() -> Result<String> + Send + 'static) {
+    /// Runs what was clicked away from the window, then reads the connected device again.
+    fn lan_job(&mut self, ctx: &egui::Context, job: impl FnOnce() -> Result<()> + Send + 'static) {
         if self.lan_waiting {
             return;
         }
         self.lan_waiting = true;
+        self.lan_message.clear();
+        self.lan_read(ctx, Some(job));
+    }
+
+    fn lan_read<F: FnOnce() -> Result<()> + Send + 'static>(&mut self, ctx: &egui::Context, job: Option<F>) {
         self.lan_polled = Some(Instant::now());
         let (tx, ctx) = (self.note_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let mut message = job().map_err(|e| format!("{e:#}"));
-            let state = match lan::remote("state", serde_json::json!({})) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    if lan::info().paired && message.is_ok() {
-                        message = Err(format!("{e:#}"));
-                    }
-                    None
-                }
-            };
-            tx.send(Note::Lan { state, message }).ok();
+            let action = job.map(|j| j().map_err(|e| format!("{e:#}")));
+            let state = lan::remote("state", serde_json::json!({})).map_err(|e| format!("{e:#}"));
+            tx.send(Note::Lan { action, state }).ok();
             ctx.request_repaint();
         });
     }
 
     fn lan_command(&mut self, ctx: &egui::Context, method: &'static str, args: serde_json::Value) {
-        self.lan_waiting = false; // a click is not held up by the automatic refresh
-        self.lan_job(ctx, move || lan::remote(method, args).map(|_| String::new()));
+        self.lan_job(ctx, move || lan::remote(method, args).map(drop));
+    }
+
+    fn lan_connect(&mut self, ctx: &egui::Context, address: String) {
+        let code = self.lan_code.clone();
+        self.lan_job(ctx, move || {
+            lan::pair(&code, &address)?;
+            lan::sync_now().ok(); // connected either way; how the sync went is shown there
+            Ok(())
+        });
     }
 
     fn devices_tab(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
         let info = lan::info();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.heading("Share this device");
-            let mut on = info.sharing;
-            if ui.checkbox(&mut on, "Let another device on this network sync with and control this one").changed() {
-                if let Err(e) = lan::set_sharing(on) {
-                    self.lan_message = format!("{e:#}");
+            lan_card(ui, |ui| {
+                let mut on = info.sharing;
+                if ui.checkbox(&mut on, RichText::new("Share this device").heading()).changed() {
+                    self.lan_message = lan::set_sharing(on).err().map(|e| format!("{e:#}")).unwrap_or_default();
+                    self.lan_picked = None;
+                    self.lan_state = None;
+                    self.lan_offline.clear();
+                    self.lan_found.clear();
+                    self.lan_searched = None;
                 }
-            }
-            if info.sharing {
-                draw_qr(ui, &info.qr);
-                ui.label(RichText::new("Scan this with the phone, or copy the link to the other device.").weak());
-                ui.horizontal(|ui| {
-                    if ui.button("Copy link").clicked() {
-                        ui.ctx().copy_text(info.link.clone());
-                    }
-                    if ui.button("Copy code").clicked() {
-                        ui.ctx().copy_text(info.code.clone());
-                    }
-                    if ui.button("New code").on_hover_text("Disconnects devices that use the old one").clicked() {
-                        lan::reset_code().ok();
-                    }
-                });
-                ui.monospace(&info.code);
-                let mut give = info.give_account;
-                if ui.checkbox(&mut give, "Allow the GitHub sign-in to be copied to or from a connected device").changed() {
-                    lan::set_give_account(give).ok();
-                }
-                if let Some(e) = &info.error {
-                    ui.colored_label(AMBER, e);
-                }
-            }
-            ui.separator();
-            ui.heading("Connect to another device");
-            if !info.paired {
-                ui.add(egui::TextEdit::singleline(&mut self.lan_code).hint_text("Paste the pairing link or code"));
-                ui.add(egui::TextEdit::singleline(&mut self.lan_address).hint_text("Address (only if it is not found)"));
-                if ui.add_enabled(!self.lan_waiting, egui::Button::new("Connect and sync")).clicked() {
-                    let (code, address) = (self.lan_code.clone(), self.lan_address.clone());
-                    self.lan_message = "Looking for the device...".into();
-                    self.lan_job(&ctx, move || lan::pair(&code, &address).and_then(|()| lan::sync_now()));
-                }
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    let mut auto = info.auto;
-                    if ui.checkbox(&mut auto, "Sync automatically").changed() {
-                        lan::set_auto(auto).ok();
-                    }
-                    if ui.button("Sync now").clicked() {
-                        self.lan_waiting = false;
-                        self.lan_job(&ctx, lan::sync_now);
-                    }
-                    if ui.button("Disconnect").clicked() {
-                        lan::unpair().ok();
-                        self.lan_state = None;
-                        self.lan_message.clear();
-                    }
-                });
-                let mut what = info.what;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Sync:");
-                    ui.checkbox(&mut what.mirrors, "Mirrors");
-                    ui.checkbox(&mut what.settings, "Settings");
-                    ui.checkbox(&mut what.history, "Stats and history");
-                    ui.checkbox(&mut what.account, "GitHub sign-in");
-                });
-                if what != info.what {
-                    lan::set_what(what).ok();
-                }
-                ui.label(RichText::new(&info.last).weak());
-                if self.lan_polled.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
-                    self.lan_job(&ctx, || Ok(String::new()));
-                }
-                ctx.request_repaint_after(Duration::from_secs(4));
-                self.remote_mirrors(ui);
-            }
+                ui.label(
+                    RichText::new(if info.sharing {
+                        "Other devices on this network can connect to this one with its code, sync with it and control it."
+                    } else {
+                        "Off: this device connects to another one that is shared. Turn it on to let others connect to this one."
+                    })
+                    .weak(),
+                );
+            });
             if !self.lan_message.is_empty() {
                 ui.colored_label(AMBER, &self.lan_message);
+                ui.add_space(6.0);
+            }
+            if info.sharing {
+                self.sharing_cards(ui, &info);
+            } else if info.paired {
+                self.connected_cards(ui, &info);
+            } else {
+                self.search_cards(ui);
             }
         });
     }
 
-    fn remote_mirrors(&mut self, ui: &mut egui::Ui) {
-        let Some(state) = self.lan_state.clone() else { return };
-        let ctx = ui.ctx().clone();
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.strong("Mirrors on the other device");
-            if state["busy"] == true {
-                ui.spinner();
-                if ui.button("Stop").clicked() {
-                    self.lan_command(&ctx, "stop", serde_json::json!({}));
-                }
-            } else if ui.button("Check all").clicked() {
-                self.lan_command(&ctx, "check", serde_json::json!({}));
+    /// Shared: how others get in, and who did.
+    fn sharing_cards(&mut self, ui: &mut egui::Ui, info: &lan::Info) {
+        ui.ctx().request_repaint_after(Duration::from_secs(2)); // devices come and go
+        lan_card(ui, |ui| {
+            ui.heading("Connect another device");
+            if let Some(e) = &info.error {
+                ui.colored_label(AMBER, e);
+            }
+            ui.horizontal_wrapped(|ui| {
+                draw_qr(ui, &info.qr);
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.label("1. Open Devices in Git-Mirror on the other device.");
+                    ui.label(format!("2. Choose \"{}\" in its list.", info.name));
+                    ui.label("3. Enter this code there, or scan the picture:");
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&info.code).monospace().size(22.0).strong());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy code").clicked() {
+                            ui.ctx().copy_text(info.code.clone());
+                        }
+                        if ui.button("New code").on_hover_text("Devices that use the old code are disconnected").clicked() {
+                            lan::reset_code().ok();
+                        }
+                    });
+                    if let Some(a) = &info.address {
+                        ui.label(RichText::new(format!("Address: {a}")).small().weak());
+                    }
+                });
+            });
+            let mut give = info.give_account;
+            if ui
+                .checkbox(&mut give, "Let connected devices share the GitHub sign-in")
+                .on_hover_text("A connected device that asks for it gets this sign-in, or gives its own if there is none here.")
+                .changed()
+            {
+                lan::set_give_account(give).ok();
             }
         });
-        for m in state["mirrors"].as_array().into_iter().flatten() {
-            let dst = m["dst"].as_str().unwrap_or("").to_string();
-            ui.horizontal(|ui| {
-                let mut on = m["enabled"] == true;
-                if ui.checkbox(&mut on, "").changed() {
-                    self.lan_command(&ctx, "set_enabled", serde_json::json!({ "dst": dst, "on": on }));
-                }
-                if action_icon(ui, Icon::Check, "Check this one on the other device", true).clicked() {
-                    self.lan_command(&ctx, "check", serde_json::json!({ "dst": dst }));
-                }
-                ui.label(RichText::new(&dst).strong());
-                ui.add(egui::Label::new(m["status"].as_str().unwrap_or("")).truncate());
+        lan_card(ui, |ui| {
+            ui.heading("Connected devices");
+            if info.clients.is_empty() {
+                ui.label(RichText::new("None yet.").weak());
+            }
+            for d in &info.clients {
+                self.device_line(ui, d);
+            }
+        });
+    }
+
+    /// A device's name, version and whether it is there; when the versions differ, what to do about it.
+    fn device_line(&mut self, ui: &mut egui::Ui, d: &lan::Device) {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(if d.online { GREEN } else { Color32::GRAY }, if d.online { "Online" } else { "Offline" });
+            ui.strong(&d.name);
+            ui.label(RichText::new(version_text(d.version.as_deref())).weak());
+        });
+        let Some(advice) = &d.advice else { return };
+        ui.colored_label(AMBER, advice);
+        if d.versions == lan::Versions::UpdateThis && ui.button("Update this device").clicked() {
+            self.tab = Tab::Settings;
+            self.settings_jump = SETTINGS_SECTIONS.iter().position(|s| *s == "Updates");
+            self.start_update_check(true);
+        }
+    }
+
+    /// Not shared and not connected: the shared devices around, and a way in with their code.
+    fn search_cards(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if !self.lan_searching && self.lan_searched.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+            self.lan_searching = true;
+            self.lan_searched = Some(Instant::now());
+            let (tx, ctx) = (self.note_tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                tx.send(Note::LanFound(lan::search())).ok();
+                ctx.request_repaint();
             });
         }
+        ctx.request_repaint_after(Duration::from_secs(4));
+        lan_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Shared devices on this network");
+                ui.spinner();
+            });
+            if self.lan_found.is_empty() {
+                ui.label(RichText::new("Looking... Turn on \"Share this device\" on the other one, and it shows up here.").weak());
+            }
+            for f in self.lan_found.clone() {
+                let picked = self.lan_picked.as_ref().is_some_and(|p| p.id == f.id);
+                ui.horizontal(|ui| {
+                    ui.strong(&f.name);
+                    ui.label(RichText::new(version_text(f.version.as_deref())).weak());
+                    if !picked && ui.add_enabled(!self.lan_waiting, egui::Button::new("Connect")).clicked() {
+                        self.lan_picked = Some(f.clone());
+                        self.lan_code.clear();
+                        self.lan_message.clear();
+                    }
+                });
+                match f.versions {
+                    lan::Versions::Same => {}
+                    lan::Versions::UpdateThis => {
+                        ui.colored_label(AMBER, format!("This device has the older version {}. Update it to sync with {}.", update::CURRENT, f.name));
+                    }
+                    lan::Versions::UpdateOther => {
+                        ui.colored_label(AMBER, format!("{} is behind this device ({}). Update it to sync with it.", f.name, update::CURRENT));
+                    }
+                }
+                if picked {
+                    ui.label(format!("Enter the code shown on {}:", f.name));
+                    self.code_row(ui, f.address.clone());
+                }
+            }
+        });
+        lan_card(ui, |ui| {
+            egui::CollapsingHeader::new("The other device is not listed").show(ui, |ui| {
+                ui.label(
+                    RichText::new("Both have to be on the same network, and a firewall may ask whether Git-Mirror can use it. You can also connect with the address and code shown on the other device.")
+                        .weak(),
+                );
+                ui.add(egui::TextEdit::singleline(&mut self.lan_address).hint_text("Address, such as 192.168.1.20"));
+                if self.lan_picked.is_none() {
+                    self.code_row(ui, self.lan_address.clone());
+                }
+            });
+        });
+    }
+
+    fn code_row(&mut self, ui: &mut egui::Ui, address: String) {
+        ui.horizontal(|ui| {
+            let field = ui.add(egui::TextEdit::singleline(&mut self.lan_code).hint_text("XXXX-XXXX-XXXX-XXXX").font(egui::TextStyle::Monospace));
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let ready = !self.lan_waiting && !self.lan_code.trim().is_empty();
+            if ui.add_enabled(ready, egui::Button::new("Connect and sync")).clicked() || (enter && ready) {
+                let ctx = ui.ctx().clone();
+                self.lan_connect(&ctx, address);
+            }
+            if self.lan_waiting {
+                ui.spinner();
+            } else if self.lan_picked.is_some() && ui.button("Cancel").clicked() {
+                self.lan_picked = None;
+            }
+        });
+    }
+
+    /// Connected to a shared device.
+    fn connected_cards(&mut self, ui: &mut egui::Ui, info: &lan::Info) {
+        let ctx = ui.ctx().clone();
+        if !self.lan_waiting && self.lan_polled.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+            self.lan_read(&ctx, None::<fn() -> Result<()>>);
+        }
+        ctx.request_repaint_after(Duration::from_secs(4));
+        let same = info.peer.as_ref().is_none_or(|p| p.versions == lan::Versions::Same);
+        lan_card(ui, |ui| {
+            ui.heading(format!("Connected to {}", info.paired_name));
+            if let Some(p) = &info.peer {
+                self.device_line(ui, p);
+            }
+            if same {
+                if !self.lan_offline.is_empty() {
+                    ui.colored_label(AMBER, &self.lan_offline);
+                } else if !info.last.is_empty() {
+                    ui.label(RichText::new(&info.last).weak());
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.add_enabled(same && !self.lan_waiting, egui::Button::new("Sync now")).clicked() {
+                    self.lan_job(&ctx, || {
+                        lan::sync_now().ok(); // the outcome is shown above
+                        Ok(())
+                    });
+                }
+                if ui.button("Disconnect").clicked() {
+                    lan::unpair().ok();
+                    self.lan_state = None;
+                    self.lan_message.clear();
+                    self.lan_offline.clear();
+                    self.lan_searched = None;
+                }
+                if self.lan_waiting {
+                    ui.spinner();
+                }
+            });
+        });
+        lan_card(ui, |ui| {
+            ui.heading("What to sync");
+            let mut what = info.what;
+            ui.checkbox(&mut what.mirrors, "Mirrors");
+            ui.checkbox(&mut what.settings, "Settings");
+            ui.checkbox(&mut what.history, "Stats and history");
+            ui.checkbox(&mut what.account, "GitHub sign-in").on_hover_text("The shared device has to allow this too.");
+            if what != info.what {
+                lan::set_what(what).ok();
+            }
+            ui.separator();
+            let mut auto = info.auto;
+            if ui.checkbox(&mut auto, "Keep syncing by itself while both are on").changed() {
+                lan::set_auto(auto).ok();
+            }
+        });
+        if same {
+            self.remote_mirrors(ui, &info.paired_name);
+        }
+    }
+
+    fn remote_mirrors(&mut self, ui: &mut egui::Ui, name: &str) {
+        let Some(state) = self.lan_state.clone() else { return };
+        let ctx = ui.ctx().clone();
+        lan_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading(format!("Mirrors on {name}"));
+                if state["busy"] == true {
+                    ui.spinner();
+                    if ui.button("Stop").clicked() {
+                        self.lan_command(&ctx, "stop", serde_json::json!({}));
+                    }
+                } else if ui.button("Check all").clicked() {
+                    self.lan_command(&ctx, "check", serde_json::json!({}));
+                }
+            });
+            let mirrors = state["mirrors"].as_array().cloned().unwrap_or_default();
+            if mirrors.is_empty() {
+                ui.label(RichText::new("None yet.").weak());
+            }
+            for m in &mirrors {
+                let dst = m["dst"].as_str().unwrap_or("").to_string();
+                ui.horizontal(|ui| {
+                    let mut on = m["enabled"] == true;
+                    if ui.checkbox(&mut on, "").on_hover_text("On or off on that device").changed() {
+                        self.lan_command(&ctx, "set_enabled", serde_json::json!({ "dst": dst, "on": on }));
+                    }
+                    if action_icon(ui, Icon::Check, "Check this one on that device", true).clicked() {
+                        self.lan_command(&ctx, "check", serde_json::json!({ "dst": dst }));
+                    }
+                    ui.label(RichText::new(&dst).strong());
+                    ui.add(egui::Label::new(m["status"].as_str().unwrap_or("")).truncate());
+                });
+            }
+        });
     }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
@@ -1949,7 +2143,7 @@ impl App {
                 .changed();
             ui.horizontal(|ui| {
                 ui.label("Check every");
-                ui.add(egui::DragValue::new(&mut self.settings.update_hours).range(1..=720).suffix(" h"));
+                changed |= ui.add(egui::DragValue::new(&mut self.settings.update_hours).range(1..=720).suffix(" h")).changed();
             });
             let pre_changed = ui
                 .checkbox(&mut self.settings.update_prerelease, "Include pre-releases (release candidates such as 0.7.0-rc1)")
@@ -2416,6 +2610,19 @@ impl App {
     }
 }
 
+/// One block of the Devices tab.
+fn lan_card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        content(ui);
+    });
+    ui.add_space(8.0);
+}
+
+fn version_text(version: Option<&str>) -> String {
+    version.map_or("older version".into(), |v| format!("version {v}"))
+}
+
 /// Black squares on white, with the margin scanners need, in either theme.
 fn draw_qr(ui: &mut egui::Ui, rows: &[String]) {
     let dot = 4.0;
@@ -2540,7 +2747,7 @@ fn watch_updates(store: Store, tx: Sender<Note>, ctx: egui::Context) {
     update::watch(move || hours.load_settings().update_hours, move || {
         let settings = store.load_settings();
         if !settings.update_check {
-            return;
+            return update::Looked::Off;
         }
         let result = update::check(settings.update_prerelease).map_err(|e| format!("{e:#}"));
         if let Ok(Some(r)) = &result {
@@ -2549,8 +2756,10 @@ fn watch_updates(store: Store, tx: Sender<Note>, ctx: egui::Context) {
                 store.set("update_notified", &r.version).ok();
             }
         }
+        let looked = if result.is_ok() { update::Looked::Done } else { update::Looked::Failed };
         tx.send(Note::Update { result, manual: false }).ok();
         ctx.request_repaint();
+        looked
     });
 }
 

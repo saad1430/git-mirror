@@ -378,24 +378,40 @@ public class MirrorService extends Service {
                 .build());
     }
 
-    /** Announces a newer version once, even across restarts. Tapping it opens the app. */
+    /** False when Android would drop the notification about a new version. */
+    static boolean canAnnounceUpdates(Context context) {
+        if (!androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            return false;
+        }
+        NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        NotificationChannel channel = nm.getNotificationChannel(UPDATE_CHANNEL_ID);
+        return channel == null || channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
+    }
+
+    /**
+     * Announces a newer version once, even across restarts. Tapping it opens the update in Settings. While Android
+     * would drop the notification (not allowed yet, or turned off) it doesn't count as announced.
+     */
     private void showUpdate(JSONObject update) {
         if (update == null) {
             return;
         }
         String version = update.optString("version");
         android.content.SharedPreferences prefs = getSharedPreferences("updates", Context.MODE_PRIVATE);
-        if (version.isEmpty() || version.equals(prefs.getString("notified", ""))) {
+        if (version.isEmpty() || version.equals(prefs.getString("announced", "")) || !canAnnounceUpdates(this)) {
             return;
         }
+        PendingIntent openUpdates = PendingIntent.getActivity(this, 5,
+                new Intent(this, MainActivity.class).putExtra(MainActivity.EXTRA_UPDATES, true),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         manager.notify(UPDATE_ID, new NotificationCompat.Builder(this, UPDATE_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_mirror)
                 .setContentTitle("Git-Mirror " + version + " is available")
-                .setContentText("Tap to open Git-Mirror, then update in Settings.")
-                .setContentIntent(openIntent)
+                .setContentText("Tap to see and install the update.")
+                .setContentIntent(openUpdates)
                 .setAutoCancel(true)
                 .build());
-        prefs.edit().putString("notified", version).apply();
+        prefs.edit().putString("announced", version).apply();
     }
 
     /**
