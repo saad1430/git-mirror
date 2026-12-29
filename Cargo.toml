@@ -42,7 +42,7 @@ notify-rust = "4"
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 rfd = "0.15"
-tray-icon = { version = "0.21", default-features = false }
+tray-icon = { version = "0.29", default-features = false }
 raw-window-handle = "0.6"
 windows = { version = "0.61", features = ["Networking_Connectivity", "Win32_Foundation", "Win32_Globalization", "Win32_System_Power", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
 
