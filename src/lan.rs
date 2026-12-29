@@ -158,6 +158,13 @@ pub fn set_give_account(on: bool) -> Result<()> {
     put("lan_give_account", if on { "1" } else { "0" })
 }
 
+/// The user signed out here: from now on no other device may bring the sign-in back. Both choices can be switched
+/// on again on the Devices page.
+pub fn signed_out() -> Result<()> {
+    set_what(What { account: false, ..what() })?;
+    set_give_account(false)
+}
+
 /// Turns sharing on or off. The first time, a pairing code is made.
 pub fn set_sharing(on: bool) -> Result<()> {
     if on && setting("lan_key").is_empty() {
@@ -235,9 +242,8 @@ pub fn sync_now() -> Result<String> {
 
 fn sync_inner() -> Result<()> {
     let what = what();
-    if what.account {
-        sync_account()?; // first, so that the rest is followed by a working sign-in
-    }
+    // First, so that the rest is followed by a working sign-in. When the other device refuses, the rest still syncs.
+    let account = if what.account { sync_account() } else { Ok(()) };
     if what.mirrors {
         sync_mirrors()?;
     }
@@ -249,7 +255,7 @@ fn sync_inner() -> Result<()> {
         store.merge_history(&remote("history", json!({}))?)?;
         remote("merge_history", store.dump_history()?)?;
     }
-    Ok(())
+    account
 }
 
 fn token() -> String {
@@ -351,10 +357,20 @@ fn lookup<'a>(list: &'a [Item], dst: &str) -> Option<&'a Item> {
 }
 
 /// Three-way merge against the list as of the last sync. A change on one side wins over no change; if both
-/// changed, the sharing device (`theirs`) wins, except that a change always beats a removal.
+/// changed, the sharing device (`theirs`) wins, except that a change always beats a removal. The order follows the
+/// same rule: ours is used when only ours was changed.
 fn merge(base: &[Item], mine: &[Item], theirs: &[Item]) -> Vec<Item> {
-    let mut names: Vec<&str> = theirs.iter().map(|i| i.dst.as_str()).collect();
-    names.extend(mine.iter().filter(|i| lookup(theirs, &i.dst).is_none()).map(|i| i.dst.as_str()));
+    // The order of the mirrors all three lists have, so that added and removed ones don't look like a move
+    let order = |list: &[Item]| -> Vec<String> {
+        list.iter()
+            .filter(|i| [base, mine, theirs].iter().all(|l| lookup(l, &i.dst).is_some()))
+            .map(|i| i.dst.to_ascii_lowercase())
+            .collect()
+    };
+    let mine_leads = order(theirs) == order(base) && order(mine) != order(base);
+    let (first, second) = if mine_leads { (mine, theirs) } else { (theirs, mine) };
+    let mut names: Vec<&str> = first.iter().map(|i| i.dst.as_str()).collect();
+    names.extend(second.iter().filter(|i| lookup(first, &i.dst).is_none()).map(|i| i.dst.as_str()));
     names
         .into_iter()
         .filter_map(|d| {
@@ -749,6 +765,19 @@ mod tests {
         assert_eq!(merge(&base, &mine, &theirs), [item("me/a", "o/a2"), item("me/new", "o/n")]);
         // Never synced: both lists are joined
         assert_eq!(merge(&[], &mine[2..], &theirs).len(), 2);
+    }
+
+    #[test]
+    fn a_new_order_on_either_side_is_kept() {
+        let list = |names: &str| names.chars().map(|c| item(&format!("me/{c}"), "o/x")).collect::<Vec<_>>();
+        let base = list("abc");
+        assert_eq!(merge(&base, &list("cab"), &base), list("cab")); // moved here
+        assert_eq!(merge(&base, &base, &list("cab")), list("cab")); // moved there
+        assert_eq!(merge(&base, &list("cab"), &list("bac")), list("bac")); // both: the sharing device wins
+        assert_eq!(merge(&base, &list("cab"), &list("abcd")), list("cabd")); // moved here, added there
+        assert_eq!(merge(&base, &list("abcd"), &list("cab")), list("cabd")); // added here, moved there
+        assert_eq!(merge(&base, &list("cb"), &base), list("cb")); // moved and removed here
+        assert_eq!(merge(&[], &list("ba"), &list("ab")), list("ab")); // the first sync
     }
 
     #[test]

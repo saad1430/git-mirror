@@ -385,7 +385,45 @@ pub(crate) fn sync_issues(ctx: &Ctx) -> Result<Ended> {
     }
 }
 
+/// GitHub's number for a repo, which stays the same when the repo is renamed or moved. None when it is gone.
+fn repo_id(ctx: &Ctx, repo: &str) -> Result<Option<u64>> {
+    #[derive(Deserialize)]
+    struct Repo {
+        id: u64,
+    }
+    // The old name of a renamed repo answers with a redirect, which needs the token too when the repo is private
+    let agent = ureq::AgentBuilder::new().user_agent("git-mirror").redirect_auth_headers(ureq::RedirectAuthHeaders::SameHost).build();
+    with_retry(|| {
+        let r = agent
+            .get(&format!("{API}/repos/{repo}"))
+            .set("Authorization", &format!("Bearer {}", ctx.token))
+            .set("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(60))
+            .call();
+        match r {
+            Ok(r) => Ok(Some(r.json_counted::<Repo>()?.id)),
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            Err(e) => Err(api_err(e)),
+        }
+    })
+}
+
+/// After the source was changed: finds out whether it is still the same project, and if not, forgets the issues
+/// that were copied from the old one.
+fn check_issue_source(ctx: &Ctx) -> Result<()> {
+    let Some(old) = ctx.store.issues_from(&ctx.dst) else { return Ok(()) };
+    let same = old.eq_ignore_ascii_case(&ctx.src) || {
+        let was = repo_id(ctx, &old)?;
+        was.is_some() && was == repo_id(ctx, &ctx.src)?
+    };
+    if !same {
+        logln!("  the source is another project than {old}, so its issues are copied as new ones");
+    }
+    ctx.store.settle_issues_from(&ctx.dst, same)
+}
+
 fn copy_items(ctx: &Ctx, done: &mut usize) -> Result<()> {
+    check_issue_source(ctx)?;
     let started = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     // Only set once everything up to `started` was copied, so a paused run is picked up again in full
     let since = ctx.store.issue_since(&ctx.dst);

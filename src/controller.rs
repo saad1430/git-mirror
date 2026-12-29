@@ -390,6 +390,7 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             Ok(Value::Null)
         }
         "sign_out" => {
+            crate::lan::signed_out()?; // before the token goes, or a sync could bring it straight back
             if let Ok(mut g) = c.token.lock() {
                 g.clear();
             }
@@ -785,8 +786,7 @@ fn import(args: &Value) -> Result<Value> {
     } else {
         format!("Imported: {} new mirrors added.", c.store.merge_mirrors(&export.mirrors)?)
     };
-    let mut settings = export.settings;
-    settings.downloads_dir = c.store.load_settings().downloads_dir;
+    let settings = export.settings.imported_over(&c.store.load_settings());
     c.store.save_settings(&settings)?;
     Ok(Value::String(message))
 }
@@ -894,6 +894,14 @@ mod tests {
         ok("clear_cache", "");
         assert_eq!(ok("cache_size", "")["bytes"], 0);
         assert!(!dir.join("cache").exists());
+
+        // Signing out ends the copying of the sign-in in both directions, and leaves the other choices alone
+        ok("lan_options", r#"{"what":{"mirrors":true,"settings":true,"history":false,"account":true}}"#);
+        ok("lan_give_account", r#"{"on":true}"#);
+        crate::lan::signed_out().unwrap();
+        let info = ok("lan_info", "");
+        assert_eq!((info["what"]["account"].as_bool(), info["give_account"].as_bool()), (Some(false), Some(false)));
+        assert_eq!((info["what"]["mirrors"].as_bool(), info["what"]["settings"].as_bool()), (Some(true), Some(true)));
 
         let st = ok("stats", "");
         assert!(st["all"]["runs"].is_number());

@@ -238,14 +238,12 @@ pub fn install(release: &Release, progress: &dyn Fn(u64, Option<u64>)) -> Result
     let kind = kind_of(file);
     match kind {
         Kind::Exe if cfg!(windows) => {
-            swap_in(&archive)?;
-            restart()?;
+            restart(&swap_in(&archive)?)?;
             Ok(Installed::Restart)
         }
         Kind::Tarball if cfg!(target_os = "linux") => {
             let program = unpack_tarball(&archive, &dir)?;
-            swap_in(&program)?;
-            restart()?;
+            restart(&swap_in(&program)?)?;
             Ok(Installed::Restart)
         }
         _ => {
@@ -340,8 +338,10 @@ fn unpack_tarball(archive: &std::path::Path, dir: &std::path::Path) -> Result<st
 
 /// Puts `new` in the place of the running program. Both Windows (rename the running .exe aside) and Linux
 /// (rename over it) allow this while the program runs, so the update needs no installer and no extra helper.
+/// Returns where the new program is. Linux can't be asked for that afterwards: it then reports the replaced file,
+/// as "git-mirror (deleted)".
 #[cfg(not(target_os = "android"))]
-fn swap_in(new: &std::path::Path) -> Result<()> {
+fn swap_in(new: &std::path::Path) -> Result<std::path::PathBuf> {
     let exe = std::env::current_exe().map_err(|e| anyhow!("Could not find the running program: {e}"))?;
     let denied = |e: std::io::Error| {
         anyhow!(
@@ -371,7 +371,7 @@ fn swap_in(new: &std::path::Path) -> Result<()> {
             return Err(denied(e));
         }
     }
-    Ok(())
+    Ok(exe)
 }
 
 /// Where Windows keeps the old program while the new one takes its name.
@@ -384,9 +384,8 @@ fn old_copy(exe: &std::path::Path) -> std::path::PathBuf {
 
 /// Starts the new program. It waits for this copy to close (see `RESTART_ENV`).
 #[cfg(not(target_os = "android"))]
-fn restart() -> Result<()> {
-    let exe = std::env::current_exe().map_err(|e| anyhow!("Could not find the program to restart: {e}"))?;
-    std::process::Command::new(&exe)
+fn restart(exe: &std::path::Path) -> Result<()> {
+    std::process::Command::new(exe)
         .env(RESTART_ENV, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

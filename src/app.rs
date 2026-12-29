@@ -2148,7 +2148,7 @@ impl App {
         } else {
             self.store.merge_mirrors(&export.mirrors)
         };
-        self.settings = export.settings;
+        self.settings = export.settings.imported_over(&self.settings);
         self.save_settings();
         self.apply_settings_side_effects();
         self.notice = match result {

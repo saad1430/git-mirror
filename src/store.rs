@@ -143,6 +143,12 @@ impl Scope {
 }
 
 impl Settings {
+    /// Settings from a backup, for use on this device: the downloads folder is not part of a backup, so the one
+    /// in use here stays.
+    pub fn imported_over(self, current: &Settings) -> Settings {
+        Settings { downloads_dir: current.downloads_dir.clone(), ..self }
+    }
+
     /// What may still be updated while the connection is metered.
     pub fn metered_scope(&self) -> Scope {
         Scope { code: self.metered_code || self.metered_releases, releases: self.metered_releases, issues: self.metered_issues }
@@ -180,6 +186,16 @@ pub fn parse_backup(text: &str) -> std::result::Result<(Export, usize), String> 
     let skipped = before - export.mirrors.len();
     Ok((export, skipped))
 }
+
+/// Setting that names the GitHub repo a destination's issues came from, while its source has been changed and
+/// nobody has looked yet whether the new source is the same project (see [`Store::set_source`]).
+const ISSUES_FROM: &str = "issues_from:";
+
+fn issues_from_key(dst: &str) -> String {
+    format!("{ISSUES_FROM}{}", dst.to_lowercase())
+}
+
+const ISSUE_TABLES: [&str; 3] = ["issue_map", "comment_map", "issue_sync"];
 
 const HISTORY: [(&str, &str); 6] = [
     ("synced", "dst,tag,signature"),
@@ -319,6 +335,9 @@ impl Store {
     /// Points a mirror at another source, keeping its place and settings. When that is really a different repo
     /// or server, the record of copied releases is dropped: the new host describes the same files differently, so
     /// each release is checked against the destination again and files already there are not uploaded twice.
+    ///
+    /// The record of copied issues is kept for now. It is still right when the repo was only renamed, and wrong
+    /// when this is another project; only GitHub can tell, so the next issue copy asks (see `issues_from`).
     pub fn set_source(&self, dst: &str, src: &str) -> Result<()> {
         let src = src.trim();
         let new = crate::config::parse_src(src)?;
@@ -330,6 +349,10 @@ impl Store {
         tx.execute("UPDATE mirrors SET src=?1 WHERE dst=?2", params![src, dst])?;
         if crate::config::parse_src(&old.src).ok() != Some(new) {
             tx.execute("DELETE FROM synced WHERE dst=?1", params![dst])?;
+            if let Ok(crate::config::Source { host: None, path, .. }) = crate::config::parse_src(&old.src) {
+                // An earlier change that was not looked at yet still names where the issues came from
+                tx.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?1, ?2)", params![issues_from_key(dst), path])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -342,6 +365,7 @@ impl Store {
             for table in ["synced", "issue_map", "comment_map", "issue_sync"] {
                 c.execute(&format!("DELETE FROM {table} WHERE dst=?1"), params![dst])?;
             }
+            c.execute("DELETE FROM settings WHERE key=?1", params![issues_from_key(dst)])?;
         }
         Ok(())
     }
@@ -357,6 +381,7 @@ impl Store {
                 for table in ["synced", "issue_map", "comment_map", "issue_sync"] {
                     tx.execute(&format!("DELETE FROM {table} WHERE dst=?1"), params![dst])?;
                 }
+                tx.execute("DELETE FROM settings WHERE key=?1", params![issues_from_key(dst)])?;
             }
         }
         tx.commit()?;
@@ -506,6 +531,25 @@ impl Store {
     }
 
     // ---- issues and pull requests ----
+
+    /// The GitHub repo the recorded issues came from, when the source was changed since they were copied.
+    pub fn issues_from(&self, dst: &str) -> Option<String> {
+        self.get(&issues_from_key(dst))
+    }
+
+    /// Answers the question `issues_from` leaves open. For another project the record of copied issues is dropped,
+    /// so its issues are copied as new ones instead of overwriting those of the old project.
+    pub fn settle_issues_from(&self, dst: &str, same_project: bool) -> Result<()> {
+        let mut c = self.conn()?;
+        let tx = c.transaction()?;
+        if !same_project {
+            for table in ISSUE_TABLES {
+                tx.execute(&format!("DELETE FROM {table} WHERE dst=?1"), params![dst])?;
+            }
+        }
+        tx.execute("DELETE FROM settings WHERE key=?1", params![issues_from_key(dst)])?;
+        Ok(tx.commit()?)
+    }
 
     pub fn issue_since(&self, dst: &str) -> Option<String> {
         self.conn().ok()?.query_row("SELECT since FROM issue_sync WHERE dst=?1", params![dst], |r| r.get(0)).ok()
@@ -659,7 +703,13 @@ impl Store {
         let mut out = serde_json::Map::new();
         for (table, columns) in HISTORY {
             let n = columns.split(',').count();
-            let mut q = conn.prepare(&format!("SELECT {columns} FROM {table} ORDER BY rowid DESC LIMIT 20000"))?;
+            // Issues that may belong to an earlier source are not passed on
+            let only = if ISSUE_TABLES.contains(&table) {
+                format!("WHERE dst NOT IN (SELECT substr(key, {}) FROM settings WHERE key LIKE '{ISSUES_FROM}%')", ISSUES_FROM.len() + 1)
+            } else {
+                String::new()
+            };
+            let mut q = conn.prepare(&format!("SELECT {columns} FROM {table} {only} ORDER BY rowid DESC LIMIT 20000"))?;
             let rows = q.query_map([], |r| {
                 (0..n)
                     .map(|i| {
@@ -795,6 +845,41 @@ mod tests {
         s.set_source("me/x", "https://codefloe.com/a/b").unwrap();
         assert!(s.load_done("me/x").unwrap().is_empty());
         assert_eq!(s.list_mirrors().unwrap()[0].src, "https://codefloe.com/a/b");
+    }
+
+    #[test]
+    fn issues_of_another_project_are_forgotten_but_a_rename_keeps_them() {
+        let s = temp_store("issuesource");
+        s.add_mirror(&m("a/b", "Me/X")).unwrap();
+        let fill = || {
+            s.set_issue_map("Me/X", 5, 5, "t").unwrap();
+            s.add_comment("Me/X", 9).unwrap();
+            s.set_issue_since("Me/X", "2026-01-01T00:00:00Z").unwrap();
+        };
+        let sent = || s.dump_history().unwrap()["issue_map"].as_array().unwrap().len();
+        fill();
+        s.set_source("Me/X", "https://github.com/a/b").unwrap(); // the same repo, written differently
+        assert_eq!((s.issues_from("Me/X"), sent()), (None, 1));
+
+        s.set_source("Me/X", "a/renamed").unwrap();
+        s.set_source("Me/X", "a/again").unwrap(); // the issues still came from the first one
+        assert_eq!((s.issues_from("me/x").as_deref(), sent()), (Some("a/b"), 0));
+        s.settle_issues_from("Me/X", true).unwrap();
+        assert_eq!((s.issues_from("Me/X"), s.issue_map("Me/X").unwrap().len(), sent()), (None, 1, 1));
+
+        s.set_source("Me/X", "other/project").unwrap();
+        s.settle_issues_from("Me/X", false).unwrap();
+        assert!(s.issue_map("Me/X").unwrap().is_empty() && s.comment_ids("Me/X").unwrap().is_empty());
+        assert_eq!((s.issue_since("Me/X"), s.issues_from("Me/X")), (None, None));
+    }
+
+    #[test]
+    fn importing_a_backup_keeps_the_downloads_folder() {
+        let here = Settings { downloads_dir: "D:/kept".into(), ..Default::default() };
+        let saved = Settings { theme: "dark".into(), downloads_dir: "elsewhere".into(), ..Default::default() };
+        let backup: Settings = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let got = backup.imported_over(&here);
+        assert_eq!((got.downloads_dir.as_str(), got.theme.as_str()), ("D:/kept", "dark"));
     }
 
     #[test]
