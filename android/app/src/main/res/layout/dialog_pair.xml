@@ -37,14 +37,15 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="12dp"
-        android:hint="Code">
+        android:hint="6-digit code">
 
         <com.google.android.material.textfield.TextInputEditText
             android:id="@+id/pair_code"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:fontFamily="monospace"
-            android:inputType="textCapCharacters|textNoSuggestions"
+            android:inputType="number"
+            android:maxLength="7"
             android:importantForAutofill="no" />
     </com.google.android.material.textfield.TextInputLayout>
 </LinearLayout>

@@ -6,7 +6,7 @@ use crate::stats::{self, fmt_bytes, fmt_duration, Snapshot};
 use crate::store::{self, Scope, Settings, Store};
 use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::timefmt::parse_stored;
-use crate::{selfquit, update};
+use crate::{cache, live, selfquit, update};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -302,7 +302,8 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 fn dispatch(method: &str, args: &Value) -> Result<Value> {
     let c = ctl()?;
     match method {
-        "state" => state(),
+        // "view": for the screens, which also show a check that runs on a connected device
+        "state" => state(args["view"] == true),
         "log" => log_since(args["from"].as_u64().unwrap_or(0)),
         "clear_log" => {
             with_shared(|s| {
@@ -314,7 +315,13 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
         "check_now" => check(Cmd::CheckNow, args),
         "check_one" => check(Cmd::CheckOne(str_arg(args, "dst")?.to_string()), args),
         "stop" => {
-            sync::request_stop();
+            live::stop_everywhere();
+            Ok(Value::Null)
+        }
+        // A check on a connected device, by its id
+        "check_on" => {
+            let scope = parts(args).unwrap_or(Scope::ALL);
+            live::check_on(str_arg(args, "id")?, args["dst"].as_str(), scope)?;
             Ok(Value::Null)
         }
         "set_enabled" => {
@@ -368,12 +375,14 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             Ok(json!({ "removed": removed }))
         }
         "cache_size" => {
-            let bytes = sync::cache_size(&c.data_dir);
-            Ok(json!({ "bytes": bytes, "text": fmt_bytes(bytes) }))
+            let s = cache::sizes(&c.data_dir, &c.store)?;
+            let part = |n: u64| json!({ "bytes": n, "text": fmt_bytes(n) });
+            Ok(json!({ "all": part(s.all), "removed": part(s.removed), "off": part(s.off) }))
         }
+        // "which": "all", "removed" (mirrors that are gone from the list) or "off"
         "clear_cache" => {
-            let freed = sync::clear_cache(&c.data_dir)?;
-            Ok(json!({ "freed": freed, "text": fmt_bytes(freed) }))
+            let done = cache::clear(&c.data_dir, &c.store, serde_json::from_value(args["which"].clone())?)?;
+            Ok(json!({ "text": done.message() }))
         }
         "use_token" => {
             use_token(str_arg(args, "token")?.to_string())?;
@@ -448,8 +457,12 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             crate::lan::set_sharing(args["on"].as_bool().unwrap_or(false))?;
             Ok(Value::Null)
         }
-        "lan_new_code" => {
-            crate::lan::reset_code()?;
+        "lan_remove" => {
+            crate::lan::remove_client(str_arg(args, "id")?)?;
+            Ok(Value::Null)
+        }
+        "lan_refuse" => {
+            crate::pair::refuse();
             Ok(Value::Null)
         }
         "lan_auto" => {
@@ -464,9 +477,21 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             crate::lan::set_give_account(args["on"].as_bool().unwrap_or(false))?;
             Ok(Value::Null)
         }
-        "lan_pair" => {
-            crate::lan::pair(str_arg(args, "code")?, args["address"].as_str().unwrap_or(""))?;
-            crate::lan::sync_now().ok(); // connected either way; how the sync went is in lan_info
+        // Pairing: the shared device shows a code after "lan_ask", which "lan_enter" then sends
+        "lan_ask" => {
+            crate::pair::ask(str_arg(args, "address")?)?;
+            Ok(Value::Null)
+        }
+        "lan_enter" => {
+            crate::pair::enter(str_arg(args, "code")?)?;
+            Ok(Value::Null)
+        }
+        "lan_cancel" => {
+            crate::pair::cancel();
+            Ok(Value::Null)
+        }
+        "lan_scan" => {
+            crate::pair::scan(str_arg(args, "link")?)?;
             Ok(Value::Null)
         }
         "lan_search" => Ok(serde_json::to_value(crate::lan::search())?),
@@ -484,6 +509,14 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
     }
 }
 
+fn parts(args: &Value) -> Option<Scope> {
+    match args["parts"].as_str() {
+        Some("code") => Some(Scope { code: true, releases: false, issues: false }),
+        Some("releases") => Some(Scope { code: false, releases: true, issues: false }),
+        _ => None,
+    }
+}
+
 /// `parts` ("code" or "releases") narrows the check. `force` accepts a metered connection and battery saver. `limited` accepts a metered connection but keeps to the allowed parts.
 /// `ignore_battery` is the answer to the battery saver question.
 fn check(mut cmd: Cmd, args: &Value) -> Result<Value> {
@@ -494,11 +527,7 @@ fn check(mut cmd: Cmd, args: &Value) -> Result<Value> {
     let flag = |k: &str| args[k].as_bool().unwrap_or(false);
     let force = flag("force");
     let settings = c.store.load_settings();
-    let mut parts = match args["parts"].as_str() {
-        Some("code") => Some(Scope { code: true, releases: false, issues: false }),
-        Some("releases") => Some(Scope { code: false, releases: true, issues: false }),
-        _ => None,
-    };
+    let mut parts = parts(args);
     if !force && settings.skip_metered && crate::metered::is_metered() {
         let can_limit = parts.is_none() && settings.metered_scope().any();
         if !(flag("limited") && can_limit) {
@@ -545,17 +574,28 @@ fn self_quit_json() -> Value {
     json!({ "armed": q.armed, "seconds_left": q.seconds_left, "due": q.due })
 }
 
-fn state() -> Result<Value> {
+fn state(view: bool) -> Result<Value> {
     let c = ctl()?;
     let mirrors = c.store.list_mirrors()?;
     let token_set = !token_value().is_empty();
     let battery_saver = c.store.load_settings().respect_battery_saver && crate::battery::is_saving();
+    let linked = if view { live::linked() } else { Vec::new() };
+    let there = linked.iter().find(|o| o.busy);
     with_shared(|s| {
-        let list: Vec<Value> = mirrors.iter().map(|m| mirror_json(m, &s.status, s.current.as_deref())).collect();
+        let there = there.filter(|_| !s.busy);
+        let current = there.map_or(&s.current, |o| &o.current);
+        let progress = there.map_or(&s.progress, |o| &o.progress);
+        let list: Vec<Value> = mirrors.iter().map(|m| mirror_json(m, &s.status, current.as_deref())).collect();
         json!({
-            "busy": s.busy,
-            "current": s.current,
-            "progress": s.progress.as_ref().map(|(label, frac)| json!({ "label": label, "frac": frac })),
+            "busy": s.busy || there.is_some(),
+            // The name of the connected device the check runs on; null when it runs here
+            "busy_on": there.map(|o| &o.name),
+            "linked": linked.iter().map(|o| json!({ "id": o.id, "name": o.name, "busy": o.busy })).collect::<Vec<_>>(),
+            "this_name": crate::lan::device_name(),
+            // Another device wants to connect: its name and the code to type there
+            "asking": crate::pair::asking().map(|(name, code)| json!({ "name": name, "code": code })),
+            "current": current,
+            "progress": progress.as_ref().map(|(label, frac)| json!({ "label": label, "frac": frac })),
             "next_check": s.next_check.map(|t| t.format("%H:%M").to_string()),
             // The same moment as a timestamp, so the Android service can set an alarm for it
             "next_check_ms": s.next_check.map(|t| t.timestamp_millis()),
@@ -897,10 +937,12 @@ mod tests {
 
         std::fs::create_dir_all(dir.join("cache").join("x.git")).unwrap();
         std::fs::write(dir.join("cache").join("x.git").join("HEAD"), "ref").unwrap();
-        assert_eq!(ok("cache_size", "")["bytes"], 3);
-        ok("clear_cache", "");
-        assert_eq!(ok("cache_size", "")["bytes"], 0);
-        assert!(!dir.join("cache").exists());
+        assert_eq!((ok("cache_size", "")["all"]["bytes"].as_u64(), ok("cache_size", "")["off"]["bytes"].as_u64()), (Some(3), Some(0)));
+        ok("clear_cache", r#"{"which":"off"}"#);
+        assert_eq!(ok("cache_size", "")["removed"]["bytes"], 3); // no mirror uses it
+        ok("clear_cache", r#"{"which":"removed"}"#);
+        assert_eq!(ok("cache_size", "")["all"]["bytes"], 0);
+        ok("clear_cache", r#"{"which":"all"}"#);
 
         // Signing out ends the copying of the sign-in in both directions, and leaves the other choices alone
         ok("lan_options", r#"{"what":{"mirrors":true,"settings":true,"history":false,"account":true}}"#);

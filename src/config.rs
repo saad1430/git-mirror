@@ -203,6 +203,9 @@ mod cred {
     pub fn set_private_dir(p: PathBuf) {
         DIR.set(p).ok();
     }
+    pub fn private_dir() -> Option<PathBuf> {
+        DIR.get().cloned()
+    }
     fn file() -> Option<PathBuf> {
         DIR.get().map(|d| d.join("token"))
     }
@@ -238,9 +241,14 @@ mod cred {
 
 /// Tells the token store where the app's private folder is (only used where there is no system keyring).
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-pub use cred::set_private_dir;
+pub use cred::{private_dir, set_private_dir};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub fn set_private_dir(_: std::path::PathBuf) {}
+/// The app's own folder on Android, where the data was before the user picked another one.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub fn private_dir() -> Option<std::path::PathBuf> {
+    None
+}
 
 pub use cred::{forget as forget_token, load as load_saved_token, save as save_token};
 

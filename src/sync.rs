@@ -80,9 +80,6 @@ static METERED: AtomicBool = AtomicBool::new(false);
 static CMD_PENDING: AtomicBool = AtomicBool::new(false);
 /// When the next scheduled check is due. Issue and pull request copying stops (cleanly) when it arrives.
 static ISSUES_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
-/// Serialises the local git cache: a check uses it while it fetches and pushes, "clear cache" needs it quiet.
-static CACHE_LOCK: Mutex<()> = Mutex::new(());
-
 /// The last connection state the watcher saw (a new window starts from this).
 pub fn is_metered_now() -> bool {
     METERED.load(Ordering::SeqCst)
@@ -104,6 +101,10 @@ pub fn statuses() -> std::collections::HashMap<String, String> {
 /// The mirrors whose turn in the running check is still to come.
 static QUEUED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+pub fn queued() -> Vec<String> {
+    QUEUED.lock().map(|q| q.clone()).unwrap_or_default()
+}
+
 fn set_queued(list: Vec<String>) {
     if let Ok(mut q) = QUEUED.lock() {
         *q = list;
@@ -112,7 +113,8 @@ fn set_queued(list: Vec<String>) {
 
 /// The status line to show for a mirror. `known` is the last one it reported.
 pub fn shown_status(dst: &str, enabled: bool, known: Option<&str>) -> String {
-    let queued = QUEUED.lock().map(|q| q.iter().any(|d| d == dst)).unwrap_or(false);
+    let here = QUEUED.lock().map(|q| q.iter().any(|d| d == dst)).unwrap_or(false);
+    let queued = here || crate::live::queued_elsewhere(dst);
     status_line(queued, enabled, known)
 }
 
@@ -152,6 +154,19 @@ pub fn emit(e: Event) {
         Event::Metered(m) => METERED.store(*m, Ordering::SeqCst),
         _ => {}
     }
+    crate::live::record(&e);
+    to_window(e);
+}
+
+/// Shows something that happened on a connected device: it does not count as this device's own doing.
+pub(crate) fn show(e: Event) {
+    if let Event::Log(s) = &e {
+        log_to_file(s);
+    }
+    to_window(e);
+}
+
+fn to_window(e: Event) {
     if let Ok(guard) = UI.lock() {
         if let Some((tx, wake)) = guard.as_ref() {
             tx.send(e).ok();
@@ -161,10 +176,14 @@ pub fn emit(e: Event) {
 }
 
 pub fn log(s: String) {
-    if let Some(path) = LOG_FILE.lock().ok().and_then(|g| g.clone()) {
-        append_log(&path, &s);
-    }
+    log_to_file(&s);
     emit(Event::Log(s));
+}
+
+fn log_to_file(s: &str) {
+    if let Some(path) = LOG_FILE.lock().ok().and_then(|g| g.clone()) {
+        append_log(&path, s);
+    }
 }
 
 /// Some(path) turns logging to a file on, None turns it off.
@@ -226,45 +245,6 @@ pub fn request_stop() {
 
 pub(crate) fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
-}
-
-// ---------- the local git cache ----------
-
-fn dir_size(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
-    if meta.is_file() {
-        return meta.len();
-    }
-    if !meta.is_dir() {
-        return 0;
-    }
-    fs::read_dir(path).map(|rd| rd.flatten().map(|e| dir_size(&e.path())).sum()).unwrap_or(0)
-}
-
-/// Bytes the local git copies (the `cache` folder) take on disk.
-pub fn cache_size(dir: &Path) -> u64 {
-    dir_size(&dir.join("cache"))
-}
-
-/// Deletes the local git copies. Nothing is lost: each mirror downloads its code again on its next check.
-/// Refuses while a check is running, because that check is using them. Returns the bytes freed.
-pub fn clear_cache(dir: &Path) -> Result<u64> {
-    const RUNNING: &str = "A check is running right now. Stop it or wait until it finishes, then clear the cache.";
-    if is_busy() {
-        bail!(RUNNING);
-    }
-    let _guard = match CACHE_LOCK.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => bail!(RUNNING),
-    };
-    let cache = dir.join("cache");
-    let size = dir_size(&cache);
-    if cache.exists() {
-        fs::remove_dir_all(&cache).with_context(|| format!("could not delete {}", cache.display()))?;
-    }
-    logln!("Cleared the cache ({}). Each mirror downloads its code again on its next check.", fmt_size(size));
-    Ok(size)
 }
 
 // ---------- data ----------
@@ -360,15 +340,8 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
-    fn slug(repo: &str) -> String {
-        repo.replace('/', "__")
-    }
     fn cache(&self) -> PathBuf {
-        let name = match &self.src_host {
-            Some(h) => format!("{h}__{}", Self::slug(&self.src)),
-            None => Self::slug(&self.src),
-        };
-        self.dir.join("cache").join(format!("{name}.git"))
+        self.dir.join("cache").join(crate::cache::folder_name(self.src_host.as_deref(), &self.src))
     }
     /// GET against the source. Forgejo sources never receive the GitHub token.
     fn src_get(&self, url: &str) -> ureq::Request {
@@ -542,7 +515,7 @@ fn mirror_git(ctx: &Ctx, with_branch: bool) -> Result<()> {
         Some(h) => format!("https://{h}/{src}.git"),
         None => format!("https://github.com/{src}.git"),
     };
-    let _cache_guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _cache_guard = crate::cache::use_copies();
     let cache = ctx.cache();
     let first = crate::gitops::is_first_download(&cache);
     logln!("{}", if first { "Downloading the whole source repo (the first time takes longest)..." } else { "Checking the source repo for updates..." });
@@ -1142,7 +1115,12 @@ fn report_failures(failures: &[(String, String)]) {
         [(_, why)] => why.clone(),
         _ => failures.iter().map(|(dst, why)| format!("{dst}: {why}")).collect::<Vec<_>>().join("\n"),
     };
-    #[cfg(not(target_os = "android"))]
+    notify_user(title, body);
+}
+
+/// A system notification. On Android the app's service shows it.
+pub(crate) fn notify_user(title: String, body: String) {
+    #[cfg(all(not(target_os = "android"), not(test)))]
     crate::notify::show(title.clone(), body.clone());
     emit(Event::Failed(title, body));
 }

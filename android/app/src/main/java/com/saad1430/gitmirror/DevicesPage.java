@@ -21,12 +21,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * The Devices page. A shared device shows its code and who is connected. One that is not shared lists the shared
- * devices on the network, connects to one with its code, and then shows and controls that device.
+ * The Devices page. A shared device shows how to connect to it and who is paired. One that is not shared lists the shared
+ * devices on the network and connects to one with the 6-digit code it shows. What a connected device does shows on the Mirrors and
+ * Activity pages; its mirrors are listed here only when the two lists are not kept the same.
  */
 final class DevicesPage {
     /** How often the page asks again while it is on screen. */
-    private static final long REFRESH_MS = 4000;
+    private static final long REFRESH_MS = 2000;
 
     final View root;
     private final MainActivity activity;
@@ -34,6 +35,8 @@ final class DevicesPage {
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     /** What was tapped, on a thread of its own so that it doesn't wait for a refresh. */
     private final ExecutorService taps = Executors.newSingleThreadExecutor();
+    /** Disconnecting never waits for a request to a device that may not answer. */
+    private final ExecutorService urgent = Executors.newSingleThreadExecutor();
 
     private final MaterialSwitch share;
     private final MaterialSwitch give;
@@ -51,10 +54,14 @@ final class DevicesPage {
     /** Goes up with every tap: an answer that was asked for before it is out of date. */
     private int taken;
     private int working;
-    /** Why the connected device could not be read the last time, or null. */
-    private String unreachable;
+    /** Goes up when the user disconnects: what earlier taps then still report no longer matters. */
+    private int disconnects;
     /** The code as it was last typed, so that a slip can be corrected instead of typing it all again. */
     private String typed = "";
+    /** Asks for the code while the other device shows it. */
+    private androidx.appcompat.app.AlertDialog codeBox;
+    /** Why the last tap failed, or null. */
+    private String problem;
     /** What the lists show now, so they are only rebuilt when something changed. */
     private String shownClients;
     private String shownFound;
@@ -82,27 +89,15 @@ final class DevicesPage {
         for (MaterialSwitch s : what) {
             onToggle(s, on -> saveWhat());
         }
-        root.findViewById(R.id.devices_copy).setOnClickListener(v -> {
-            if (info != null) {
-                activity.copy("Git Mirror code", info.optString("code"));
-                activity.message("Code copied.");
-            }
-        });
-        root.findViewById(R.id.devices_new_code).setOnClickListener(v -> new MaterialAlertDialogBuilder(activity)
-                .setTitle("Make a new code?")
-                .setMessage("Devices that use the old code are disconnected until they enter the new one.")
-                .setPositiveButton("New code", (d, w) -> tap(() -> Native.request("lan_new_code")))
-                .setNegativeButton("Cancel", null)
-                .show());
         root.findViewById(R.id.devices_scan).setOnClickListener(v -> activity.scanner.launch(new ScanOptions()
                 .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                .setPrompt("Scan the code shown on the other device")
+                .setPrompt("Scan the picture shown on the other device, under Devices")
                 .setBeepEnabled(false)
                 .setOrientationLocked(false)));
-        root.findViewById(R.id.devices_manual).setOnClickListener(v -> askCode(null, ""));
+        root.findViewById(R.id.devices_manual).setOnClickListener(v -> askAddress());
         root.findViewById(R.id.devices_update).setOnClickListener(v -> activity.openUpdates(true));
         sync.setOnClickListener(v -> tap(() -> Native.request("lan_sync")));
-        root.findViewById(R.id.devices_disconnect).setOnClickListener(v -> tap(() -> Native.request("lan_unpair")));
+        root.findViewById(R.id.devices_disconnect).setOnClickListener(v -> disconnect());
         root.findViewById(R.id.devices_remote_check).setOnClickListener(v -> command(v.getTag() != null ? "stop" : "check"));
     }
 
@@ -139,44 +134,68 @@ final class DevicesPage {
 
     /** A QR code was scanned: connect right away. */
     void scanned(String text) {
-        connect(text, "");
+        activity.message("Connecting…");
+        tap(() -> Native.request("lan_scan", Native.args("link", text)));
     }
 
     void close() {
         network.shutdown();
         taps.shutdown();
+        urgent.shutdown();
+        if (codeBox != null) {
+            codeBox.dismiss();
+        }
     }
 
     // ---------- requests ----------
 
-    private void connect(String code, String address) {
-        activity.message("Connecting…");
-        tap(() -> Native.request("lan_pair", Native.args("code", code, "address", address)));
+    /** Asks a shared device to show its code; the box to type it opens when it does. */
+    private void ask(String address) {
+        typed = "";
+        activity.message("Asking for a code…");
+        tap(() -> Native.request("lan_ask", Native.args("address", address)));
     }
 
     private void command(String method, Object... args) {
         tap(() -> Native.request("lan_remote", Native.args("method", method, "args", Native.args(args))));
     }
 
-    /** Does what was tapped, says so when it fails, and shows the result. */
+    private void disconnect() {
+        disconnects++;
+        tap(urgent, () -> Native.request("lan_unpair"));
+        // Gone right away; the next answer shows the search
+        for (int id : new int[] {R.id.devices_peer_card, R.id.devices_what_card, R.id.devices_remote_card}) {
+            show(root.findViewById(id), false);
+        }
+        show(root.findViewById(R.id.devices_search_card), true);
+    }
+
     private void tap(Job job) {
-        if (taps.isShutdown()) {
+        tap(taps, job);
+    }
+
+    /** Does what was tapped, says so when it fails, and shows the result. */
+    private void tap(ExecutorService where, Job job) {
+        if (where.isShutdown()) {
             return;
         }
+        int before = disconnects;
         taken++;
         working++;
         showError(null);
-        taps.execute(() -> {
-            String problem = null;
+        where.execute(() -> {
+            String failed = null;
             try {
                 job.run();
             } catch (Native.Failure f) {
-                problem = f.getMessage();
+                failed = f.getMessage();
             }
-            String text = problem;
+            String text = failed;
             activity.runOnUiThread(() -> {
                 working--;
-                showError(text);
+                if (before == disconnects) {
+                    showError(text);
+                }
                 reading = false; // an answer from before the tap is dropped, so ask again now
                 read();
             });
@@ -197,22 +216,16 @@ final class DevicesPage {
                 onScreen(asked, () -> showInfo(i));
                 if (i.optBoolean("paired")) {
                     JSONObject state = null;
-                    String problem = null;
-                    try {
-                        state = Native.requestObject("lan_remote", Native.args("method", "state", "args", new JSONObject()));
-                    } catch (Native.Failure f) {
-                        problem = f.getMessage();
+                    JSONObject same = i.optJSONObject("what");
+                    if (isOnline(i) && same != null && !same.optBoolean("mirrors")) {
+                        try {
+                            state = Native.requestObject("lan_remote", Native.args("method", "state", "args", new JSONObject()));
+                        } catch (Native.Failure f) {
+                            state = null; // the card above says that it can't be reached
+                        }
                     }
-                    JSONObject after = Native.requestObject("lan_info"); // the answer says which version it has
                     JSONObject s = state;
-                    String p = problem;
-                    onScreen(asked, () -> {
-                        // When the versions differ the card already says what to update
-                        boolean differs = MainActivity.optString(after.optJSONObject("peer"), "advice") != null;
-                        unreachable = differs ? null : p;
-                        showInfo(after);
-                        showRemote(s);
-                    });
+                    onScreen(asked, () -> showRemote(s));
                 } else if (!i.optBoolean("sharing")) {
                     Object found = Native.request("lan_search");
                     onScreen(asked, () -> showFound(found instanceof JSONArray ? (JSONArray) found : new JSONArray()));
@@ -235,8 +248,14 @@ final class DevicesPage {
     // ---------- showing it ----------
 
     private void showError(String text) {
+        problem = text;
         error.setText(text);
         show(error, text != null && !text.isEmpty());
+    }
+
+    private static boolean isOnline(JSONObject i) {
+        JSONObject peer = i.optJSONObject("peer");
+        return peer != null && peer.optBoolean("online");
     }
 
     private static void show(View view, boolean on) {
@@ -258,7 +277,8 @@ final class DevicesPage {
         binding = false;
 
         ((TextView) root.findViewById(R.id.devices_share_hint)).setText(sharing
-                ? "Other devices on this network can connect to this one with its code, sync with it and control it."
+                ? "Other devices on this network can connect to this one."
+                : paired ? "Turning this on disconnects from " + i.optString("paired_name") + ", and lets other devices connect to this one instead."
                 : "Off: this device connects to another one that is shared. Turn it on to let others connect to this one.");
         show(root.findViewById(R.id.devices_code_card), sharing);
         show(root.findViewById(R.id.devices_clients_card), sharing);
@@ -266,8 +286,16 @@ final class DevicesPage {
         show(root.findViewById(R.id.devices_peer_card), paired);
         show(root.findViewById(R.id.devices_what_card), paired);
         if (!paired) {
-            unreachable = null;
             show(root.findViewById(R.id.devices_remote_card), false);
+        }
+        String entering = MainActivity.optString(i, "entering");
+        if (entering == null) {
+            if (codeBox != null) {
+                codeBox.dismiss();
+                codeBox = null;
+            }
+        } else if (codeBox == null && working == 0) {
+            askCode(entering);
         }
         if (sharing) {
             showSharing(i);
@@ -277,12 +305,11 @@ final class DevicesPage {
     }
 
     private void showSharing(JSONObject i) {
-        ((TextView) root.findViewById(R.id.devices_steps)).setText("1. Open Devices in Git Mirror on the other device.\n2. Choose “"
-                + i.optString("name") + "” in its list.\n3. Enter this code there, or scan the picture:");
-        ((TextView) root.findViewById(R.id.devices_code)).setText(i.optString("code"));
+        ((TextView) root.findViewById(R.id.devices_steps)).setText("1. Open Devices in Git Mirror on the other device.\n2. Press Connect next to “"
+                + i.optString("name") + "”.\n3. A 6-digit code appears here. Type it there.\n\nOr scan this picture with a phone:");
         String address = MainActivity.optString(i, "address");
-        String problem = MainActivity.optString(i, "error");
-        ((TextView) root.findViewById(R.id.devices_address)).setText(problem != null ? problem
+        String unable = MainActivity.optString(i, "error");
+        ((TextView) root.findViewById(R.id.devices_address)).setText(unable != null ? unable
                 : address != null ? "Address: " + address : "Connect to a Wi-Fi network first, so others can find this device.");
         showQr(i.optJSONArray("qr"));
 
@@ -298,10 +325,19 @@ final class DevicesPage {
             JSONObject c = clients.optJSONObject(n);
             String advice = MainActivity.optString(c, "advice");
             View row = deviceRow(list, c.optString("name"), describe(c) + (advice != null ? "\n" + advice : ""));
-            MaterialButton update = row.findViewById(R.id.device_connect);
-            update.setText("Update");
-            show(update, "update_this".equals(c.optString("versions")));
-            update.setOnClickListener(v -> activity.openUpdates(true));
+            MaterialButton button = row.findViewById(R.id.device_connect);
+            if ("update_this".equals(c.optString("versions"))) {
+                button.setText("Update");
+                button.setOnClickListener(v -> activity.openUpdates(true));
+            } else {
+                button.setText("Remove");
+                button.setOnClickListener(v -> new MaterialAlertDialogBuilder(activity)
+                        .setTitle("Remove " + c.optString("name") + "?")
+                        .setMessage("It is disconnected and needs a new code to connect again.")
+                        .setPositiveButton("Remove", (d, w) -> tap(() -> Native.request("lan_remove", Native.args("id", c.optString("id")))))
+                        .setNegativeButton("Cancel", null)
+                        .show());
+            }
         }
         if (list.getChildCount() == 0) {
             TextView none = new TextView(activity);
@@ -369,49 +405,81 @@ final class DevicesPage {
             } else if ("update_other".equals(f.optString("versions"))) {
                 detail += ". It is behind this device: update it to sync.";
             }
-            deviceRow(list, name, detail).findViewById(R.id.device_connect)
-                    .setOnClickListener(v -> askCode(name, f.optString("address")));
+            View connect = deviceRow(list, name, detail).findViewById(R.id.device_connect);
+            connect.setEnabled("same".equals(f.optString("versions")));
+            connect.setOnClickListener(v -> ask(f.optString("address")));
         }
     }
 
-    /** Asks for the code of a device from the list, or for address and code when `name` is null. */
-    private void askCode(String name, String address) {
+    private void askAddress() {
         View view = LayoutInflater.from(activity).inflate(R.layout.dialog_pair, null);
-        TextView code = view.findViewById(R.id.pair_code);
         TextView where = view.findViewById(R.id.pair_address);
-        where.setText(address);
-        code.setText(typed);
-        show(view.findViewById(R.id.pair_address_layout), name == null);
-        ((TextView) view.findViewById(R.id.pair_hint)).setText(name != null
-                ? "Enter the code shown on " + name + ", under Devices."
-                : "Both devices have to be on the same network, and “Share this device” on at the other one. If it still is not "
-                        + "listed, enter the address and code it shows. A computer’s firewall also has to let Git Mirror through.");
+        show(view.findViewById(R.id.pair_address_layout), true);
+        show(view.findViewById(R.id.pair_code_layout), false);
+        ((TextView) view.findViewById(R.id.pair_hint)).setText("Both devices have to be on the same network, and “Share this device” on at the "
+                + "other one. If it still is not listed, enter the address it shows. A computer’s firewall also has to let Git Mirror through.");
         new MaterialAlertDialogBuilder(activity)
-                .setTitle(name != null ? "Connect to " + name : "Connect with an address")
+                .setTitle("Connect with an address")
                 .setView(view)
-                .setPositiveButton("Connect", (d, w) -> {
-                    typed = MainActivity.text(code);
-                    connect(typed, MainActivity.text(where));
-                })
+                .setPositiveButton("Connect", (d, w) -> ask(MainActivity.text(where)))
                 .setNegativeButton("Cancel", null)
                 .show();
+        where.requestFocus();
+    }
+
+    /** `name` shows a code now: asks for it. After a wrong one this opens again and says so. */
+    private void askCode(String name) {
+        View view = LayoutInflater.from(activity).inflate(R.layout.dialog_pair, null);
+        TextView code = view.findViewById(R.id.pair_code);
+        code.setText(typed);
+        ((TextView) view.findViewById(R.id.pair_hint)).setText((problem != null ? problem + "\n\n" : "") + "Type the 6-digit code that " + name + " shows now.");
+        codeBox = new MaterialAlertDialogBuilder(activity)
+                .setTitle("Connect to " + name)
+                .setView(view)
+                .setCancelable(false)
+                .setPositiveButton("Connect", (d, w) -> {
+                    codeBox = null;
+                    typed = MainActivity.text(code);
+                    tap(() -> Native.request("lan_enter", Native.args("code", typed)));
+                })
+                .setNegativeButton("Cancel", (d, w) -> {
+                    codeBox = null;
+                    tap(() -> Native.request("lan_cancel"));
+                })
+                .show();
         code.requestFocus();
+        if (codeBox.getWindow() != null) {
+            codeBox.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
     }
 
     private void showPeer(JSONObject i) {
         JSONObject peer = i.optJSONObject("peer");
+        String name = i.optString("paired_name");
+        String problem = MainActivity.optString(i, "problem");
+        String advice = MainActivity.optString(peer, "advice");
+        boolean online = isOnline(i);
         String versions = peer == null ? "same" : peer.optString("versions");
-        String last = i.optString("last");
-        ((TextView) root.findViewById(R.id.devices_peer_name)).setText("Connected to " + i.optString("paired_name"));
-        String status = unreachable != null ? unreachable : peer == null ? "Looking for it…" : describe(peer);
         boolean same = "same".equals(versions);
-        ((TextView) root.findViewById(R.id.devices_peer_status)).setText(status + (same && unreachable == null && !last.isEmpty() ? "\n" + last : ""));
-        TextView advice = root.findViewById(R.id.devices_peer_advice);
-        String text = MainActivity.optString(peer, "advice");
-        advice.setText(text);
-        show(advice, text != null);
+        ((TextView) root.findViewById(R.id.devices_peer_name)).setText(online ? "Connected to " + name
+                : problem != null ? name + " can’t be reached" : "Looking for " + name + "…");
+        String status;
+        if (online) {
+            status = describe(peer) + (same ? "\nMirrors and Activity show both devices live. Checks you start ask which one should do it." : "");
+        } else {
+            status = "It connects again by itself once that device is on, shared and on this network." + (problem != null ? "\n" + problem : "");
+        }
+        ((TextView) root.findViewById(R.id.devices_peer_status)).setText(status);
+        TextView text = root.findViewById(R.id.devices_peer_advice);
+        text.setText(advice);
+        show(text, online && advice != null);
         show(root.findViewById(R.id.devices_update), "update_this".equals(versions));
-        sync.setEnabled(same && working == 0);
+        ((MaterialButton) root.findViewById(R.id.devices_disconnect)).setText(online ? "Disconnect" : "Forget this device");
+        sync.setEnabled(online && same && working == 0);
+        String last = i.optString("last");
+        TextView result = root.findViewById(R.id.devices_last);
+        result.setText(last);
+        show(result, online && same && !last.isEmpty());
     }
 
     /** The connected device's mirrors; null when they can't be read. */

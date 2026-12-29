@@ -94,6 +94,10 @@ public class MainActivity extends AppCompatActivity {
     private boolean destroyed;
 
     private AlertDialog signInDialog;
+    private AlertDialog askingBox;
+    private String askingCode;
+    /** Refused a moment ago: an answer from before that must not show it again. */
+    private String refusedCode;
     private boolean signInSeenActive;
     /** The "closing in N s" message of "Quit after the next check", while its countdown runs. */
     private Snackbar quitBar;
@@ -309,6 +313,9 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (askingBox != null) {
+            askingBox.dismiss();
+        }
         io.shutdown();
         if (devicesPage != null) {
             devicesPage.close();
@@ -355,7 +362,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         pollInFlight = true;
-        background(() -> Native.requestObject("state"), s -> {
+        background(() -> Native.requestObject("state", Native.args("view", true)), s -> {
             pollInFlight = false;
             onState(s);
         }, err -> pollInFlight = false);
@@ -367,9 +374,10 @@ public class MainActivity extends AppCompatActivity {
         boolean busy = s.optBoolean("busy");
         String current = optString(s, "current");
         String next = optString(s, "next_check");
+        String on = optString(s, "busy_on"); // the connected device that does it, when it isn't this one
 
         if (busy) {
-            toolbar.setSubtitle(current != null ? "Checking " + current : "Checking…");
+            toolbar.setSubtitle((current != null ? "Checking " + current : "Checking…") + (on != null ? " on " + on : ""));
         } else if (s.optBoolean("creating")) {
             toolbar.setSubtitle("Creating a repo…");
         } else if (next != null) {
@@ -395,6 +403,7 @@ public class MainActivity extends AppCompatActivity {
             devicesPage.tick();
         }
         updateSignInDialog(s);
+        showAsking(s.optJSONObject("asking"));
 
         JSONObject notice = s.optJSONObject("notice");
         if (notice != null) {
@@ -404,6 +413,37 @@ public class MainActivity extends AppCompatActivity {
                 message(notice.optString("text"));
             }
         }
+    }
+
+    /** Another device wants to connect to this one: its code, whichever page is open. */
+    private void showAsking(JSONObject asking) {
+        String code = optString(asking, "code");
+        if (askingBox != null && !java.util.Objects.equals(code, askingCode)) {
+            askingBox.dismiss();
+            askingBox = null;
+        }
+        if (code == null || askingBox != null || code.equals(refusedCode)) {
+            return;
+        }
+        askingCode = code;
+        String name = asking.optString("name");
+        TextView big = new TextView(this);
+        big.setText(code);
+        big.setGravity(android.view.Gravity.CENTER);
+        big.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+        big.setTextSize(40);
+        int pad = Math.round(16 * getResources().getDisplayMetrics().density);
+        big.setPadding(pad, pad, pad, 0);
+        askingBox = new MaterialAlertDialogBuilder(this)
+                .setTitle(name + " wants to connect")
+                .setMessage("Type this code on " + name + ". Connected devices can start checks here and change the mirror list.")
+                .setView(big)
+                .setCancelable(false)
+                .setNegativeButton("Refuse", (d, w) -> {
+                    refusedCode = code;
+                    background(() -> Native.request("lan_refuse"), v -> refresh());
+                })
+                .show();
     }
 
     /** The one progress bar: what is being done right now, and how far along it is. */
@@ -418,6 +458,10 @@ public class MainActivity extends AppCompatActivity {
         if (text == null) {
             String current = optString(s, "current");
             text = !busy ? "Creating the repo on GitHub…" : current != null ? "Checking " + current + "…" : "Checking your mirrors…";
+        }
+        String on = busy ? optString(s, "busy_on") : null;
+        if (on != null) {
+            text = on + ": " + text;
         }
         if (s.optBoolean("metered")) {
             text += " · Metered";
@@ -672,12 +716,65 @@ public class MainActivity extends AppCompatActivity {
 
     /** Checks every mirror (dst == null) or one. On a metered connection, asks first when the user wants that. */
     void checkNow(String dst) {
-        check(dst, "", false, false, false);
+        checkSomewhere(dst, "");
     }
 
     /** parts: "code" (source only) or "releases". */
     void checkOnly(String dst, String parts) {
-        check(dst, parts, false, false, false);
+        checkSomewhere(dst, parts);
+    }
+
+    /**
+     * While other devices are connected, asks where the check should run. When one is already running, the new one
+     * joins it on that device, so that two devices never work on the same repo.
+     */
+    private void checkSomewhere(String dst, String parts) {
+        org.json.JSONArray linked = state == null ? null : state.optJSONArray("linked");
+        if (linked == null || linked.length() == 0) {
+            check(dst, parts, false, false, false);
+            return;
+        }
+        if (state.optBoolean("busy")) {
+            for (int i = 0; optString(state, "busy_on") != null && i < linked.length(); i++) {
+                if (linked.optJSONObject(i).optBoolean("busy")) {
+                    checkThere(linked.optJSONObject(i), dst, parts);
+                    return;
+                }
+            }
+            check(dst, parts, false, false, false);
+            return;
+        }
+        CharSequence[] names = new CharSequence[linked.length() + 1];
+        names[0] = "This device (" + state.optString("this_name") + ")";
+        for (int i = 0; i < linked.length(); i++) {
+            names[i + 1] = linked.optJSONObject(i).optString("name");
+        }
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Where should this check run?")
+                .setItems(names, (d, which) -> {
+                    if (which == 0) {
+                        check(dst, parts, false, false, false);
+                    } else {
+                        checkThere(linked.optJSONObject(which - 1), dst, parts);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void checkThere(JSONObject device, String dst, String parts) {
+        JSONObject args = Native.args("id", device.optString("id"), "parts", parts);
+        if (dst != null) {
+            try {
+                args.put("dst", dst);
+            } catch (org.json.JSONException e) {
+                throw new IllegalArgumentException(e);
+            }
+        }
+        background(() -> Native.request("check_on", args), v -> {
+            message("Asked " + device.optString("name") + " to check. You can follow it here.");
+            refresh();
+        });
     }
 
     private void check(String dst, String parts, boolean force, boolean limited, boolean ignoreBattery) {
