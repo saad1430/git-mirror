@@ -112,6 +112,9 @@ fn start_with(data_dir: PathBuf, initial: String) -> Result<()> {
     let events = shared.clone();
     std::thread::spawn(move || {
         while let Ok(e) = ev_rx.recv() {
+            if let Event::TokenReceived(t) = &e {
+                verify_in_background(t.clone()); // takes the lock itself
+            }
             if let Ok(mut s) = events.lock() {
                 apply_event(&mut s, e);
             }
@@ -136,12 +139,10 @@ fn start_with(data_dir: PathBuf, initial: String) -> Result<()> {
     if !initial.is_empty() {
         verify_in_background(initial);
     }
-    std::thread::spawn(|| loop {
-        std::thread::sleep(Duration::from_secs(5)); // let start-up finish first
+    update::watch(|| ctl().map(|c| c.store.load_settings().update_hours).unwrap_or(24), || {
         if ctl().map(|c| c.store.load_settings().update_check).unwrap_or(false) {
             check_for_update(false);
         }
-        std::thread::sleep(Duration::from_secs(24 * 3600));
     });
     Ok(())
 }
@@ -205,6 +206,7 @@ fn apply_event(s: &mut Shared, e: Event) {
             s.status.insert(dst, text);
         }
         Event::NextCheck(t) => s.next_check = t,
+        Event::TokenReceived(_) => {} // handled where events are received
         Event::MirrorsChanged => {} // the screens read the list again anyway
     }
 }
@@ -448,6 +450,14 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
         }
         "lan_auto" => {
             crate::lan::set_auto(args["on"].as_bool().unwrap_or(true))?;
+            Ok(Value::Null)
+        }
+        "lan_options" => {
+            crate::lan::set_what(serde_json::from_value(args["what"].clone())?)?;
+            Ok(Value::Null)
+        }
+        "lan_give_account" => {
+            crate::lan::set_give_account(args["on"].as_bool().unwrap_or(false))?;
             Ok(Value::Null)
         }
         "lan_pair" => {

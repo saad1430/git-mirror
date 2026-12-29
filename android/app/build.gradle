@@ -68,4 +68,5 @@ dependencies {
     implementation 'androidx.recyclerview:recyclerview:1.4.0'
     implementation 'androidx.coordinatorlayout:coordinatorlayout:1.4.0'
     implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.2.0'
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
 }

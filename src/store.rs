@@ -85,6 +85,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Look for a newer Git-Mirror on start and once a day.
     pub update_check: bool,
+    /// Hours between the automatic update checks.
+    pub update_hours: u32,
     /// Also offer pre-releases (release candidates such as 0.7.0-rc1).
     pub update_prerelease: bool,
     /// What swiping a mirror card to the right does (Android): one of [`SWIPE_ACTIONS`].
@@ -116,6 +118,7 @@ impl Default for Settings {
             close_to_tray: false,
             update_check: true,
             update_prerelease: false,
+            update_hours: 24,
             swipe_right: "check".into(),
             swipe_left: "toggle".into(),
             downloads_dir: String::new(),
@@ -177,6 +180,15 @@ pub fn parse_backup(text: &str) -> std::result::Result<(Export, usize), String> 
     let skipped = before - export.mirrors.len();
     Ok((export, skipped))
 }
+
+const HISTORY: [(&str, &str); 6] = [
+    ("synced", "dst,tag,signature"),
+    ("issue_map", "dst,src_number,dst_number,src_updated"),
+    ("comment_map", "dst,src_comment"),
+    ("issue_sync", "dst,since"),
+    ("mirror_usage", "dst,releases,down,up,last_ok"),
+    ("runs", "started,kind,seconds,mirrors,releases,assets,issues,down,up,errors"),
+];
 
 #[derive(Clone)]
 pub struct Store {
@@ -435,6 +447,7 @@ impl Store {
             close_to_tray: self.get("close_to_tray").map(|v| v == "1").unwrap_or(d.close_to_tray),
             amoled: self.get("amoled").map(|v| v == "1").unwrap_or(d.amoled),
             update_check: self.get("update_check").map(|v| v == "1").unwrap_or(d.update_check),
+            update_hours: self.get("update_hours").and_then(|v| v.parse().ok()).unwrap_or(d.update_hours).clamp(1, 720),
             update_prerelease: self.get("update_prerelease").map(|v| v == "1").unwrap_or(d.update_prerelease),
             swipe_right: self.get("swipe_right").filter(|v| is_swipe_action(v)).unwrap_or(d.swipe_right),
             swipe_left: self.get("swipe_left").filter(|v| is_swipe_action(v)).unwrap_or(d.swipe_left),
@@ -452,6 +465,7 @@ impl Store {
         self.set("skip_startup_check", if s.skip_startup_check { "1" } else { "0" })?;
         self.set("close_to_tray", if s.close_to_tray { "1" } else { "0" })?;
         self.set("update_check", if s.update_check { "1" } else { "0" })?;
+        self.set("update_hours", &s.update_hours.clamp(1, 720).to_string())?;
         self.set("update_prerelease", if s.update_prerelease { "1" } else { "0" })?;
         self.set("metered_code", if s.metered_code { "1" } else { "0" })?;
         self.set("metered_releases", if s.metered_releases { "1" } else { "0" })?;
@@ -638,6 +652,59 @@ impl Store {
 
     // ---- backup ----
 
+    /// What has been mirrored and the statistics, as rows, for another device to merge into its own.
+    pub fn dump_history(&self) -> Result<serde_json::Value> {
+        use rusqlite::types::Value as Sql;
+        let conn = self.conn()?;
+        let mut out = serde_json::Map::new();
+        for (table, columns) in HISTORY {
+            let n = columns.split(',').count();
+            let mut q = conn.prepare(&format!("SELECT {columns} FROM {table} ORDER BY rowid DESC LIMIT 20000"))?;
+            let rows = q.query_map([], |r| {
+                (0..n)
+                    .map(|i| {
+                        Ok(match r.get::<_, Sql>(i)? {
+                            Sql::Integer(v) => v.into(),
+                            Sql::Text(v) => v.into(),
+                            _ => serde_json::Value::Null,
+                        })
+                    })
+                    .collect::<rusqlite::Result<Vec<serde_json::Value>>>()
+            })?;
+            out.insert(table.to_string(), rows.collect::<rusqlite::Result<Vec<_>>>()?.into());
+        }
+        Ok(out.into())
+    }
+
+    /// Adds another device's rows. Nothing here is removed, and what both have is not counted twice.
+    pub fn merge_history(&self, data: &serde_json::Value) -> Result<()> {
+        use rusqlite::types::Value as Sql;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        for (table, columns) in HISTORY {
+            let n = columns.split(',').count();
+            let marks = (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            let sql = match table {
+                "runs" => format!("INSERT INTO runs({columns}) SELECT {marks} WHERE NOT EXISTS(SELECT 1 FROM runs WHERE started=?1 AND kind=?2 AND seconds=?3)"),
+                "mirror_usage" => format!(
+                    "INSERT INTO mirror_usage({columns}) VALUES({marks}) ON CONFLICT(dst) DO UPDATE SET releases=max(releases,excluded.releases), \
+                     down=max(down,excluded.down), up=max(up,excluded.up), last_ok=nullif(max(ifnull(last_ok,''),ifnull(excluded.last_ok,'')),'')"
+                ),
+                _ => format!("INSERT OR IGNORE INTO {table}({columns}) VALUES({marks})"),
+            };
+            for row in data[table].as_array().into_iter().flatten() {
+                let Some(row) = row.as_array().filter(|r| r.len() == n) else { continue };
+                let values = row.iter().map(|v| match (v.as_i64(), v.as_str()) {
+                    (Some(i), _) => Sql::Integer(i),
+                    (_, Some(s)) => Sql::Text(s.to_string()),
+                    _ => Sql::Null,
+                });
+                tx.execute(&sql, rusqlite::params_from_iter(values))?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
     pub fn export(&self) -> Result<Export> {
         Ok(Export { version: 1, settings: self.load_settings(), mirrors: self.list_mirrors()? })
     }
@@ -744,6 +811,7 @@ mod tests {
             close_to_tray: true,
             update_check: false,
             update_prerelease: true,
+            update_hours: 12,
             swipe_right: "open_dst".into(),
             swipe_left: "remove".into(),
             downloads_dir: String::new(),

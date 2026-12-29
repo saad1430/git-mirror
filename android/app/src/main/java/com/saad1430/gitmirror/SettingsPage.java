@@ -211,6 +211,22 @@ final class SettingsPage {
                         v -> activity.checkForUpdate());
             }
         });
+        com.google.android.material.materialswitch.MaterialSwitch devicesTab = root.findViewById(R.id.devices_tab);
+        devicesTab.setChecked(activity.devicesInTab());
+        devicesTab.setOnCheckedChangeListener((b, on) -> {
+            activity.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE).edit().putBoolean("devices_tab", on).apply();
+            activity.applyDevicesTab();
+        });
+        updateHours = root.findViewById(R.id.update_hours);
+        updateHours.setOnFocusChangeListener((v, focused) -> {
+            if (!focused) {
+                saveUpdateHours();
+            }
+        });
+        updateHours.setOnEditorActionListener((v, action, event) -> {
+            v.clearFocus();
+            return false;
+        });
         updateNow.setOnClickListener(v -> activity.checkForUpdate());
         root.findViewById(R.id.update_notes).setOnClickListener(v -> activity.openUrl(MainActivity.RELEASES_PAGE));
         updateDownload.setOnClickListener(v -> {
@@ -424,6 +440,17 @@ final class SettingsPage {
         });
     }
 
+    private android.widget.EditText updateHours;
+
+    private void saveUpdateHours() {
+        try {
+            int hours = Integer.parseInt(updateHours.getText().toString().trim());
+            save(Native.args("update_hours", Math.max(1, Math.min(720, hours))));
+        } catch (NumberFormatException ignored) {
+            load(); // nothing usable was typed: show the saved value again
+        }
+    }
+
     private void showOwnerChoices(String raw) {
         List<String> choices = new ArrayList<>();
         choices.add("My account");
@@ -501,6 +528,7 @@ final class SettingsPage {
         amoled.setChecked(s.optBoolean("amoled"));
         updateCheck.setChecked(s.optBoolean("update_check", true));
         updatePre.setChecked(s.optBoolean("update_prerelease"));
+        updateHours.setText(String.valueOf(s.optInt("update_hours", 24)));
         String theme = s.optString("theme", "system");
         themeGroup.check(theme.equals("light") ? R.id.theme_light : theme.equals("dark") ? R.id.theme_dark : R.id.theme_system);
 

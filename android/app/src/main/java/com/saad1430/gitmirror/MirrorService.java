@@ -38,6 +38,8 @@ public class MirrorService extends Service {
     private static final int NOTIFICATION_ID = 1;
     private static final int FAILURE_ID = 2;
     private static final String FAILURE_CHANNEL_ID = "failures";
+    private static final int UPDATE_ID = 3;
+    private static final String UPDATE_CHANNEL_ID = "updates";
     /** While a check runs: if the process is ended mid-check, the alarm brings it back after about this long. */
     private static final long WATCHDOG_MS = 15 * 60 * 1000;
     private long lastFailure;
@@ -153,6 +155,9 @@ public class MirrorService extends Service {
 
         manager.createNotificationChannel(
                 new NotificationChannel(FAILURE_CHANNEL_ID, "Failed mirrors", NotificationManager.IMPORTANCE_DEFAULT));
+
+        manager.createNotificationChannel(
+                new NotificationChannel(UPDATE_CHANNEL_ID, "App updates", NotificationManager.IMPORTANCE_DEFAULT));
 
         int immutable = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         openIntent = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), immutable);
@@ -280,6 +285,7 @@ public class MirrorService extends Service {
         }
 
         showFailure(s.optJSONObject("failure"));
+        showUpdate(s.optJSONObject("update"));
 
         // "Quit after the next check": when the countdown has run out, shut down the same way the button does
         if (GitMirrorApp.quitIfDue(this, null, s)) {
@@ -370,6 +376,26 @@ public class MirrorService extends Service {
                 .setContentIntent(openIntent)
                 .setAutoCancel(true)
                 .build());
+    }
+
+    /** Announces a newer version once, even across restarts. Tapping it opens the app. */
+    private void showUpdate(JSONObject update) {
+        if (update == null) {
+            return;
+        }
+        String version = update.optString("version");
+        android.content.SharedPreferences prefs = getSharedPreferences("updates", Context.MODE_PRIVATE);
+        if (version.isEmpty() || version.equals(prefs.getString("notified", ""))) {
+            return;
+        }
+        manager.notify(UPDATE_ID, new NotificationCompat.Builder(this, UPDATE_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_mirror)
+                .setContentTitle("Git-Mirror " + version + " is available")
+                .setContentText("Tap to open Git-Mirror, then update in Settings.")
+                .setContentIntent(openIntent)
+                .setAutoCancel(true)
+                .build());
+        prefs.edit().putString("notified", version).apply();
     }
 
     /**

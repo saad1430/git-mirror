@@ -136,6 +136,24 @@ fn pick(releases: Vec<ApiRelease>, current: &str, include_pre: bool, suffix: &st
 }
 
 /// Asks GitHub for the releases. Ok(None) means this is already the newest version.
+/// Runs `look` shortly after start and then every `hours()` hours, for as long as the program lives. The time
+/// is read from the wall clock in short steps: a plain long sleep stands still while a phone or PC is asleep.
+pub fn watch(hours: impl Fn() -> u32 + Send + 'static, look: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5)); // let start-up finish first
+        let mut last: Option<chrono::DateTime<chrono::Utc>> = None;
+        loop {
+            let now = chrono::Utc::now();
+            let every = chrono::Duration::hours(i64::from(hours().max(1)));
+            if last.is_none_or(|t| now - t >= every || now < t) {
+                look();
+                last = Some(now);
+            }
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    });
+}
+
 pub fn check(include_pre: bool) -> Result<Option<Release>> {
     let agent = ureq::AgentBuilder::new().user_agent("git-mirror").timeout(Duration::from_secs(20)).build();
     let resp = agent.get(RELEASES_API).set("Accept", "application/vnd.github+json").call().map_err(|e| match e {

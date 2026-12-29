@@ -30,6 +30,9 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
 
+    <!-- The camera is only used to scan a pairing code, and is not needed to install -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
     <application
         android:name=".GitMirrorApp"
         android:requestLegacyExternalStorage="true"

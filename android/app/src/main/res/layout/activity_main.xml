@@ -84,6 +84,11 @@
                 android:visibility="gone" />
 
             <include
+                android:id="@+id/page_devices"
+                layout="@layout/page_devices"
+                android:visibility="gone" />
+
+            <include
                 android:id="@+id/page_settings"
                 layout="@layout/page_settings"
                 android:visibility="gone" />
