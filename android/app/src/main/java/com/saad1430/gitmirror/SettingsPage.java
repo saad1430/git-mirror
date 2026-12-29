@@ -78,6 +78,9 @@ final class SettingsPage {
     private final MaterialSwitch amoled;
     private final MaterialSwitch logToFile;
     private final TextView cacheInfo;
+    private final View cacheClear;
+    /** What the local copies take, as the engine last measured it. */
+    private JSONObject cacheSizes;
     private final ActivityResultLauncher<String> saveBackup;
     private final ActivityResultLauncher<String[]> openBackup;
     private final ActivityResultLauncher<String> saveLog;
@@ -312,18 +315,8 @@ final class SettingsPage {
         root.findViewById(R.id.log_share_file).setOnClickListener(v -> shareLogFile());
         root.findViewById(R.id.quit).setOnClickListener(v -> activity.confirmQuit());
         cacheInfo = root.findViewById(R.id.cache_info);
-        root.findViewById(R.id.cache_clear).setOnClickListener(v -> new MaterialAlertDialogBuilder(activity)
-                .setTitle("Clear the cache?")
-                .setMessage("This deletes Git Mirror's local copies of your source repositories. Nothing is lost: every mirror "
-                        + "downloads its code again on its next check, which uses some data and time.")
-                .setPositiveButton("Clear cache", (d, w) -> activity.background(
-                        () -> Native.requestObject("clear_cache"),
-                        r -> {
-                            activity.message("Cache cleared (" + r.optString("text", "0 B") + " freed).");
-                            loadCacheSize();
-                        }))
-                .setNegativeButton("Cancel", null)
-                .show());
+        cacheClear = root.findViewById(R.id.cache_clear);
+        cacheClear.setOnClickListener(v -> chooseWhatToClear());
 
         ((TextView) root.findViewById(R.id.about)).setText("Git Mirror " + versionName());
     }
@@ -485,15 +478,73 @@ final class SettingsPage {
             try {
                 JSONObject r = Native.requestObject("cache_size");
                 activity.main.post(() -> {
-                    cacheText = r.optString("text", "0 B");
-                    cacheInfo.setText("Cache: " + cacheText + ". Git Mirror keeps a local copy of each source repository so a check "
-                            + "only downloads what changed. Clearing it frees the space; every mirror downloads its code again on its next check.");
+                    cacheSizes = r;
+                    cacheText = cacheText("all");
+                    cacheInfo.setText("Local copies: " + cacheText + ". Git Mirror keeps a copy of each source repository, so a check only "
+                            + "downloads what changed. Deleting them frees space and loses nothing: a mirror downloads its code again on its next check.");
                     showDataSummary();
                 });
             } catch (Native.Failure ignored) {
                 // the line just keeps its old text
             }
         }, "git-mirror-cache-size").start();
+    }
+
+    private String cacheText(String which) {
+        JSONObject part = cacheSizes == null ? null : cacheSizes.optJSONObject(which);
+        return part == null ? "0 B" : part.optString("text", "0 B");
+    }
+
+    private void chooseWhatToClear() {
+        if (cacheSizes == null) {
+            activity.message("Still measuring. Try again in a moment.");
+            return;
+        }
+        String[] ids = {"all", "removed", "off"};
+        CharSequence[] names = {"Everything (" + cacheText("all") + ")", "Removed mirrors and leftovers (" + cacheText("removed") + ")",
+                "Mirrors that are turned off (" + cacheText("off") + ")"};
+        new MaterialAlertDialogBuilder(activity)
+                .setTitle("What should be cleared?")
+                .setItems(names, (d, n) -> confirmClear(ids[n]))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void confirmClear(String which) {
+        JSONObject part = cacheSizes.optJSONObject(which);
+        if (part == null || part.optLong("bytes") == 0) {
+            activity.message("Nothing to clear there.");
+            return;
+        }
+        String text = which.equals("all") ? "Every mirror downloads its code again on its next check, which uses some data and time."
+                : which.equals("removed") ? "These files are not used any more."
+                : "If you turn one of these mirrors on again, it downloads its code again.";
+        new MaterialAlertDialogBuilder(activity)
+                .setTitle("Clear " + part.optString("text") + "?")
+                .setMessage(text + " Nothing is deleted on GitHub.")
+                .setPositiveButton("Clear", (d, w) -> clear(which))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** On a thread of its own, like measuring: deleting thousands of files can take a while. */
+    private void clear(String which) {
+        cacheClear.setEnabled(false);
+        cacheInfo.setText("Clearing…");
+        new Thread(() -> {
+            String result;
+            try {
+                result = Native.requestObject("clear_cache", Native.args("which", which)).optString("text");
+            } catch (Native.Failure f) {
+                result = f.getMessage();
+            }
+            String text = result;
+            activity.main.post(() -> {
+                cacheClear.setEnabled(true);
+                activity.message(text);
+                loadCacheSize();
+            });
+        }, "git-mirror-cache-clear").start();
     }
 
     private void showDataSummary() {

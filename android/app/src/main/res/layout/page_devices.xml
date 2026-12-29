@@ -74,16 +74,6 @@
                     android:layout_height="wrap_content"
                     android:textAppearance="?attr/textAppearanceBodyMedium" />
 
-                <TextView
-                    android:id="@+id/devices_code"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:fontFamily="monospace"
-                    android:gravity="center"
-                    android:textAppearance="?attr/textAppearanceTitleLarge"
-                    android:textIsSelectable="true" />
-
                 <ImageView
                     android:id="@+id/devices_qr"
                     android:layout_width="220dp"
@@ -99,30 +89,6 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:gravity="center" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:orientation="horizontal">
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/devices_copy"
-                        style="@style/Widget.Material3.Button.TonalButton"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:layout_marginEnd="8dp"
-                        android:text="Copy code" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/devices_new_code"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="New code" />
-                </LinearLayout>
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/devices_give"
@@ -150,7 +116,7 @@
                     style="@style/GitMirror.SectionTitle"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Connected devices" />
+                    android:text="Paired devices" />
 
                 <LinearLayout
                     android:id="@+id/devices_clients"
@@ -204,7 +170,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="12dp"
-                    android:text="Scan the QR code instead" />
+                    android:text="Scan a QR code" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/devices_manual"
@@ -258,29 +224,13 @@
                     android:visibility="gone"
                     android:text="Update this device" />
 
-                <LinearLayout
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/devices_disconnect"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:orientation="horizontal">
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/devices_sync"
-                        style="@style/Widget.Material3.Button.TonalButton"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:layout_marginEnd="8dp"
-                        android:text="Sync now" />
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/devices_disconnect"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Disconnect" />
-                </LinearLayout>
+                    android:text="Disconnect" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -301,14 +251,14 @@
                     style="@style/GitMirror.SectionTitle"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="What to sync" />
+                    android:text="Keep the same on both" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/devices_what_mirrors"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:saveEnabled="false"
-                    android:text="Mirrors" />
+                    android:text="Mirror list" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/devices_what_settings"
@@ -342,7 +292,22 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:saveEnabled="false"
-                    android:text="Keep syncing by itself while both are on" />
+                    android:text="Automatically" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/devices_sync"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Copy changes now" />
+
+                <TextView
+                    android:id="@+id/devices_last"
+                    style="@style/GitMirror.Hint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:visibility="gone" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

@@ -6,7 +6,7 @@ use crate::store::{Scope, parse_backup, Export, Run, Settings, Store, Totals, Us
 use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::update::{self, Release};
 use crate::timefmt::{local_datetime, stored_datetime};
-use crate::{battery, lan, metered, platform, selfquit, tray};
+use crate::{battery, cache, lan, live, metered, pair, platform, selfquit, tray};
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -41,11 +41,14 @@ enum Tab {
 /// Results coming back from background jobs (creating a repo, file dialogs, token check).
 enum Note {
     /// A network job with the connected device ended: what a click on this page led to (None for the regular
-    /// refresh), and that device's mirrors or why they could not be read.
-    Lan { action: Option<std::result::Result<(), String>>, state: std::result::Result<serde_json::Value, String> },
+    /// refresh), and that device's mirrors when they are listed on their own.
+    Lan { action: Option<std::result::Result<(), String>>, state: Option<serde_json::Value> },
     /// The shared devices on this network.
     LanFound(Vec<lan::Found>),
     Msg(String),
+    CacheCleared(String),
+    /// Something another device refused.
+    Refused(String),
     AddMirror(Mirror, String),
     ImportReady { export: Export, skipped: usize },
     Token(std::result::Result<(String, String), String>), // Ok((login, message))
@@ -125,10 +128,17 @@ pub struct App {
     select_mode: bool,
     selected: HashSet<String>,
     /// Size of the local git cache, measured when the Settings tab first needs it and after every check.
-    cache_size: Option<u64>,
-    confirm_clear_cache: bool,
+    cache_size: Option<cache::Sizes>,
+    confirm_clear_cache: Option<cache::Which>,
+    /// How the last clearing went. None while it runs or when there was none.
+    cache_message: Option<String>,
+    cache_clearing: bool,
     metered: bool,
     pending_metered: Option<Cmd>,
+    /// A check that waits for the choice of the device to run it on.
+    pending_where: Option<Cmd>,
+    /// The devices connected right now, and what they are doing.
+    linked: Vec<live::Side>,
     /// Why the check waits for an answer: true for battery saver, false for a metered connection.
     pending_for_battery: bool,
     totals: Totals,
@@ -174,22 +184,23 @@ pub struct App {
     /// The new version is in place and started: close this copy so it can take over.
     restart_for_update: bool,
 
+    #[cfg(windows)]
+    hwnd: isize,
+
     lan_code: String,
     lan_address: String,
     /// The mirrors of the connected device, as it last reported them.
     lan_state: Option<serde_json::Value>,
     /// Why the last click on the Devices tab failed.
     lan_message: String,
-    /// Why the connected device can't be read right now.
-    lan_offline: String,
     /// A click is being carried out. The regular refresh waits for it, and never holds up a click.
     lan_waiting: bool,
     lan_polled: Option<Instant>,
     lan_found: Vec<lan::Found>,
     lan_searched: Option<Instant>,
     lan_searching: bool,
-    /// The found device whose code is being asked for.
-    lan_picked: Option<lan::Found>,
+    /// A device wants to connect and its code is on screen.
+    lan_asked: bool,
 }
 
 impl App {
@@ -247,9 +258,13 @@ impl App {
             select_mode: false,
             selected: HashSet::new(),
             cache_size: None,
-            confirm_clear_cache: false,
+            confirm_clear_cache: None,
+            cache_message: None,
+            cache_clearing: false,
             metered: sync::is_metered_now(),
             pending_metered: None,
+            pending_where: None,
+            linked: Vec::new(),
             pending_for_battery: false,
             totals: Totals::default(),
             base: Snapshot::default(),
@@ -283,24 +298,32 @@ impl App {
             update_dismissed: None,
             update_progress: None,
             restart_for_update: false,
+            #[cfg(windows)]
+            hwnd: 0,
             lan_code: String::new(),
             lan_address: String::new(),
             lan_state: None,
             lan_message: String::new(),
-            lan_offline: String::new(),
             lan_waiting: false,
             lan_polled: None,
             lan_found: Vec::new(),
             lan_searched: None,
             lan_searching: false,
-            lan_picked: None,
+            lan_asked: false,
         };
         app.refresh_stats();
         let t = app.token_value();
         if !t.is_empty() {
             app.spawn_token_check(t); // so the connection badge reflects reality from the start
         }
-        tray::init(tray::hwnd_of(cc), app.cmd_tx.clone(), cc.egui_ctx.clone());
+        #[cfg(windows)]
+        if let Some(h) = tray::hwnd_of(cc) {
+            app.hwnd = h;
+            if crate::window::restore(&app.store, h) {
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
+        tray::init(tray::hwnd_of(cc), app.cmd_tx.clone(), cc.egui_ctx.clone(), app.store.clone());
         crate::single::attach(cc.egui_ctx.clone());
         watch_self_quit(cc.egui_ctx.clone());
         watch_updates(app.store.clone(), app.note_tx.clone(), cc.egui_ctx.clone());
@@ -316,8 +339,53 @@ impl App {
         self.last_run = self.store.last_run();
     }
 
-    /// Sends a check request, asking first when the connection is metered or battery saver is on and the user asked to avoid that.
+    /// The connected device that runs a check while this one doesn't.
+    fn busy_there(&self) -> Option<&live::Side> {
+        self.linked.iter().find(|s| s.busy).filter(|_| !self.busy)
+    }
+
+    fn busy_anywhere(&self) -> bool {
+        self.busy || self.busy_there().is_some()
+    }
+
+    /// The mirror being checked, on whichever device that is.
+    fn current_anywhere(&self) -> Option<String> {
+        self.busy_there().map_or(&self.current, |s| &s.current).clone()
+    }
+
+    /// Whether a check can run somewhere: here with a token, or on a connected device.
+    fn can_check(&self) -> bool {
+        self.token_set() || !self.linked.is_empty()
+    }
+
+    /// A check was asked for. While other devices are connected this asks where it should run, except when a
+    /// check is already running: then the new one joins it there, so that two devices never work on the same repo.
     fn request_check(&mut self, cmd: Cmd) {
+        if self.linked.is_empty() || self.busy {
+            self.check_here(cmd);
+        } else if let Some(id) = self.busy_there().map(|s| s.id.clone()) {
+            self.check_there(id, cmd);
+        } else {
+            self.pending_where = Some(cmd);
+        }
+    }
+
+    fn check_there(&mut self, id: String, cmd: Cmd) {
+        let tx = self.note_tx.clone();
+        std::thread::spawn(move || {
+            let (dst, scope) = match cmd {
+                Cmd::CheckNow => (None, Scope::ALL),
+                Cmd::CheckOne(d) => (Some(d), Scope::ALL),
+                Cmd::CheckParts(d, s) => (d, s),
+            };
+            if let Err(e) = live::check_on(&id, dst.as_deref(), scope) {
+                tx.send(Note::Refused(format!("The check did not start: {e:#}"))).ok();
+            }
+        });
+    }
+
+    /// Starts a check on this device, asking first when the connection is metered or battery saver is on and the user asked to avoid that.
+    fn check_here(&mut self, cmd: Cmd) {
         if self.settings.skip_metered && metered::is_metered() {
             self.metered = true;
             self.pending_for_battery = false;
@@ -343,6 +411,7 @@ impl App {
             Ok(m) => self.mirrors = m,
             Err(e) => self.notice = format!("Could not read the mirror list: {e:#}"),
         }
+        self.cache_size = None; // what was removed or turned off changes how it is split up
     }
 
     fn save_settings(&mut self) {
@@ -416,24 +485,23 @@ impl App {
                         self.lan_waiting = false;
                         self.lan_message = done.err().unwrap_or_default();
                     }
-                    match state {
-                        Ok(s) => {
-                            self.lan_state = Some(s);
-                            self.lan_offline.clear();
-                        }
-                        Err(e) => {
-                            self.lan_state = None;
-                            self.lan_offline = e;
-                        }
-                    }
-                    if lan::info().paired {
+                    self.lan_state = state;
+                    if lan::info().entering.is_none() {
                         self.lan_code.clear();
-                        self.lan_picked = None;
                     }
                 }
                 Note::LanFound(found) => {
                     self.lan_searching = false;
                     self.lan_found = found;
+                }
+                Note::CacheCleared(text) => {
+                    self.cache_clearing = false;
+                    self.cache_message = Some(text);
+                    self.cache_size = None;
+                }
+                Note::Refused(s) => {
+                    sync::log(s.clone());
+                    self.notice = s;
                 }
                 Note::Msg(s) => {
                     self.creating = false;
@@ -634,13 +702,13 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Git Mirror").strong().size(19.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.busy {
+                    if self.busy_anywhere() {
                         if ui.button("Stop").clicked() {
-                            sync::request_stop();
+                            live::stop_everywhere();
                         }
                         ui.spinner();
                     } else {
-                        let ready = self.token_set() && !self.mirrors.is_empty();
+                        let ready = self.can_check() && !self.mirrors.is_empty();
                         let issues = self.mirrors.iter().any(|m| m.issues);
                         split_check(ui, ready, issues, &mut ask);
                     }
@@ -651,6 +719,8 @@ impl App {
             });
             let status = if self.busy {
                 "Syncing...".to_string()
+            } else if let Some(s) = self.busy_there() {
+                format!("Syncing on {}...", s.name)
             } else if !self.token_set() {
                 "Not connected to GitHub yet".to_string()
             } else if let Some(t) = &self.next_check {
@@ -709,14 +779,14 @@ impl App {
                         tray::hide_window(ui.ctx());
                     }
                     ui.separator();
-                    if self.busy {
+                    if self.busy_anywhere() {
                         if ui.button("Stop").on_hover_text("Stops the check. A half-finished upload is cleaned up next time.").clicked() {
-                            sync::request_stop();
+                            live::stop_everywhere();
                         }
                         ui.spinner();
-                        ui.label("Syncing...");
+                        ui.label(self.busy_there().map_or("Syncing...".into(), |s| format!("Syncing on {}...", s.name)));
                     } else {
-                        let ready = self.token_set() && !self.mirrors.is_empty();
+                        let ready = self.can_check() && !self.mirrors.is_empty();
                         let issues = self.mirrors.iter().any(|m| m.issues);
                         split_check(ui, ready, issues, &mut ask);
                         match (&self.next_check, self.token_set()) {
@@ -753,7 +823,8 @@ impl App {
     }
 
     fn progress_bar(&mut self, ctx: &egui::Context) {
-        let Some((label, frac)) = self.progress.clone() else { return };
+        let there = self.busy_there().and_then(|s| s.progress.clone().map(|(label, frac)| (format!("{}: {label}", s.name), frac)));
+        let Some((label, frac)) = there.or_else(|| self.progress.clone()) else { return };
         egui::TopBottomPanel::bottom("progress").show(ctx, |ui| {
             ui.add_space(4.0);
             match frac {
@@ -898,12 +969,12 @@ impl App {
         let mut remove: Option<PendingRemove> = None;
         let mirrors = self.mirrors.clone();
         let count = mirrors.len();
-        let token_ok = self.token_set();
-        let busy = self.busy;
+        let token_ok = self.can_check();
+        let busy = self.busy_anywhere();
         let reorder = self.reorder;
         let select = self.select_mode;
         let selected = self.selected.clone();
-        let current = self.current.clone();
+        let current = self.current_anywhere();
 
         egui::ScrollArea::horizontal().show(ui, |ui| {
             let mut table = TableBuilder::new(ui)
@@ -1039,12 +1110,12 @@ impl App {
         let mut remove: Option<PendingRemove> = None;
         let mirrors = self.mirrors.clone();
         let count = mirrors.len();
-        let token_ok = self.token_set();
-        let busy = self.busy;
+        let token_ok = self.can_check();
+        let busy = self.busy_anywhere();
         let reorder = self.reorder;
         let select = self.select_mode;
         let selected = self.selected.clone();
-        let current = self.current.clone();
+        let current = self.current_anywhere();
 
         for (idx, m) in mirrors.iter().enumerate() {
             egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
@@ -1475,7 +1546,9 @@ impl App {
         let (tx, ctx) = (self.note_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let action = job.map(|j| j().map_err(|e| format!("{e:#}")));
-            let state = lan::remote("state", serde_json::json!({})).map_err(|e| format!("{e:#}"));
+            let info = lan::info();
+            // With one common list, the Mirrors tab already shows everything
+            let state = (info.paired && !info.what.mirrors).then(|| lan::remote("state", serde_json::json!({})).ok()).flatten();
             tx.send(Note::Lan { action, state }).ok();
             ctx.request_repaint();
         });
@@ -1485,49 +1558,59 @@ impl App {
         self.lan_job(ctx, move || lan::remote(method, args).map(drop));
     }
 
-    fn lan_connect(&mut self, ctx: &egui::Context, address: String) {
-        let code = self.lan_code.clone();
-        self.lan_job(ctx, move || {
-            lan::pair(&code, &address)?;
-            lan::sync_now().ok(); // connected either way; how the sync went is shown there
-            Ok(())
-        });
+    /// Asks a shared device to show its code.
+    fn lan_ask(&mut self, ctx: &egui::Context, address: String) {
+        self.lan_code.clear();
+        self.lan_job(ctx, move || pair::ask(&address));
     }
 
     fn devices_tab(&mut self, ui: &mut egui::Ui) {
         let info = lan::info();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            lan_card(ui, |ui| {
-                let mut on = info.sharing;
-                if ui.checkbox(&mut on, RichText::new("Share this device").heading()).changed() {
-                    self.lan_message = lan::set_sharing(on).err().map(|e| format!("{e:#}")).unwrap_or_default();
-                    self.lan_picked = None;
-                    self.lan_state = None;
-                    self.lan_offline.clear();
-                    self.lan_found.clear();
-                    self.lan_searched = None;
-                }
-                ui.label(
-                    RichText::new(if info.sharing {
-                        "Other devices on this network can connect to this one with its code, sync with it and control it."
-                    } else {
-                        "Off: this device connects to another one that is shared. Turn it on to let others connect to this one."
-                    })
-                    .weak(),
-                );
-            });
-            if !self.lan_message.is_empty() {
-                ui.colored_label(AMBER, &self.lan_message);
-                ui.add_space(6.0);
+            if info.paired {
+                self.connected_cards(ui, &info);
+                self.share_card(ui, &info);
+                return;
             }
+            self.share_card(ui, &info);
             if info.sharing {
                 self.sharing_cards(ui, &info);
-            } else if info.paired {
-                self.connected_cards(ui, &info);
+            } else if let Some(name) = &info.entering {
+                self.code_card(ui, name);
             } else {
                 self.search_cards(ui);
             }
         });
+    }
+
+    fn share_card(&mut self, ui: &mut egui::Ui, info: &lan::Info) {
+        lan_card(ui, |ui| {
+            let mut on = info.sharing;
+            let hint = if info.paired {
+                format!("Turning this on disconnects from {}, and lets other devices connect to this one instead.", info.paired_name)
+            } else if info.sharing {
+                "Other devices on this network can connect to this one.".into()
+            } else {
+                "Off: this device connects to another one that is shared. Turn it on to let others connect to this one.".into()
+            };
+            let label = RichText::new("Share this device");
+            if ui.checkbox(&mut on, if info.paired { label } else { label.heading() }).changed() {
+                self.lan_message = lan::set_sharing(on).err().map(|e| format!("{e:#}")).unwrap_or_default();
+                self.lan_state = None;
+                self.lan_found.clear();
+                self.lan_searched = None;
+            }
+            ui.label(RichText::new(hint).weak());
+        });
+        self.lan_problem(ui);
+    }
+
+    /// Why the last click did not work.
+    fn lan_problem(&self, ui: &mut egui::Ui) {
+        if !self.lan_message.is_empty() {
+            ui.colored_label(AMBER, &self.lan_message);
+            ui.add_space(6.0);
+        }
     }
 
     /// Shared: how others get in, and who did.
@@ -1543,19 +1626,11 @@ impl App {
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
                     ui.label("1. Open Devices in Git-Mirror on the other device.");
-                    ui.label(format!("2. Choose \"{}\" in its list.", info.name));
-                    ui.label("3. Enter this code there, or scan the picture:");
+                    ui.label(format!("2. Press Connect next to \"{}\".", info.name));
+                    ui.label("3. A 6-digit code appears here. Type it there.");
                     ui.add_space(6.0);
-                    ui.label(RichText::new(&info.code).monospace().size(22.0).strong());
+                    ui.label(RichText::new("Or scan the picture with a phone: Devices, then \"Scan a QR code\".").weak());
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Copy code").clicked() {
-                            ui.ctx().copy_text(info.code.clone());
-                        }
-                        if ui.button("New code").on_hover_text("Devices that use the old code are disconnected").clicked() {
-                            lan::reset_code().ok();
-                        }
-                    });
                     if let Some(a) = &info.address {
                         ui.label(RichText::new(format!("Address: {a}")).small().weak());
                     }
@@ -1571,12 +1646,17 @@ impl App {
             }
         });
         lan_card(ui, |ui| {
-            ui.heading("Connected devices");
+            ui.heading("Paired devices");
             if info.clients.is_empty() {
                 ui.label(RichText::new("None yet.").weak());
+            } else {
+                ui.label(RichText::new("They connect by themselves while both are on this network. Mirrors and Console then show both live.").weak());
             }
             for d in &info.clients {
                 self.device_line(ui, d);
+                if ui.small_button("Remove").on_hover_text("Disconnects it. To connect again it needs a new code.").clicked() {
+                    lan::remove_client(&d.id).ok();
+                }
             }
         });
     }
@@ -1619,14 +1699,12 @@ impl App {
                 ui.label(RichText::new("Looking... Turn on \"Share this device\" on the other one, and it shows up here.").weak());
             }
             for f in self.lan_found.clone() {
-                let picked = self.lan_picked.as_ref().is_some_and(|p| p.id == f.id);
                 ui.horizontal(|ui| {
                     ui.strong(&f.name);
                     ui.label(RichText::new(version_text(f.version.as_deref())).weak());
-                    if !picked && ui.add_enabled(!self.lan_waiting, egui::Button::new("Connect")).clicked() {
-                        self.lan_picked = Some(f.clone());
-                        self.lan_code.clear();
-                        self.lan_message.clear();
+                    let ready = !self.lan_waiting && f.versions == lan::Versions::Same;
+                    if ui.add_enabled(ready, egui::Button::new("Connect")).on_disabled_hover_text("Both need the same version").clicked() {
+                        self.lan_ask(&ctx, f.address.clone());
                     }
                 });
                 match f.versions {
@@ -1638,75 +1716,121 @@ impl App {
                         ui.colored_label(AMBER, format!("{} is behind this device ({}). Update it to sync with it.", f.name, update::CURRENT));
                     }
                 }
-                if picked {
-                    ui.label(format!("Enter the code shown on {}:", f.name));
-                    self.code_row(ui, f.address.clone());
-                }
             }
         });
         lan_card(ui, |ui| {
             egui::CollapsingHeader::new("The other device is not listed").show(ui, |ui| {
                 ui.label(
-                    RichText::new("Both have to be on the same network, and a firewall may ask whether Git-Mirror can use it. You can also connect with the address and code shown on the other device.")
+                    RichText::new("Both have to be on the same network, and a firewall may ask whether Git-Mirror can use it. You can also type the address shown on the other device.")
                         .weak(),
                 );
-                ui.add(egui::TextEdit::singleline(&mut self.lan_address).hint_text("Address, such as 192.168.1.20"));
-                if self.lan_picked.is_none() {
-                    self.code_row(ui, self.lan_address.clone());
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.lan_address).hint_text("Address, such as 192.168.1.20"));
+                    let ready = !self.lan_waiting && !self.lan_address.trim().is_empty();
+                    if ui.add_enabled(ready, egui::Button::new("Connect")).clicked() {
+                        self.lan_ask(&ctx, self.lan_address.clone());
+                    }
+                });
+            });
+        });
+    }
+
+    /// The shared device shows a code: here it is typed.
+    fn code_card(&mut self, ui: &mut egui::Ui, name: &str) {
+        let ctx = ui.ctx().clone();
+        lan_card(ui, |ui| {
+            ui.heading(format!("Connect to {name}"));
+            ui.label(format!("{name} now shows a 6-digit code. Type it here:"));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let box_ = egui::TextEdit::singleline(&mut self.lan_code).hint_text("000 000").font(egui::FontId::monospace(24.0)).desired_width(130.0);
+                let field = ui.add(box_);
+                if self.lan_code.is_empty() && !field.has_focus() && !self.lan_waiting {
+                    field.request_focus();
+                }
+                let digits = self.lan_code.chars().filter(char::is_ascii_digit).count();
+                let ready = !self.lan_waiting && digits == 6;
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.add_enabled(ready, egui::Button::new("Connect").min_size(egui::vec2(90.0, 34.0))).clicked() || (enter && ready) {
+                    let code = self.lan_code.clone();
+                    self.lan_job(&ctx, move || pair::enter(&code));
+                }
+                if self.lan_waiting {
+                    ui.spinner();
+                } else if ui.button("Cancel").clicked() {
+                    pair::cancel();
+                    self.lan_message.clear();
                 }
             });
         });
     }
 
-    fn code_row(&mut self, ui: &mut egui::Ui, address: String) {
-        ui.horizontal(|ui| {
-            let field = ui.add(egui::TextEdit::singleline(&mut self.lan_code).hint_text("XXXX-XXXX-XXXX-XXXX").font(egui::TextStyle::Monospace));
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let ready = !self.lan_waiting && !self.lan_code.trim().is_empty();
-            if ui.add_enabled(ready, egui::Button::new("Connect and sync")).clicked() || (enter && ready) {
-                let ctx = ui.ctx().clone();
-                self.lan_connect(&ctx, address);
-            }
-            if self.lan_waiting {
-                ui.spinner();
-            } else if self.lan_picked.is_some() && ui.button("Cancel").clicked() {
-                self.lan_picked = None;
+    /// Another device wants to connect to this one: its code, whichever tab is open.
+    fn asking_dialog(&mut self, ctx: &egui::Context) {
+        let Some((name, code)) = pair::asking() else {
+            self.lan_asked = false;
+            return;
+        };
+        if !std::mem::replace(&mut self.lan_asked, true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+        egui::Window::new(format!("{name} wants to connect")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(320.0);
+            ui.label(format!("Type this code on {name}:"));
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(code).monospace().size(40.0).strong());
+                ui.add_space(8.0);
+            });
+            ui.label(RichText::new("Connected devices can start checks here and change the mirror list.").weak());
+            ui.add_space(6.0);
+            if ui.button("Refuse").clicked() {
+                pair::refuse();
             }
         });
     }
 
-    /// Connected to a shared device.
+    /// Connected to a shared device, or trying to reach it again.
     fn connected_cards(&mut self, ui: &mut egui::Ui, info: &lan::Info) {
         let ctx = ui.ctx().clone();
-        if !self.lan_waiting && self.lan_polled.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+        if !info.what.mirrors && !self.lan_waiting && self.lan_polled.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
             self.lan_read(&ctx, None::<fn() -> Result<()>>);
         }
-        ctx.request_repaint_after(Duration::from_secs(4));
+        ctx.request_repaint_after(Duration::from_secs(1));
+        let online = info.peer.as_ref().is_some_and(|p| p.online);
         let same = info.peer.as_ref().is_none_or(|p| p.versions == lan::Versions::Same);
+        let name = &info.paired_name;
         lan_card(ui, |ui| {
-            ui.heading(format!("Connected to {}", info.paired_name));
-            if let Some(p) = &info.peer {
-                self.device_line(ui, p);
+            if online {
+                ui.heading(format!("Connected to {name}"));
+            } else if info.problem.is_some() {
+                ui.heading(format!("{name} can't be reached"));
+                ui.label("It connects again by itself once that device is on, shared and on this network.");
+            } else {
+                ui.heading(format!("Looking for {name}..."));
             }
-            if same {
-                if !self.lan_offline.is_empty() {
-                    ui.colored_label(AMBER, &self.lan_offline);
-                } else if !info.last.is_empty() {
-                    ui.label(RichText::new(&info.last).weak());
+            if online {
+                if let Some(p) = &info.peer {
+                    self.device_line(ui, p);
                 }
+                if same {
+                    let doing = match self.linked.iter().find(|s| s.busy) {
+                        _ if self.busy => "A check is running on this device.".to_string(),
+                        Some(s) => format!("A check is running on {}.", s.name),
+                        None => "No check is running.".into(),
+                    };
+                    ui.label(format!("{doing} Mirrors and Console show both devices live. Check now asks which one should do it."));
+                }
+            } else if let Some(p) = &info.problem {
+                ui.colored_label(AMBER, p);
             }
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(same && !self.lan_waiting, egui::Button::new("Sync now")).clicked() {
-                    self.lan_job(&ctx, || {
-                        lan::sync_now().ok(); // the outcome is shown above
-                        Ok(())
-                    });
-                }
-                if ui.button("Disconnect").clicked() {
+                let leave = if online { "Disconnect" } else { "Forget this device" };
+                if ui.button(leave).clicked() {
                     lan::unpair().ok();
                     self.lan_state = None;
                     self.lan_message.clear();
-                    self.lan_offline.clear();
                     self.lan_searched = None;
                 }
                 if self.lan_waiting {
@@ -1714,24 +1838,37 @@ impl App {
                 }
             });
         });
+        self.lan_problem(ui);
         lan_card(ui, |ui| {
-            ui.heading("What to sync");
             let mut what = info.what;
-            ui.checkbox(&mut what.mirrors, "Mirrors");
-            ui.checkbox(&mut what.settings, "Settings");
-            ui.checkbox(&mut what.history, "Stats and history");
-            ui.checkbox(&mut what.account, "GitHub sign-in").on_hover_text("The shared device has to allow this too.");
+            let mut auto = info.auto;
+            ui.heading("Keep the same on both");
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut what.mirrors, "Mirror list");
+                ui.checkbox(&mut what.settings, "Settings");
+                ui.checkbox(&mut what.history, "Stats and history");
+                ui.checkbox(&mut what.account, "GitHub sign-in").on_hover_text("The shared device has to allow this too.");
+            });
             if what != info.what {
                 lan::set_what(what).ok();
             }
-            ui.separator();
-            let mut auto = info.auto;
-            if ui.checkbox(&mut auto, "Keep syncing by itself while both are on").changed() {
-                lan::set_auto(auto).ok();
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut auto, "Automatically").changed() {
+                    lan::set_auto(auto).ok();
+                }
+                if ui.add_enabled(online && same && !self.lan_waiting, egui::Button::new("Copy changes now")).clicked() {
+                    self.lan_job(&ctx, || {
+                        lan::sync_now().ok(); // the outcome is shown next to the button
+                        Ok(())
+                    });
+                }
+                if online && same {
+                    ui.label(RichText::new(&info.last).weak());
+                }
+            });
         });
-        if same {
-            self.remote_mirrors(ui, &info.paired_name);
+        if online && same && !info.what.mirrors {
+            self.remote_mirrors(ui, name);
         }
     }
 
@@ -2249,16 +2386,30 @@ impl App {
             ui.separator();
             ui.add_space(4.0);
             if self.cache_size.is_none() {
-                self.cache_size = Some(sync::cache_size(&self.data_dir));
+                self.cache_size = Some(cache::sizes(&self.data_dir, &self.store).unwrap_or_default());
             }
-            ui.label(format!("Cache: {}", fmt_bytes(self.cache_size.unwrap_or(0))));
-            ui.label(RichText::new("Git-Mirror keeps a local copy of each source repository so a check only downloads what changed. Clearing it frees the space; every mirror downloads its code again on its next check.").small().weak());
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Clear cache"))
-                .on_disabled_hover_text("A check is running. Wait until it finishes or stop it first.")
-                .clicked()
-            {
-                self.confirm_clear_cache = true;
+            let size = self.cache_size.unwrap_or_default();
+            ui.strong(format!("Local copies: {}", fmt_bytes(size.all)));
+            ui.label(RichText::new("Git-Mirror keeps a copy of each source repository, so a check only downloads what changed. Deleting them frees space and loses nothing: a mirror downloads its code again on its next check.").small().weak());
+            ui.horizontal_wrapped(|ui| {
+                let parts = [
+                    (cache::Which::All, "Clear all", size.all, "Every local copy"),
+                    (cache::Which::Removed, "Clear removed mirrors", size.removed, "Copies that no mirror on your list uses, and leftovers of interrupted checks"),
+                    (cache::Which::Off, "Clear turned-off mirrors", size.off, "Copies that only mirrors that are off use"),
+                ];
+                for (which, label, bytes, tip) in parts {
+                    let button = egui::Button::new(format!("{label} ({})", fmt_bytes(bytes)));
+                    if ui.add_enabled(bytes > 0 && !self.cache_clearing, button).on_hover_text(tip).on_disabled_hover_text("Nothing to clear").clicked() {
+                        self.cache_message = None;
+                        self.confirm_clear_cache = Some(which);
+                    }
+                }
+                if self.cache_clearing {
+                    ui.spinner();
+                }
+            });
+            if let Some(m) = &self.cache_message {
+                ui.colored_label(AMBER, m);
             }
         });
     }
@@ -2406,21 +2557,28 @@ impl App {
             }
         }
 
-        if self.confirm_clear_cache {
-            egui::Window::new("Clear the cache?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label("This deletes Git-Mirror's local copies of your source repositories.");
-                ui.label("Nothing is lost: every mirror downloads its code again on its next check, which uses some data and time.");
+        if let Some(which) = self.confirm_clear_cache {
+            let (title, text) = match which {
+                cache::Which::All => ("Clear all local copies?", "Every mirror downloads its code again on its next check, which uses some data and time."),
+                cache::Which::Removed => ("Clear what removed mirrors left?", "These copies are not used any more."),
+                cache::Which::Off => ("Clear turned-off mirrors?", "If you turn one on again, it downloads its code again."),
+            };
+            egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(text);
+                ui.label("Nothing is deleted on GitHub, and files you chose to keep stay.");
                 ui.horizontal(|ui| {
-                    if ui.button("Clear cache").clicked() {
-                        self.confirm_clear_cache = false;
-                        self.notice = match sync::clear_cache(&self.data_dir) {
-                            Ok(freed) => format!("Cache cleared ({} freed).", fmt_bytes(freed)),
-                            Err(e) => format!("{e:#}"),
-                        };
-                        self.cache_size = None;
+                    if ui.button("Clear").clicked() {
+                        self.confirm_clear_cache = None;
+                        self.cache_clearing = true;
+                        let (dir, store, tx, ctx) = (self.data_dir.clone(), self.store.clone(), self.note_tx.clone(), ui.ctx().clone());
+                        std::thread::spawn(move || {
+                            let text = cache::clear(&dir, &store, which).map_or_else(|e| format!("{e:#}"), |done| done.message());
+                            tx.send(Note::CacheCleared(text)).ok();
+                            ctx.request_repaint();
+                        });
                     }
                     if ui.button("Cancel").clicked() {
-                        self.confirm_clear_cache = false;
+                        self.confirm_clear_cache = None;
                     }
                 });
             });
@@ -2488,6 +2646,37 @@ impl App {
             }
         }
 
+        if self.pending_where.is_some() {
+            // None: cancelled. Some(None): this device. Some(Some(id)): a connected one.
+            let mut choice: Option<Option<Option<String>>> = None;
+            egui::Window::new("Where should this check run?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.set_max_width(340.0);
+                ui.label("The device you pick does the downloading and uploading. Mirrors and Console show it live on both.");
+                ui.add_space(6.0);
+                let wide = egui::vec2(ui.available_width(), 32.0);
+                let here = egui::Button::new(format!("This device ({})", lan::device_name())).min_size(wide);
+                if ui.add_enabled(self.token_set(), here).on_disabled_hover_text("This device is not connected to GitHub").clicked() {
+                    choice = Some(Some(None));
+                }
+                for s in &self.linked {
+                    if ui.add(egui::Button::new(&s.name).min_size(wide)).clicked() {
+                        choice = Some(Some(Some(s.id.clone())));
+                    }
+                }
+                ui.add_space(4.0);
+                if ui.button("Cancel").clicked() {
+                    choice = Some(None);
+                }
+            });
+            if let Some(picked) = choice {
+                match (self.pending_where.take(), picked) {
+                    (Some(cmd), Some(None)) => self.check_here(cmd),
+                    (Some(cmd), Some(Some(id))) => self.check_there(id, cmd),
+                    _ => {}
+                }
+            }
+        }
+
         if self.pending_metered.is_some() {
             let mut choice = None;
             let mut limited = false;
@@ -2531,6 +2720,7 @@ impl App {
             }
         }
 
+        let running = self.current_anywhere().filter(|_| self.busy_anywhere());
         if let Some((dst, src, error)) = &mut self.edit_source {
             let mut save = None;
             egui::Window::new("Change the source").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -2549,7 +2739,7 @@ impl App {
                 });
             });
             if save == Some(true) {
-                if self.busy && self.current.as_deref() == Some(dst.as_str()) {
+                if running.as_deref() == Some(dst.as_str()) {
                     *error = "This mirror is being checked right now. Try again when it has finished.".into();
                 } else {
                     match self.store.set_source(dst, src) {
@@ -2900,8 +3090,19 @@ fn pick_open(dir: &Path) -> Option<PathBuf> {
 }
 
 impl eframe::App for App {
+    /// Called every few seconds and when the window closes.
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        #[cfg(windows)]
+        crate::window::save(&self.store, self.hwnd);
+    }
+
+    fn auto_save_interval(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.linked = live::linked();
 
         if selfquit::status().due {
             // The countdown ran out with no answer: close, without asking anything
@@ -2967,6 +3168,7 @@ impl eframe::App for App {
             Tab::Settings => self.settings_tab(ui),
         });
         self.dialogs(ctx);
+        self.asking_dialog(ctx);
 
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }

@@ -24,6 +24,7 @@ mod imp {
     static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
     static CMD: OnceLock<Mutex<CmdSender>> = OnceLock::new();
     static CTX: OnceLock<egui::Context> = OnceLock::new();
+    static STORE: OnceLock<crate::store::Store> = OnceLock::new();
 
     // The tray and its menu items belong to the main thread, which is also where their events arrive.
     thread_local! {
@@ -58,6 +59,9 @@ mod imp {
 
     /// Removes the tray icon (so no ghost icon stays behind) and quits.
     fn quit() -> ! {
+        if let (Some(h), Some(store)) = (hwnd(), STORE.get()) {
+            crate::window::save(store, h.0 as isize);
+        }
         TRAY.with(|t| t.borrow_mut().take());
         std::process::exit(0)
     }
@@ -66,8 +70,9 @@ mod imp {
         TRAY.with(|t| t.borrow_mut().take());
     }
 
-    pub fn init(hwnd_raw: Option<isize>, cmd_tx: CmdSender, ctx: egui::Context) {
+    pub fn init(hwnd_raw: Option<isize>, cmd_tx: CmdSender, ctx: egui::Context, store: crate::store::Store) {
         let Some(raw) = hwnd_raw else { return };
+        STORE.set(store).ok();
         HWND_RAW.store(raw, Ordering::SeqCst);
         CMD.set(Mutex::new(cmd_tx)).ok();
         CTX.set(ctx).ok();
@@ -139,7 +144,7 @@ pub fn hwnd_of(cc: &eframe::CreationContext<'_>) -> Option<isize> {
 }
 
 #[cfg(not(windows))]
-pub fn init(_: Option<isize>, _: CmdSender, _: egui::Context) {}
+pub fn init(_: Option<isize>, _: CmdSender, _: egui::Context, _: crate::store::Store) {}
 #[cfg(not(windows))]
 pub fn hide_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));

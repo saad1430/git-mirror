@@ -49,6 +49,10 @@ pub fn run_desktop() -> eframe::Result<()> {
             .with_icon(icon())
             .with_inner_size([1040.0, 680.0])
             .with_min_inner_size([900.0, 480.0]),
+        // Zoom, column widths and folded sections, next to the database
+        persistence_path: Some(data.join("window.ron")),
+        // On Windows the window itself is put back by window.rs, which gets monitors with different scaling right
+        persist_window: !cfg!(windows),
         ..Default::default()
     };
     let result = eframe::run_native(

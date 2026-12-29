@@ -1,11 +1,12 @@
 //! Two copies of Git-Mirror on the same network. A device that is **shared** is the server; one that is not is a
-//! client: it lists the shared devices around it and gets into one with that device's pairing code. The client
-//! keeps both mirror lists in step and can control the server. Both must run the same version: until they do,
-//! nothing is synced and both say which one to update.
+//! client: it lists the shared devices around it and is paired with one by typing the six digits shown there
+//! (see pair.rs). The client keeps both mirror lists in step and can control the server. Both must run the same
+//! version: until they do, nothing is synced and both say which one to update. While connected, both show the same
+//! console and mirror statuses, and a check can be started on either (see live.rs).
 //!
-//! The pairing code is an 80-bit random key. Each TCP connection carries one request and one answer,
-//! sealed with ChaCha20-Poly1305 under keys made from that code and a fresh value from both sides, so
-//! nothing can be read, changed or replayed. The GitHub token is never sent.
+//! Pairing gives each pair of devices a random 256-bit key. Each TCP connection carries one request and one answer,
+//! sealed with ChaCha20-Poly1305 under keys made from that key and a fresh value from both sides, so nothing can be
+//! read, changed or replayed.
 use crate::config::{parse_src, validate_dst, Mirror};
 use crate::store::{Scope, Store};
 use crate::sync::{self, Cmd, Engine, Event};
@@ -23,17 +24,16 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 47615;
-const MAGIC: &[u8; 4] = b"GM01";
-const FIND: &[u8] = b"GMFIND1";
-const HERE: &[u8] = b"GMHERE1";
-/// "Who is shared here?" needs no code. The answer is only a name and a version; getting in takes the code.
+const MAGIC: &[u8; 4] = b"GM02";
+/// "Who is shared here?" needs no pairing. The answer is only a name, an id and a version.
 const LIST: &[u8] = b"GMLIST1";
 const LISTED: &[u8] = b"GMITEM1";
 const MAX_FRAME: usize = 8 << 20;
 const LINK: &str = "gitmirror://pair?";
 /// Settings that belong to one device and are never copied.
 const OWN_SETTINGS: [&str; 4] = ["close_to_tray", "swipe_right", "swipe_left", "log_to_file"];
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/// What a shared device answers to one that it is not paired with (any more).
+const UNKNOWN: [u8; 16] = [0; 16];
 
 struct Lan {
     store: Store,
@@ -49,7 +49,9 @@ static NAME: Mutex<String> = Mutex::new(String::new());
 /// The device this one is connected to, as it last answered.
 static PEER: Mutex<Option<Peer>> = Mutex::new(None);
 static ONLINE: AtomicBool = AtomicBool::new(false);
-/// The devices that have used this one's code since it started.
+/// Why the connected device could not be reached the last time.
+static PROBLEM: Mutex<Option<String>> = Mutex::new(None);
+/// The paired devices that have been here since the start.
 static CLIENTS: Mutex<Vec<(Peer, Instant)>> = Mutex::new(Vec::new());
 static FOUND: Mutex<Vec<(Found, Instant)>> = Mutex::new(Vec::new());
 static SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -79,18 +81,27 @@ fn versions(mine: &str, theirs: Option<&str>) -> Versions {
 
 /// The other end of a connection, as it described itself.
 #[derive(Clone, PartialEq, Debug, Default)]
-struct Peer {
-    id: String,
-    name: String,
+pub(crate) struct Peer {
+    pub(crate) id: String,
+    pub(crate) name: String,
     version: Option<String>,
 }
 
+/// A device that is paired with this shared one.
+#[derive(Clone, Serialize, Deserialize)]
+struct Known {
+    id: String,
+    name: String,
+    version: Option<String>,
+    key: String,
+}
+
 impl Peer {
-    fn me() -> Value {
+    pub(crate) fn me() -> Value {
         json!({ "id": own_id(), "name": device_name(), "version": CURRENT })
     }
 
-    fn read(v: &Value) -> Self {
+    pub(crate) fn read(v: &Value) -> Self {
         let name = tidy(v["name"].as_str().unwrap_or(""));
         Self {
             id: tidy(v["id"].as_str().unwrap_or("")),
@@ -115,13 +126,14 @@ impl Peer {
     }
 
     fn info(&self, online: bool) -> Device {
-        Device { name: self.name.clone(), version: self.version.clone(), versions: self.versions(), advice: self.advice(), online }
+        Device { id: self.id.clone(), name: self.name.clone(), version: self.version.clone(), versions: self.versions(), advice: self.advice(), online }
     }
 }
 
 /// Another device, for the screens.
 #[derive(Serialize, Clone)]
 pub struct Device {
+    pub id: String,
     pub name: String,
     pub version: Option<String>,
     pub versions: Versions,
@@ -130,7 +142,14 @@ pub struct Device {
     pub online: bool,
 }
 
-/// A shared device on this network. It can be connected to with its code.
+/// A device that wants to be paired with this one, and the code to type there.
+#[derive(Serialize, Clone)]
+pub struct Asking {
+    pub name: String,
+    pub code: String,
+}
+
+/// A shared device on this network.
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Found {
     pub id: String,
@@ -169,12 +188,13 @@ impl Default for What {
 pub struct Info {
     pub what: What,
     pub give_account: bool,
-    /// Code and address in one, for copying or a QR code.
-    pub link: String,
-    /// The QR code of `link`, a row per string, '1' for a dark square.
+    /// The QR code that pairs without typing, a row per string, '1' for a dark square.
     pub qr: Vec<String>,
     pub sharing: bool,
-    pub code: String,
+    /// Set while another device waits for the code.
+    pub asking: Option<Asking>,
+    /// The shared device whose code has to be typed here now.
+    pub entering: Option<String>,
     pub address: Option<String>,
     /// This device's own name and version, as other devices see them.
     pub name: String,
@@ -184,7 +204,9 @@ pub struct Info {
     /// The shared device, once it has answered since the start; `paired_name` is known earlier.
     pub peer: Option<Device>,
     pub paired_name: String,
-    /// The devices that have connected to this one.
+    /// Why the shared device can't be reached right now.
+    pub problem: Option<String>,
+    /// The devices paired with this one, while it is shared.
     pub clients: Vec<Device>,
     pub auto: bool,
     pub last: String,
@@ -208,8 +230,21 @@ pub fn start(store: Store, engine: &'static Engine) {
     if LAN.set(Lan { store, engine }).is_err() {
         return;
     }
+    // 0.10.4 and older used one long code for everything. Those connections have to be made again.
+    if setting("lan_peer").contains('-') {
+        forget_peer().ok();
+        sync::log("Connecting devices is simpler now: open Devices and connect them again with a 6-digit code.".into());
+    }
+    if !setting("lan_key").is_empty() {
+        put("lan_key", "").ok();
+    }
+    // Left by 0.10.4 and older, where sharing only hid an earlier connection, which then came back later
+    if is_sharing() && !setting("lan_peer").is_empty() {
+        unpair().ok();
+    }
     std::thread::spawn(serve);
     std::thread::spawn(discovery);
+    crate::live::start();
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(30));
         if is_client() && setting("lan_auto") != "0" && !sync::is_busy() {
@@ -225,7 +260,7 @@ fn is_sharing() -> bool {
 }
 
 /// Connected to a shared device. A shared device is always the server, whatever it was connected to before.
-fn is_client() -> bool {
+pub(crate) fn is_client() -> bool {
     !is_sharing() && !setting("lan_peer").is_empty()
 }
 
@@ -261,7 +296,7 @@ pub fn device_name() -> String {
 }
 
 /// A random value that tells this device apart from others with the same name.
-fn own_id() -> String {
+pub(crate) fn own_id() -> String {
     static LOCK: Mutex<()> = Mutex::new(());
     let _one = LOCK.lock();
     let mut id = setting("lan_id");
@@ -275,28 +310,28 @@ fn own_id() -> String {
 pub fn info() -> Info {
     let sharing = is_sharing();
     let hosts: Vec<String> = if sharing { networks().iter().take(4).map(|ip| ip.to_string()).collect() } else { Vec::new() };
-    let link = match (sharing, hosts.is_empty()) {
-        (true, false) => format!("{LINK}code={}&host={}", setting("lan_key"), hosts.join(",")),
-        (true, true) => format!("{LINK}code={}", setting("lan_key")),
-        _ => String::new(),
+    let link = match sharing && !hosts.is_empty() {
+        true => format!("{LINK}code={}&host={}", crate::pair::ticket(), hosts.join(",")),
+        false => String::new(),
     };
     let paired = is_client();
     let peer = PEER.lock().ok().and_then(|p| p.clone()).filter(|_| paired);
-    let clients = CLIENTS.lock().map(|c| c.iter().map(|(p, seen)| p.info(seen.elapsed() < Duration::from_secs(90))).collect());
+    let clients = if sharing { known() } else { Vec::new() };
     Info {
         what: what(),
         give_account: setting("lan_give_account") == "1",
         qr: qr(&link),
-        link,
         sharing,
-        code: setting("lan_key"),
+        asking: crate::pair::asking().map(|(name, code)| Asking { name, code }),
+        entering: crate::pair::entering(),
         address: hosts.first().cloned(),
         name: device_name(),
         version: CURRENT,
         paired,
         peer: peer.map(|p| p.info(ONLINE.load(Ordering::SeqCst))),
         paired_name: Some(setting("lan_peer_name")).filter(|n| !n.is_empty()).unwrap_or_else(|| "the other device".into()),
-        clients: clients.unwrap_or_default(),
+        problem: PROBLEM.lock().ok().and_then(|p| p.clone()).filter(|_| paired),
+        clients: clients.iter().map(client_info).collect(),
         auto: setting("lan_auto") != "0",
         last: LAST.lock().map(|s| s.clone()).unwrap_or_default(),
         error: SERVE_ERROR.lock().ok().and_then(|e| e.clone()),
@@ -309,11 +344,52 @@ fn qr(text: &str) -> Vec<String> {
     dots.as_bytes().chunks(code.width()).map(|row| String::from_utf8_lossy(row).into_owned()).collect()
 }
 
-/// Takes a pairing link, or a bare code, apart into code and address.
-fn read_link(text: &str) -> (String, String) {
-    let Some(query) = text.trim().strip_prefix(LINK) else { return (text.trim().to_string(), String::new()) };
+/// Takes the text of a QR code apart into its secret and the addresses.
+pub(crate) fn read_link(text: &str) -> Option<(String, String)> {
+    let query = text.trim().strip_prefix(LINK)?;
     let part = |key: &str| query.split('&').find_map(|p| p.strip_prefix(key)).unwrap_or("").to_string();
-    (part("code="), part("host="))
+    Some((part("code="), part("host="))).filter(|(code, _)| !code.is_empty())
+}
+
+/// The devices that are paired with this one.
+fn known() -> Vec<Known> {
+    serde_json::from_str(&setting("lan_clients")).unwrap_or_default()
+}
+
+fn save_known(list: &[Known]) -> Result<()> {
+    put("lan_clients", &serde_json::to_string(list)?)
+}
+
+/// One change to the list at a time.
+static KNOWN: Mutex<()> = Mutex::new(());
+
+pub(crate) fn add_client(p: &Peer, key: &str) -> Result<()> {
+    let _one = KNOWN.lock();
+    let mut all = known();
+    all.retain(|k| k.id != p.id);
+    all.push(Known { id: p.id.clone(), name: p.name.clone(), version: p.version.clone(), key: key.into() });
+    save_known(&all)
+}
+
+/// Ends the pairing with a device: it can't connect again without a new code.
+pub fn remove_client(id: &str) -> Result<()> {
+    let _one = KNOWN.lock();
+    let mut all = known();
+    all.retain(|k| k.id != id);
+    save_known(&all)?;
+    if let Ok(mut c) = CLIENTS.lock() {
+        c.retain(|(p, _)| p.id != id);
+    }
+    crate::live::part_from(id);
+    Ok(())
+}
+
+fn client_info(k: &Known) -> Device {
+    let seen = CLIENTS.lock().ok().and_then(|c| c.iter().find(|(p, _)| p.id == k.id).cloned());
+    match seen {
+        Some((p, at)) => p.info(at.elapsed() < Duration::from_secs(15)),
+        None => Peer { id: k.id.clone(), name: k.name.clone(), version: k.version.clone() }.info(false),
+    }
 }
 
 fn what() -> What {
@@ -336,68 +412,74 @@ pub fn signed_out() -> Result<()> {
     set_give_account(false)
 }
 
-/// Turns sharing on or off. The first time, a pairing code is made.
+/// Turns sharing on or off. A shared device is not connected to another one, so that connection ends here: it must
+/// not come back by itself when sharing is turned off again. Paired devices stay paired.
 pub fn set_sharing(on: bool) -> Result<()> {
-    if on && setting("lan_key").is_empty() {
-        put("lan_key", &new_code()?)?;
+    if on && !setting("lan_peer").is_empty() {
+        unpair()?;
     }
+    crate::pair::reset();
+    crate::live::part_all();
     if let Ok(mut c) = CLIENTS.lock() {
         c.clear();
     }
     put("lan_share", if on { "1" } else { "0" })
 }
 
-/// A new code disconnects every device that knows the old one.
-pub fn reset_code() -> Result<()> {
-    if let Ok(mut c) = CLIENTS.lock() {
-        c.clear();
-    }
-    put("lan_key", &new_code()?)
-}
-
 pub fn set_auto(on: bool) -> Result<()> {
     put("lan_auto", if on { "1" } else { "0" })
 }
 
-/// Connects to a shared device with its code or pairing link. `address` may be empty: it is then found on the
-/// network. A device with another version is remembered too, so that syncing starts once both are up to date.
-pub fn pair(code: &str, address: &str) -> Result<()> {
+pub(crate) fn may_connect() -> Result<()> {
     if is_sharing() {
         bail!("This device is shared. Turn off \"Share this device\" to connect to another one.");
     }
-    let (code, from_link) = read_link(code);
-    let code = normalize(&code)?;
-    let given = if address.trim().is_empty() { from_link.as_str() } else { address.trim() };
-    // An address from a link may be out of date, or be of a network this device is not on: then search as usual
-    let usable = given.split(',').filter_map(|a| resolve(a.trim()).ok()).find(answers);
-    let addr = match usable {
-        Some(a) => a,
-        None => find(&code, true).context(
-            "No shared device with that code answered. Check that both are on the same network, that \"Share this device\" is on there, and that its firewall lets Git-Mirror through.",
-        )?,
-    };
-    let (peer, result) = request(&code, addr, "hello", json!({}))?;
-    result?;
-    let _one = SYNC_LOCK.lock().map_err(|_| anyhow!("sync is unavailable"))?;
-    put("lan_peer", &code)?;
-    put("lan_addr", &addr.to_string())?;
-    put("lan_settings_base", "")?;
-    put("lan_base", "[]")?; // a first sync joins both lists and removes nothing
-    if let Ok(mut last) = LAST.lock() {
-        last.clear();
-    }
-    met(peer)
+    Ok(())
 }
 
-pub fn unpair() -> Result<()> {
-    for key in ["lan_peer", "lan_addr", "lan_base", "lan_settings_base", "lan_peer_name"] {
-        put(key, "")?;
+/// Both devices agreed on a key: remembers the shared one, then syncs for the first time.
+pub(crate) fn paired_with(peer: Peer, addr: SocketAddr, key: &str) -> Result<()> {
+    {
+        let _one = SYNC_LOCK.lock().map_err(|_| anyhow!("sync is unavailable"))?;
+        put("lan_peer_id", &peer.id)?;
+        put("lan_addr", &addr.to_string())?;
+        put("lan_settings_base", "")?;
+        put("lan_base", "[]")?; // a first sync joins both lists and removes nothing
+        put("lan_peer", key)?;
+        if let Ok(mut last) = LAST.lock() {
+            last.clear();
+        }
+        met(peer)?;
     }
+    sync_now().ok(); // connected either way; how the sync went is shown on the Devices page
+    crate::live::hurry();
+    Ok(())
+}
+
+/// Disconnects at once, whether or not the other device can be reached. If it can, it is told.
+pub fn unpair() -> Result<()> {
+    let (key, addr) = (setting("lan_peer"), setting("lan_addr"));
+    if let Ok(addr) = addr.parse::<SocketAddr>() {
+        std::thread::spawn(move || request(&key, addr, "bye", json!({})).map(drop));
+    }
+    forget_peer()?;
     if let Ok(mut p) = PEER.lock() {
         *p = None;
     }
+    if let Ok(mut p) = PROBLEM.lock() {
+        *p = None;
+    }
+    ONLINE.store(false, Ordering::SeqCst);
+    crate::live::part_all();
     if let Ok(mut last) = LAST.lock() {
         last.clear();
+    }
+    Ok(())
+}
+
+fn forget_peer() -> Result<()> {
+    for key in ["lan_peer", "lan_addr", "lan_base", "lan_settings_base", "lan_peer_name", "lan_peer_id"] {
+        put(key, "")?;
     }
     Ok(())
 }
@@ -408,13 +490,21 @@ fn met(peer: Peer) -> Result<()> {
         put("lan_peer_name", &peer.name)?;
     }
     ONLINE.store(true, Ordering::SeqCst);
+    if let Ok(mut p) = PROBLEM.lock() {
+        *p = None;
+    }
     if let Ok(mut p) = PEER.lock() {
         *p = Some(peer);
     }
     Ok(())
 }
 
-fn answers(a: &SocketAddr) -> bool {
+/// The id of the shared device this one is paired with.
+pub(crate) fn peer_id() -> String {
+    setting("lan_peer_id")
+}
+
+pub(crate) fn answers(a: &SocketAddr) -> bool {
     TcpStream::connect_timeout(a, Duration::from_millis(1500)).is_ok()
 }
 
@@ -423,21 +513,24 @@ pub fn remote(method: &str, args: Value) -> Result<Value> {
     if !is_client() {
         bail!("Connect to a device first.");
     }
-    let code = setting("lan_peer");
+    let key = setting("lan_peer");
     let ask = |method: &str, args: Value| -> Result<Result<Value>> {
         let saved: Option<SocketAddr> = setting("lan_addr").parse().ok();
         let addr = match saved.filter(answers) {
             Some(a) => a,
             None => {
                 // Asking every address of the network is for people who are waiting, so rarely done from here
-                let a = find(&code, sweep_due(Duration::from_secs(600))).with_context(|| {
+                let a = find(&peer_id(), sweep_due(Duration::from_secs(600))).with_context(|| {
                     format!("{} was not found on this network. It has to be on, and shared.", info_name())
                 })?;
                 put("lan_addr", &a.to_string())?;
                 a
             }
         };
-        let (peer, result) = request(&code, addr, method, args)?;
+        let (peer, result) = request(&key, addr, method, args)?;
+        if setting("lan_peer") != key {
+            bail!("Disconnected.");
+        }
         met(peer)?;
         Ok(result)
     };
@@ -455,7 +548,12 @@ pub fn remote(method: &str, args: Value) -> Result<Value> {
     match run() {
         Ok(result) => result,
         Err(e) => {
-            ONLINE.store(false, Ordering::SeqCst);
+            if is_client() {
+                ONLINE.store(false, Ordering::SeqCst);
+                if let Ok(mut p) = PROBLEM.lock() {
+                    *p = Some(format!("{e:#}"));
+                }
+            }
             Err(e)
         }
     }
@@ -581,9 +679,39 @@ fn sync_mirrors() -> Result<()> {
         remote("apply", json!({ "expect": theirs, "items": merged }))?;
     }
     if merged != mine {
+        may_change(&mine, &merged)?;
         apply(store, &merged)?;
     }
     put("lan_base", &serde_json::to_string(&merged)?)
+}
+
+/// The mirror that is being checked can't be changed or removed under the check.
+fn may_change(now: &[Item], next: &[Item]) -> Result<()> {
+    match sync::current_mirror() {
+        Some(d) if lookup(now, &d) != lookup(next, &d) => bail!("{d} is being checked right now. Try again afterwards."),
+        _ => Ok(()),
+    }
+}
+
+/// The same on both devices when their mirror lists are.
+pub(crate) fn list_mark() -> String {
+    let list = lan().and_then(|l| items(&l.store)).and_then(|i| Ok(serde_json::to_vec(&i)?)).unwrap_or_default();
+    ring::digest::digest(&ring::digest::SHA256, &list).as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Brings the mirror lists together as soon as they differ, instead of at the next regular sync.
+pub(crate) fn follow_list(theirs: &str) {
+    static TRIED: Mutex<Option<Instant>> = Mutex::new(None);
+    if !what().mirrors || setting("lan_auto") == "0" || list_mark() == theirs {
+        return;
+    }
+    let Ok(_one) = SYNC_LOCK.try_lock() else { return };
+    let Ok(mut tried) = TRIED.lock() else { return };
+    if tried.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+        return;
+    }
+    sync_mirrors().ok(); // tried again in a moment; the regular sync reports what is wrong
+    *tried = Some(Instant::now());
 }
 
 // ---------- merging ----------
@@ -698,11 +826,7 @@ fn handle(method: &str, args: &Value) -> Result<Value> {
             if items(store)? != expect {
                 bail!("The list changed while syncing. It will be tried again.");
             }
-            if let Some(d) = sync::current_mirror() {
-                if lookup(&expect, &d) != lookup(&next, &d) {
-                    idle(&d)?;
-                }
-            }
+            may_change(&expect, &next)?;
             apply(store, &next)?;
             Ok(Value::Null)
         }
@@ -719,24 +843,28 @@ fn handle(method: &str, args: &Value) -> Result<Value> {
             Ok(json!({ "busy": sync::is_busy(), "current": sync::current_mirror(), "mirrors": mirrors }))
         }
         "check" => {
+            let me = device_name();
             if engine.token.lock().map(|t| t.is_empty()).unwrap_or(true) {
-                bail!("The other device is not connected to GitHub.");
+                bail!("{me} is not connected to GitHub.");
             }
             let settings = store.load_settings();
-            if (settings.skip_metered && crate::metered::is_metered()) || (settings.respect_battery_saver && crate::battery::is_saving()) {
-                bail!("The other device is holding checks back (metered connection or battery saver).");
+            if settings.skip_metered && crate::metered::is_metered() {
+                bail!("{me} is on a metered connection and holds checks back.");
+            }
+            if settings.respect_battery_saver && crate::battery::is_saving() {
+                bail!("{me} has battery saver on and holds checks back.");
             }
             let dst = args["dst"].as_str().map(String::from);
-            let scope = |code, releases, issues| Some(Scope { code, releases, issues });
-            let parts = match args["parts"].as_str() {
-                Some("code") => scope(true, false, false),
-                Some("releases") => scope(false, true, false),
-                _ => None,
-            };
-            let cmd = match (dst, parts) {
-                (d, Some(s)) => Cmd::CheckParts(d, s),
-                (Some(d), None) => Cmd::CheckOne(d),
-                (None, None) => Cmd::CheckNow,
+            let list = items(store)?;
+            if let Some(d) = dst.as_deref().filter(|d| lookup(&list, d).is_none()) {
+                bail!("{d} is not in the list on {me}.");
+            }
+            let part = |k: &str| args[k].as_bool().unwrap_or(true);
+            let scope = Scope { code: part("code"), releases: part("releases"), issues: part("issues") };
+            let cmd = match dst {
+                Some(d) if scope == Scope::ALL => Cmd::CheckOne(d),
+                None if scope == Scope::ALL => Cmd::CheckNow,
+                d => Cmd::CheckParts(d, scope),
             };
             engine.cmd_tx.send(cmd).map_err(|_| anyhow!("the engine has stopped"))?;
             Ok(Value::Null)
@@ -756,6 +884,14 @@ fn handle(method: &str, args: &Value) -> Result<Value> {
             sync::emit(Event::MirrorsChanged);
             Ok(Value::Null)
         }
+        _ => bail!("That can't be done from another device."),
+    }
+}
+
+/// What a shared device may ask of a connected one: only to start or stop a check.
+pub(crate) fn do_asked(method: &str, args: &Value) -> Result<()> {
+    match method {
+        "check" | "stop" => handle(method, args).map(drop),
         _ => bail!("That can't be done from another device."),
     }
 }
@@ -798,38 +934,65 @@ fn serve() {
         }
         OPEN.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
-            answer(stream, &setting("lan_key"), serve_client).ok();
+            answer(stream, key_of, serve_client).ok();
             OPEN.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
 
-/// Runs what a device that knows the code asked for, if it has the same version.
+/// The key that this device shares with a paired one.
+fn key_of(id: &str) -> Option<String> {
+    known().into_iter().find(|k| k.id == id).map(|k| k.key)
+}
+
+/// Runs what a paired device asked for, if it has the same version.
 fn serve_client(from: Peer, method: &str, args: &Value) -> Result<Value> {
-    let advice = from.advice();
+    let (advice, id) = (from.advice(), from.id.clone());
+    if method == "bye" {
+        return remove_client(&from.id).map(|()| Value::Null);
+    }
     if let Ok(mut all) = CLIENTS.lock() {
-        all.retain(|(p, _)| p.id != from.id); // versions too old to send an id share one line
+        all.retain(|(p, _)| p.id != from.id);
         all.insert(0, (from, Instant::now()));
         all.truncate(8);
     }
     match advice {
         Some(a) if method != "hello" => Err(anyhow!(a)),
+        _ if method == "live" => {
+            let packet: crate::live::Packet = serde_json::from_value(args.clone())?;
+            if packet.id() != id {
+                bail!("not the paired device");
+            }
+            crate::live::take(packet);
+            Ok(serde_json::to_value(crate::live::pack(&id))?)
+        }
         _ => handle(method, args),
     }
 }
 
-fn answer(mut s: TcpStream, code: &str, handle: impl Fn(Peer, &str, &Value) -> Result<Value>) -> Result<()> {
+fn answer(mut s: TcpStream, key_of: impl Fn(&str) -> Option<String>, handle: impl Fn(Peer, &str, &Value) -> Result<Value>) -> Result<()> {
     timeouts(&s)?;
-    let mut hello = [0u8; 20];
-    s.read_exact(&mut hello)?;
-    if &hello[..4] != MAGIC {
+    let mut magic = [0u8; 4];
+    s.read_exact(&mut magic)?;
+    if &magic == crate::pair::MAGIC {
+        return crate::pair::serve(s);
+    }
+    if &magic != MAGIC {
         bail!("not Git-Mirror");
     }
+    let mut hello = [0u8; 32]; // a fresh value, then who it is
+    s.read_exact(&mut hello)?;
+    let (client, id) = (&hello[..16], String::from_utf8_lossy(&hello[16..]).into_owned());
+    let Some(key) = key_of(&id) else {
+        s.write_all(&UNKNOWN)?;
+        return Ok(());
+    };
     let server = random()?;
     s.write_all(&server)?;
-    let (up, down) = keys(code, &hello[4..], &server)?;
-    let request: Value = serde_json::from_slice(&open(&up, read_frame(&mut s)?)?)?; // fails on a wrong code
-    let out = match handle(Peer::read(&request["from"]), request["method"].as_str().unwrap_or(""), &request["args"]) {
+    let (up, down) = keys(&key, client, &server)?;
+    let request: Value = serde_json::from_slice(&open(&up, read_frame(&mut s)?)?)?; // fails on a wrong key
+    let from = Peer { id, ..Peer::read(&request["from"]) }; // the id whose key it has, not the one it claims
+    let out = match handle(from, request["method"].as_str().unwrap_or(""), &request["args"]) {
         Ok(v) => json!({ "ok": true, "value": v, "from": Peer::me() }),
         Err(e) => json!({ "ok": false, "error": format!("{e:#}"), "from": Peer::me() }),
     };
@@ -855,8 +1018,6 @@ fn discovery() {
         }
         if &buf[..n] == LIST {
             socket.send_to(&[LISTED, Peer::me().to_string().as_bytes()].concat(), from).ok();
-        } else if buf[..n] == [FIND, &tag(&setting("lan_key"))].concat() {
-            socket.send_to(HERE, from).ok();
         }
     }
 }
@@ -918,8 +1079,7 @@ pub fn search() -> Vec<Found> {
     }
     let own = own_id();
     call_out(LIST, sweep_due(Duration::from_secs(20)), |answer, from| {
-        let peer = answer.strip_prefix(LISTED).and_then(|t| serde_json::from_slice::<Value>(t).ok()).map(|v| Peer::read(&v));
-        if let Some(p) = peer.filter(|p| !p.id.is_empty() && p.id != own) {
+        if let Some(p) = listed(answer).filter(|p| !p.id.is_empty() && p.id != own) {
             let found = Found { versions: p.versions(), id: p.id, name: p.name, version: p.version, address: from.ip().to_string() };
             if let Ok(mut all) = FOUND.lock() {
                 all.retain(|(f, _)| f.id != found.id);
@@ -934,11 +1094,15 @@ pub fn search() -> Vec<Found> {
     all.iter().map(|(f, _)| f.clone()).collect()
 }
 
-/// The shared device with this code.
-fn find(code: &str, sweep: bool) -> Option<SocketAddr> {
+fn listed(answer: &[u8]) -> Option<Peer> {
+    answer.strip_prefix(LISTED).and_then(|t| serde_json::from_slice::<Value>(t).ok()).map(|v| Peer::read(&v))
+}
+
+/// Where the shared device with this id is now.
+fn find(id: &str, sweep: bool) -> Option<SocketAddr> {
     let mut found = None;
-    call_out(&[FIND, &tag(code)].concat(), sweep, |answer, from| {
-        if answer == HERE {
+    call_out(LIST, sweep, |answer, from| {
+        if listed(answer).is_some_and(|p| p.id == id) {
             found = Some(SocketAddr::new(from.ip(), PORT));
         }
         found.is_some()
@@ -946,22 +1110,29 @@ fn find(code: &str, sweep: bool) -> Option<SocketAddr> {
     found
 }
 
-fn resolve(text: &str) -> Result<SocketAddr> {
+pub(crate) fn resolve(text: &str) -> Result<SocketAddr> {
     let full = if text.contains(':') { text.to_string() } else { format!("{text}:{PORT}") };
     full.to_socket_addrs()?.find(|a| is_local(a.ip())).ok_or_else(|| anyhow!("{text} is not an address on your network."))
 }
 
-/// Who answered, and what they said to the request. The outer error means that nobody with that code answered.
-fn request(code: &str, addr: SocketAddr, method: &str, args: Value) -> Result<(Peer, Result<Value>)> {
+/// Who answered, and what they said to the request. The outer error means that the paired device did not answer.
+fn request(key: &str, addr: SocketAddr, method: &str, args: Value) -> Result<(Peer, Result<Value>)> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).with_context(|| format!("Could not reach {addr}"))?;
     timeouts(&s)?;
     let client = random()?;
-    s.write_all(&[&MAGIC[..], &client].concat())?;
+    let id = own_id();
+    if id.len() != 16 {
+        bail!("this device has no id");
+    }
+    s.write_all(&[&MAGIC[..], &client, id.as_bytes()].concat())?;
     let mut server = [0u8; 16];
-    s.read_exact(&mut server)?;
-    let (up, down) = keys(code, &client, &server)?;
+    s.read_exact(&mut server).map_err(|_| anyhow!("Git-Mirror is running there, but that device is not shared."))?;
+    if server == UNKNOWN {
+        bail!("This device was removed there. Forget it here, then connect again.");
+    }
+    let (up, down) = keys(key, &client, &server)?;
     write_frame(&mut s, &seal(&up, serde_json::to_vec(&json!({ "method": method, "args": args, "from": Peer::me() }))?)?)?;
-    let reply = read_frame(&mut s).map_err(|_| anyhow!("The other device did not accept the code. Check it, and that it has not been changed there."))?;
+    let reply = read_frame(&mut s).map_err(|_| anyhow!("The other device did not accept this one. Forget it here, then connect again."))?;
     let out: Value = serde_json::from_slice(&open(&down, reply)?)?;
     let result = match out["ok"] == true {
         true => Ok(out["value"].clone()),
@@ -972,50 +1143,19 @@ fn request(code: &str, addr: SocketAddr, method: &str, args: Value) -> Result<(P
 
 // ---------- codes, keys and frames ----------
 
-fn random() -> Result<[u8; 16]> {
+pub(crate) fn random() -> Result<[u8; 16]> {
     let mut out = [0u8; 16];
     SystemRandom::new().fill(&mut out).map_err(|_| anyhow!("no random numbers available"))?;
     Ok(out)
-}
-
-fn new_code() -> Result<String> {
-    // 32 symbols divide 256 evenly, so every symbol is equally likely
-    Ok(group(random()?.iter().map(|b| ALPHABET[(b % 32) as usize] as char)))
-}
-
-fn group(chars: impl Iterator<Item = char>) -> String {
-    let all: Vec<char> = chars.collect();
-    all.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-")
-}
-
-fn normalize(code: &str) -> Result<String> {
-    let clean: Vec<char> = code
-        .to_ascii_uppercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| match c {
-            'O' => '0',
-            'I' | 'L' => '1',
-            c => c,
-        })
-        .collect();
-    if clean.len() != 16 || !clean.iter().all(|c| ALPHABET.contains(&(*c as u8))) {
-        bail!("The pairing code is 16 letters and numbers.");
-    }
-    Ok(group(clean.into_iter()))
 }
 
 fn mac(code: &str, parts: &[&[u8]]) -> hmac::Tag {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, code.as_bytes()), &parts.concat())
 }
 
-fn tag(code: &str) -> Vec<u8> {
-    mac(code, &[b"find"]).as_ref()[..8].to_vec()
-}
-
-fn keys(code: &str, client: &[u8], server: &[u8]) -> Result<(aead::LessSafeKey, aead::LessSafeKey)> {
+pub(crate) fn keys(code: &str, client: &[u8], server: &[u8]) -> Result<(aead::LessSafeKey, aead::LessSafeKey)> {
     if code.is_empty() {
-        bail!("no pairing code");
+        bail!("no key");
     }
     let key = |way: &[u8]| {
         aead::UnboundKey::new(&aead::CHACHA20_POLY1305, mac(code, &[way, client, server]).as_ref())
@@ -1030,24 +1170,24 @@ fn nonce() -> aead::Nonce {
     aead::Nonce::assume_unique_for_key([0; 12])
 }
 
-fn seal(key: &aead::LessSafeKey, mut data: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn seal(key: &aead::LessSafeKey, mut data: Vec<u8>) -> Result<Vec<u8>> {
     key.seal_in_place_append_tag(nonce(), aead::Aad::empty(), &mut data).map_err(|_| anyhow!("could not encrypt"))?;
     Ok(data)
 }
 
-fn open(key: &aead::LessSafeKey, mut data: Vec<u8>) -> Result<Vec<u8>> {
-    let len = key.open_in_place(nonce(), aead::Aad::empty(), &mut data).map_err(|_| anyhow!("The pairing code does not match."))?.len();
+pub(crate) fn open(key: &aead::LessSafeKey, mut data: Vec<u8>) -> Result<Vec<u8>> {
+    let len = key.open_in_place(nonce(), aead::Aad::empty(), &mut data).map_err(|_| anyhow!("The key does not match."))?.len();
     data.truncate(len);
     Ok(data)
 }
 
-fn timeouts(s: &TcpStream) -> Result<()> {
+pub(crate) fn timeouts(s: &TcpStream) -> Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     s.set_write_timeout(Some(Duration::from_secs(10)))?;
     Ok(())
 }
 
-fn write_frame(s: &mut TcpStream, data: &[u8]) -> Result<()> {
+pub(crate) fn write_frame(s: &mut TcpStream, data: &[u8]) -> Result<()> {
     if data.len() > MAX_FRAME {
         bail!("too much data");
     }
@@ -1056,10 +1196,14 @@ fn write_frame(s: &mut TcpStream, data: &[u8]) -> Result<()> {
 }
 
 fn read_frame(s: &mut TcpStream) -> Result<Vec<u8>> {
+    read_frame_of(s, MAX_FRAME)
+}
+
+pub(crate) fn read_frame_of(s: &mut TcpStream, most: usize) -> Result<Vec<u8>> {
     let mut len = [0u8; 4];
     s.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
+    if len > most {
         bail!("too much data");
     }
     let mut data = vec![0; len];
@@ -1124,9 +1268,9 @@ mod tests {
     }
 
     #[test]
-    fn a_link_carries_code_and_address() {
-        assert_eq!(read_link("gitmirror://pair?code=AB&host=10.0.0.2"), ("AB".to_string(), "10.0.0.2".to_string()));
-        assert_eq!(read_link(" AB-CD "), ("AB-CD".to_string(), String::new()));
+    fn a_link_carries_secret_and_address() {
+        assert_eq!(read_link("gitmirror://pair?code=AB&host=10.0.0.2"), Some(("AB".to_string(), "10.0.0.2".to_string())));
+        assert_eq!(read_link("https://example.com"), None);
         let dots = qr("gitmirror://pair?code=AB");
         assert_eq!(dots.len(), dots[0].len());
     }
@@ -1165,19 +1309,27 @@ mod tests {
     }
 
     #[test]
-    fn only_the_right_code_gets_an_answer() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let code = new_code().unwrap();
-        assert_eq!(normalize(&code.to_lowercase()).unwrap(), code);
-        let right = code.clone();
-        std::thread::spawn(move || {
-            for s in listener.incoming().flatten() {
-                answer(s, &right, |_, m, _| Ok(json!(m))).ok();
+    fn only_the_right_key_gets_an_answer() {
+        let ends = |stored: Option<&'static str>, used: &str| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let s = l.accept().unwrap().0;
+            let t = std::thread::spawn(move || answer(s, |id| stored.filter(|_| id == "0123456789abcdef").map(String::from), |p, m, _| Ok(json!([p.id, m]))));
+            c.write_all(&[&MAGIC[..], &[7; 16], b"0123456789abcdef"].concat()).unwrap();
+            let mut server = [0u8; 16];
+            c.read_exact(&mut server).unwrap();
+            if server == UNKNOWN {
+                return Err("unknown");
             }
-        });
-        let (peer, said) = request(&code, addr, "hello", json!({})).unwrap();
-        assert_eq!((said.unwrap(), peer.versions()), (json!("hello"), Versions::Same));
-        assert!(request(&new_code().unwrap(), addr, "hello", json!({})).is_err());
+            let (up, down) = keys(used, &[7; 16], &server).unwrap();
+            let ask = json!({ "method": "hello", "from": { "id": "someone else" } });
+            write_frame(&mut c, &seal(&up, serde_json::to_vec(&ask).unwrap()).unwrap()).unwrap();
+            let reply = read_frame(&mut c).map_err(|_| "refused")?;
+            t.join().unwrap().unwrap();
+            Ok(serde_json::from_slice::<Value>(&open(&down, reply).unwrap()).unwrap()["value"].clone())
+        };
+        assert_eq!(ends(Some("right"), "right"), Ok(json!(["0123456789abcdef", "hello"]))); // not who it says it is
+        assert_eq!(ends(Some("right"), "wrong"), Err("refused"));
+        assert_eq!(ends(None, "right"), Err("unknown"));
     }
 }

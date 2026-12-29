@@ -154,7 +154,7 @@ public class MirrorService extends Service {
                 new NotificationChannel(CHANNEL_ID, "Mirroring", NotificationManager.IMPORTANCE_LOW));
 
         manager.createNotificationChannel(
-                new NotificationChannel(FAILURE_CHANNEL_ID, "Failed mirrors", NotificationManager.IMPORTANCE_DEFAULT));
+                new NotificationChannel(FAILURE_CHANNEL_ID, "Failures and connection requests", NotificationManager.IMPORTANCE_DEFAULT));
 
         manager.createNotificationChannel(
                 new NotificationChannel(UPDATE_CHANNEL_ID, "App updates", NotificationManager.IMPORTANCE_DEFAULT));

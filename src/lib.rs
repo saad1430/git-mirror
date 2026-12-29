@@ -9,7 +9,9 @@ pub mod config;
 pub mod controller;
 pub mod errors;
 pub mod lan;
+pub mod live;
 pub mod metered;
+pub mod pair;
 #[cfg(not(target_os = "android"))]
 pub mod notify;
 pub mod platform;
@@ -20,8 +22,11 @@ pub mod timefmt;
 #[cfg(not(target_os = "android"))]
 pub mod tray;
 pub mod update;
+#[cfg(windows)]
+mod window;
 #[macro_use]
 pub mod sync;
+pub mod cache;
 pub mod gitops;
 pub mod issues;
 
