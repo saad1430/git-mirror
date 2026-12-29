@@ -33,11 +33,7 @@ jobs:
           - { os: windows-latest, name: windows-x64 }
           # Oldest Ubuntu still offered, so the program runs on as many Linux systems as possible
           - { os: ubuntu-22.04, name: linux-x64 }
-          # Apple Silicon Macs
-          - { os: macos-latest, name: macos-arm64 }
-          # Intel Macs (GitHub renames these runners now and then: check their list if this one disappears)
-          - { os: macos-15-intel, name: macos-x64 }
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Work out the version and check the tag
@@ -87,6 +83,31 @@ jobs:
             dist/*.tar.gz
             dist/*.dmg
           if-no-files-found: error
+
+  # GitHub has few macOS runners, and gives up on a job that found none within 15 minutes. So the two Mac builds
+  # run one after the other instead of competing for them. Both use the steps of the build job above.
+  build-macos-x64:
+    name: Build and test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # Intel Macs (GitHub renames these runners now and then: check their list if this one disappears)
+          - { os: macos-15-intel, name: macos-x64 }
+    steps: *build-steps
+
+  build-macos-arm64:
+    name: Build and test (${{ matrix.name }})
+    needs: build-macos-x64
+    # Also when the Intel build failed or got no runner; not when the whole run was cancelled
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          # Apple Silicon Macs
+          - { os: macos-latest, name: macos-arm64 }
+    steps: *build-steps
 
   # ------------------------------------------------------------------ android
   android:
@@ -187,7 +208,7 @@ jobs:
   # ------------------------------------------------------------------ release
   release:
     name: Publish release
-    needs: [build, android]
+    needs: [build, build-macos-x64, build-macos-arm64, android]
     # Stable tags publish a release. Pushes to test or dev publish the next rc.
     if: startsWith(github.ref, 'refs/tags/v') || github.ref_name == 'test' || github.ref_name == 'dev'
     runs-on: ubuntu-latest
