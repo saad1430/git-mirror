@@ -139,6 +139,11 @@ final class StorageSetup {
             activity.message("Git Mirror already keeps its files there.");
             return;
         }
+        // Copying a folder into itself would never end. (The other way round, moving to a parent folder, is fine.)
+        if (!StorageLocation.holdsData(target) && StorageLocation.isInside(target, StorageLocation.active(activity))) {
+            activity.message("That folder is inside the one Git Mirror uses now. Pick a folder outside it.");
+            return;
+        }
         String where = path.isEmpty() ? "the app's own storage" : path;
         String what = StorageLocation.holdsData(target)
                 ? "That folder already holds Git Mirror data, so it is used as it is and your current data stays where it is."
@@ -168,18 +173,15 @@ final class StorageSetup {
                 } catch (Native.Failure ignored) {
                 }
                 StorageLocation.prepare(target);
-                if (!StorageLocation.holdsData(target)) {
-                    File[] children = from.listFiles();
-                    if (children != null) {
-                        for (File child : children) {
-                            if (!child.getName().equals("token")) { // the sign-in stays in the private folder
-                                StorageLocation.copyTree(child, new File(target, child.getName()));
-                            }
-                        }
-                    }
+                boolean copy = !StorageLocation.holdsData(target);
+                if (copy) {
+                    StorageLocation.copyData(from, target);
+                }
+                // The new folder is in use from here on; only then is the old copy removed
+                StorageLocation.save(activity, path);
+                if (copy) {
                     StorageLocation.deleteContents(from, "token", "backup");
                 }
-                StorageLocation.save(activity, path);
             } catch (IOException | RuntimeException e) {
                 error = String.valueOf(e.getMessage());
             }

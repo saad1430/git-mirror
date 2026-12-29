@@ -606,12 +606,14 @@ struct ProgressReader<R> {
     last: i64,
     /// "Uploading release v1 to me/repo: app.apk"
     what: String,
+    stopped: fn() -> bool,
 }
 
 impl<R: Read> Read for ProgressReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped by user"));
+        if (self.stopped)() {
+            // Not `Interrupted`: whoever copies from this reader takes that as "try again" and would never stop
+            return Err(io::Error::other("stopped by user"));
         }
         let n = self.inner.read(buf)?;
         self.sent += n as u64;
@@ -654,7 +656,7 @@ fn upload(ctx: &Ctx, tag: &str, rel_id: u64, upload_url: &str, a: &Asset, path: 
         .set("Content-Type", a.content_type.as_deref().unwrap_or("application/octet-stream"))
         .set("Content-Length", &len.to_string())
         .timeout(Duration::from_secs(900))
-        .send(ProgressReader { inner: file, sent: 0, total: len, last: -1, what: what.clone() })?; // streamed from disk, not loaded into RAM
+        .send(ProgressReader { inner: file, sent: 0, total: len, last: -1, what: what.clone(), stopped: cancelled })?; // streamed from disk, not loaded into RAM
     emit(Event::ProgressClear);
     Ok(())
 }
@@ -1493,6 +1495,14 @@ mod tests {
         assert!(!replaced_upstream(None, &a));
         // no hash and no timestamp: the fingerprint is the plain size, as before
         assert_eq!(fingerprint(&asset("x", 7, None, None)), 7);
+    }
+
+    #[test]
+    fn stopping_an_upload_ends_the_copy() {
+        let mut r = ProgressReader { inner: &b"data"[..], sent: 0, total: 4, last: -1, what: String::new(), stopped: || true };
+        let e = r.read(&mut [0u8; 4]).unwrap_err();
+        assert_ne!(e.kind(), io::ErrorKind::Interrupted, "io::copy retries Interrupted forever");
+        assert!(io::copy(&mut r, &mut io::sink()).is_err());
     }
 
     #[test]

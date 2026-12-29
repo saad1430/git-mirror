@@ -34,6 +34,8 @@ final class StorageLocation {
     private static final String KEY_SETUP_DONE = "setup_done";
     private static final String KEY_NOTICE = "notice";
 
+    private static final String DATABASE = "git-mirror.db";
+
     static final String[] SUBFOLDERS = {"downloads", "logs", "cache", "state", "stats", "backup"};
 
     /** The folder the engine was started with in this process. */
@@ -207,6 +209,55 @@ final class StorageLocation {
     /** True when the folder already holds Git Mirror data (a database), for example after a reinstall. */
     static boolean holdsData(File dir) {
         return new File(dir, "state/git-mirror.db").exists() || new File(dir, "git-mirror.db").exists();
+    }
+
+    /** True when `dir` lies somewhere inside `parent`. */
+    static boolean isInside(File dir, File parent) {
+        try {
+            File inner = dir.getCanonicalFile();
+            File outer = parent.getCanonicalFile();
+            return !inner.equals(outer) && inner.toPath().startsWith(outer.toPath());
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Copies the data of one storage folder to another, except the sign-in token, which stays in the private folder.
+     * The database goes last and only gets its name once it is complete: a copy that was cut off is therefore never
+     * taken for usable data by {@link #holdsData}, and moving again starts over.
+     */
+    static void copyData(File from, File to) throws IOException {
+        File[] children = from.listFiles();
+        if (children == null) {
+            throw new IOException("could not read " + from);
+        }
+        for (File child : children) {
+            if (!child.getName().equals("token") && !child.getName().equals("state") && !child.getName().equals(DATABASE)) {
+                copyTree(child, new File(to, child.getName()));
+            }
+        }
+        File[] state = new File(from, "state").listFiles();
+        if (state != null) {
+            for (File child : state) {
+                if (!child.getName().equals(DATABASE)) {
+                    copyTree(child, new File(to, "state/" + child.getName()));
+                }
+            }
+        }
+        copyDatabase(new File(from, DATABASE), new File(to, DATABASE));
+        copyDatabase(new File(from, "state/" + DATABASE), new File(to, "state/" + DATABASE));
+    }
+
+    private static void copyDatabase(File from, File to) throws IOException {
+        if (!from.isFile()) {
+            return;
+        }
+        File part = new File(to.getPath() + ".part");
+        copyTree(from, part);
+        if (!part.renameTo(to)) {
+            throw new IOException("could not save " + to);
+        }
     }
 
     static void copyTree(File from, File to) throws IOException {

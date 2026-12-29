@@ -102,7 +102,7 @@ fn rid_in(segment: &str) -> Option<String> {
 ///
 /// None means "not a Radicle link".
 fn parse_radicle(s: &str) -> Result<Option<Source>> {
-    if s.len() >= 4 && s[..4].eq_ignore_ascii_case("rad:") {
+    if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("rad:")) {
         bail!(
             "a Radicle repository is fetched from a seed node, so a bare rad: id is not enough. Paste its link from radicle.network, or https://<seed node>/<id>.git: {s}"
         );
@@ -274,6 +274,15 @@ mod tests {
         assert_eq!(parse_src("https://github.com/a/b").unwrap(), github("a/b"));
         assert!(parse_src("justaname").is_err());
         assert!(parse_src("a/b/c").is_err());
+    }
+
+    #[test]
+    fn text_in_any_script_is_read_without_a_crash() {
+        // Byte 4 falls inside a character in the first two
+        for s in ["ab\u{20AC}/repo", "a\u{436}\u{443}\u{43A}/repo", "\u{20AC}", "rad"] {
+            let _ = parse_src(s);
+        }
+        assert!(parse_src("RAD:abc").unwrap_err().to_string().contains("seed node"));
     }
 
     const RID: &str = "z2K8fticzSEZb5PF9YDFk2GHY3V3b";
