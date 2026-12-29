@@ -164,7 +164,6 @@ pub struct App {
     update_checking: bool,
     /// The result of the last check, in words ("Checked at 14:05", or what went wrong).
     update_status: Option<String>,
-    update_last: Option<Instant>,
     /// The version whose banner was closed with "Later".
     update_dismissed: Option<String>,
     /// Some while an update is being downloaded and installed: bytes so far and the total.
@@ -269,7 +268,6 @@ impl App {
             update: None,
             update_checking: false,
             update_status: None,
-            update_last: None,
             update_dismissed: None,
             update_progress: None,
             restart_for_update: false,
@@ -288,6 +286,7 @@ impl App {
         tray::init(tray::hwnd_of(cc), app.cmd_tx.clone(), cc.egui_ctx.clone());
         crate::single::attach(cc.egui_ctx.clone());
         watch_self_quit(cc.egui_ctx.clone());
+        watch_updates(app.store.clone(), app.note_tx.clone(), cc.egui_ctx.clone());
         lan::start(app.store.clone(), engine);
         metered::watch();
         Ok(app)
@@ -381,7 +380,15 @@ impl App {
                     self.status.insert(dst, text);
                 }
                 Event::NextCheck(t) => self.next_check = t,
-                Event::MirrorsChanged => self.reload(),
+                Event::MirrorsChanged => {
+                    self.reload();
+                    self.settings = self.store.load_settings();
+                }
+                Event::TokenReceived(t) => {
+                    self.gh_ok = None;
+                    self.token_msg = None;
+                    self.spawn_token_check(t);
+                }
                 Event::Failed(..) => {} // the engine shows the system notification itself
             }
         }
@@ -489,19 +496,15 @@ impl App {
                 }
             }
         }
-        let due = self.update_last.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600));
-        if self.settings.update_check && due && !self.update_checking {
-            self.start_update_check(false);
-        }
     }
 
-    /// Looks for a newer Git-Mirror in the background. Runs on start, once a day, and from "Check for updates".
+    /// Looks for a newer Git-Mirror in the background, for "Check for updates". The automatic checks are
+    /// in `watch_updates`.
     fn start_update_check(&mut self, manual: bool) {
         if self.update_checking {
             return;
         }
         self.update_checking = true;
-        self.update_last = Some(Instant::now());
         let (tx, include_pre) = (self.note_tx.clone(), self.settings.update_prerelease);
         std::thread::spawn(move || {
             let result = update::check(include_pre).map_err(|e| format!("{e:#}"));
@@ -1471,18 +1474,23 @@ impl App {
                 }
             }
             if info.sharing {
+                draw_qr(ui, &info.qr);
+                ui.label(RichText::new("Scan this with the phone, or copy the link to the other device.").weak());
                 ui.horizontal(|ui| {
-                    ui.label("Pairing code:");
-                    ui.monospace(&info.code);
-                    if ui.button("Copy").clicked() {
+                    if ui.button("Copy link").clicked() {
+                        ui.ctx().copy_text(info.link.clone());
+                    }
+                    if ui.button("Copy code").clicked() {
                         ui.ctx().copy_text(info.code.clone());
                     }
                     if ui.button("New code").on_hover_text("Disconnects devices that use the old one").clicked() {
                         lan::reset_code().ok();
                     }
                 });
-                if let Some(a) = &info.address {
-                    ui.label(format!("Address: {a} (port {})", lan::PORT));
+                ui.monospace(&info.code);
+                let mut give = info.give_account;
+                if ui.checkbox(&mut give, "Allow the GitHub sign-in to be copied to or from a connected device").changed() {
+                    lan::set_give_account(give).ok();
                 }
                 if let Some(e) = &info.error {
                     ui.colored_label(AMBER, e);
@@ -1491,7 +1499,7 @@ impl App {
             ui.separator();
             ui.heading("Connect to another device");
             if !info.paired {
-                ui.add(egui::TextEdit::singleline(&mut self.lan_code).hint_text("Pairing code shown on the other device"));
+                ui.add(egui::TextEdit::singleline(&mut self.lan_code).hint_text("Paste the pairing link or code"));
                 ui.add(egui::TextEdit::singleline(&mut self.lan_address).hint_text("Address (only if it is not found)"));
                 if ui.add_enabled(!self.lan_waiting, egui::Button::new("Connect and sync")).clicked() {
                     let (code, address) = (self.lan_code.clone(), self.lan_address.clone());
@@ -1501,7 +1509,7 @@ impl App {
             } else {
                 ui.horizontal_wrapped(|ui| {
                     let mut auto = info.auto;
-                    if ui.checkbox(&mut auto, "Sync mirror lists automatically").changed() {
+                    if ui.checkbox(&mut auto, "Sync automatically").changed() {
                         lan::set_auto(auto).ok();
                     }
                     if ui.button("Sync now").clicked() {
@@ -1514,6 +1522,17 @@ impl App {
                         self.lan_message.clear();
                     }
                 });
+                let mut what = info.what;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Sync:");
+                    ui.checkbox(&mut what.mirrors, "Mirrors");
+                    ui.checkbox(&mut what.settings, "Settings");
+                    ui.checkbox(&mut what.history, "Stats and history");
+                    ui.checkbox(&mut what.account, "GitHub sign-in");
+                });
+                if what != info.what {
+                    lan::set_what(what).ok();
+                }
                 ui.label(RichText::new(&info.last).weak());
                 if self.lan_polled.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
                     self.lan_job(&ctx, || Ok(String::new()));
@@ -1925,9 +1944,13 @@ impl App {
             ui.heading("Updates");
             ui.label(format!("This is version {}.", update::CURRENT));
             let mut changed = ui
-                .checkbox(&mut self.settings.update_check, "Check for a new Git-Mirror on start and once a day")
+                .checkbox(&mut self.settings.update_check, "Check for a new Git-Mirror on start and while running")
                 .on_hover_text("Asks GitHub for the latest release. Nothing is downloaded or installed until you press Update.")
                 .changed();
+            ui.horizontal(|ui| {
+                ui.label("Check every");
+                ui.add(egui::DragValue::new(&mut self.settings.update_hours).range(1..=720).suffix(" h"));
+            });
             let pre_changed = ui
                 .checkbox(&mut self.settings.update_prerelease, "Include pre-releases (release candidates such as 0.7.0-rc1)")
                 .on_hover_text("Earlier access to new features, but they may still have bugs.")
@@ -2393,6 +2416,21 @@ impl App {
     }
 }
 
+/// Black squares on white, with the margin scanners need, in either theme.
+fn draw_qr(ui: &mut egui::Ui, rows: &[String]) {
+    let dot = 4.0;
+    let side = (rows.len() as f32 + 8.0) * dot;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, egui::Color32::WHITE);
+    for (y, row) in rows.iter().enumerate() {
+        for (x, _) in row.bytes().enumerate().filter(|(_, b)| *b == b'1') {
+            let at = rect.min + egui::vec2((x as f32 + 4.0) * dot, (y as f32 + 4.0) * dot);
+            p.rect_filled(egui::Rect::from_min_size(at, egui::vec2(dot, dot)), 0.0, egui::Color32::BLACK);
+        }
+    }
+}
+
 /// What to check. `issues` says whether there are issues and pull requests to copy.
 fn check_menu(ui: &mut egui::Ui, issues: bool) -> Option<Scope> {
     let mut picked = None;
@@ -2493,6 +2531,27 @@ fn action_icon(ui: &mut egui::Ui, icon: Icon, tip: &str, enabled: bool) -> egui:
         }
     }
     resp.on_hover_text(tip).on_disabled_hover_text(tip)
+}
+
+/// Automatic update checks. They run off the window, which may not be drawn while hidden in the tray, and a
+/// system notification announces each new version once.
+fn watch_updates(store: Store, tx: Sender<Note>, ctx: egui::Context) {
+    let hours = store.clone();
+    update::watch(move || hours.load_settings().update_hours, move || {
+        let settings = store.load_settings();
+        if !settings.update_check {
+            return;
+        }
+        let result = update::check(settings.update_prerelease).map_err(|e| format!("{e:#}"));
+        if let Ok(Some(r)) = &result {
+            if store.get("update_notified").as_deref() != Some(r.version.as_str()) {
+                crate::notify::show(format!("Git-Mirror {} is available", r.version), "Open Git-Mirror to update.".into());
+                store.set("update_notified", &r.version).ok();
+            }
+        }
+        tx.send(Note::Update { result, manual: false }).ok();
+        ctx.request_repaint();
+    });
 }
 
 /// Wakes the window when "quit after the next check" runs out, so it can close itself. A window hidden in the tray

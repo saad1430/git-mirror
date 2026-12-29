@@ -76,6 +76,13 @@ public class MainActivity extends AppCompatActivity {
     private ActivityPage activityPage;
     private StatsPage statsPage;
     private SettingsPage settingsPage;
+    private DevicesPage devicesPage;
+    final androidx.activity.result.ActivityResultLauncher<com.journeyapps.barcodescanner.ScanOptions> scanner =
+            registerForActivityResult(new com.journeyapps.barcodescanner.ScanContract(), result -> {
+                if (result.getContents() != null) {
+                    devicesPage.scanned(result.getContents());
+                }
+            });
     StorageSetup storageSetup;
     private int page = R.id.nav_mirrors;
 
@@ -149,6 +156,7 @@ public class MainActivity extends AppCompatActivity {
         activityPage = new ActivityPage(this, findViewById(R.id.page_activity));
         statsPage = new StatsPage(this, findViewById(R.id.page_stats));
         settingsPage = new SettingsPage(this, findViewById(R.id.page_settings));
+        devicesPage = new DevicesPage(this, findViewById(R.id.page_devices));
 
         toolbar.inflateMenu(R.menu.main);
         toolbar.setOnMenuItemClickListener(this::onMenuItem);
@@ -168,6 +176,8 @@ public class MainActivity extends AppCompatActivity {
         rail.setOnItemSelectedListener(navListener);
         limitWidth(statsPage.root, 640);
         limitWidth(settingsPage.root, 640);
+        limitWidth(devicesPage.root, 640);
+        applyDevicesTab();
         applyLayoutMode();
         showPage(page);
         if (lastState != null) {
@@ -272,6 +282,9 @@ public class MainActivity extends AppCompatActivity {
     protected void onDestroy() {
         destroyed = true;
         io.shutdown();
+        if (devicesPage != null) {
+            devicesPage.close();
+        }
         super.onDestroy();
     }
 
@@ -440,6 +453,7 @@ public class MainActivity extends AppCompatActivity {
         activityPage.root.setVisibility(id == R.id.nav_activity ? View.VISIBLE : View.GONE);
         statsPage.root.setVisibility(id == R.id.nav_stats ? View.VISIBLE : View.GONE);
         settingsPage.root.setVisibility(id == R.id.nav_settings ? View.VISIBLE : View.GONE);
+        devicesPage.root.setVisibility(id == R.id.nav_devices ? View.VISIBLE : View.GONE);
         syncNav(id);
         if (id == R.id.nav_mirrors) {
             fab.show();
@@ -452,6 +466,8 @@ public class MainActivity extends AppCompatActivity {
             statsPage.load();
         } else if (id == R.id.nav_settings) {
             settingsPage.load();
+        } else if (id == R.id.nav_devices) {
+            devicesPage.load();
         }
         updateMenu();
     }
@@ -520,8 +536,21 @@ public class MainActivity extends AppCompatActivity {
         updateMenu();
     }
 
+    boolean devicesInTab() {
+        return getSharedPreferences("ui", MODE_PRIVATE).getBoolean("devices_tab", true);
+    }
+
+    /** "Devices" is a tab or an entry of the menu, as chosen in Settings. */
+    void applyDevicesTab() {
+        boolean tab = devicesInTab();
+        nav.getMenu().findItem(R.id.nav_devices).setVisible(tab);
+        rail.getMenu().findItem(R.id.nav_devices).setVisible(tab);
+        updateMenu();
+    }
+
     private void updateMenu() {
         Menu menu = toolbar.getMenu();
+        menu.findItem(R.id.action_devices).setVisible(!devicesInTab() && !(page == R.id.nav_mirrors && mirrorsPage.isSelecting()));
         boolean busy = state != null && state.optBoolean("busy");
         boolean onActivity = page == R.id.nav_activity;
         boolean onMirrors = page == R.id.nav_mirrors;
@@ -589,7 +618,7 @@ public class MainActivity extends AppCompatActivity {
         } else if (id == R.id.action_clear_log) {
             activityPage.clear();
         } else if (id == R.id.action_devices) {
-            LanDialog.show(this);
+            showPage(R.id.nav_devices);
         } else if (id == R.id.action_quit_after) {
             if (quitArmed()) {
                 cancelSelfQuit();

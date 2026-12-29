@@ -35,6 +35,8 @@ pub enum Event {
     Metered(bool),
     /// Another device changed the mirror list.
     MirrorsChanged,
+    /// Another device shared its GitHub sign-in.
+    TokenReceived(String),
 }
 
 pub enum Cmd {

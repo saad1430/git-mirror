@@ -22,7 +22,10 @@ pub const PORT: u16 = 47615;
 const MAGIC: &[u8; 4] = b"GM01";
 const FIND: &[u8] = b"GMFIND1";
 const HERE: &[u8] = b"GMHERE1";
-const MAX_FRAME: usize = 1 << 20;
+const MAX_FRAME: usize = 8 << 20;
+const LINK: &str = "gitmirror://pair?";
+/// Settings that belong to one device and are never copied.
+const OWN_SETTINGS: [&str; 4] = ["close_to_tray", "swipe_right", "swipe_left", "log_to_file"];
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 struct Lan {
@@ -45,8 +48,30 @@ pub struct Item {
     issues: bool,
 }
 
+/// What the connecting device has chosen to sync.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+pub struct What {
+    pub mirrors: bool,
+    pub settings: bool,
+    pub history: bool,
+    pub account: bool,
+}
+
+impl Default for What {
+    fn default() -> Self {
+        Self { mirrors: true, settings: false, history: false, account: false }
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct Info {
+    pub what: What,
+    pub give_account: bool,
+    /// Code and address in one, for copying or a QR code.
+    pub link: String,
+    /// The QR code of `link`, a row per string, '1' for a dark square.
+    pub qr: Vec<String>,
     pub sharing: bool,
     pub code: String,
     pub address: Option<String>,
@@ -86,8 +111,18 @@ pub fn start(store: Store, engine: &'static Engine) {
 // ---------- what the screens call ----------
 
 pub fn info() -> Info {
+    let sharing = setting("lan_share") == "1";
+    let link = match (sharing, local_ip()) {
+        (true, Some(ip)) => format!("{LINK}code={}&host={ip}", setting("lan_key")),
+        (true, None) => format!("{LINK}code={}", setting("lan_key")),
+        _ => String::new(),
+    };
     Info {
-        sharing: setting("lan_share") == "1",
+        what: what(),
+        give_account: setting("lan_give_account") == "1",
+        qr: qr(&link),
+        link,
+        sharing,
         code: setting("lan_key"),
         address: local_ip().map(|ip| ip.to_string()),
         paired: !setting("lan_peer").is_empty(),
@@ -95,6 +130,32 @@ pub fn info() -> Info {
         last: LAST.lock().map(|s| s.clone()).unwrap_or_default(),
         error: SERVE_ERROR.lock().ok().and_then(|e| e.clone()),
     }
+}
+
+fn qr(text: &str) -> Vec<String> {
+    let Some(code) = (!text.is_empty()).then(|| qrcode::QrCode::new(text).ok()).flatten() else { return Vec::new() };
+    let dots: String = code.to_colors().iter().map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' }).collect();
+    dots.as_bytes().chunks(code.width()).map(|row| String::from_utf8_lossy(row).into_owned()).collect()
+}
+
+/// Takes a pairing link, or a bare code, apart into code and address.
+fn read_link(text: &str) -> (String, String) {
+    let Some(query) = text.trim().strip_prefix(LINK) else { return (text.trim().to_string(), String::new()) };
+    let part = |key: &str| query.split('&').find_map(|p| p.strip_prefix(key)).unwrap_or("").to_string();
+    (part("code="), part("host="))
+}
+
+fn what() -> What {
+    serde_json::from_str(&setting("lan_what")).unwrap_or_default()
+}
+
+pub fn set_what(what: What) -> Result<()> {
+    put("lan_what", &serde_json::to_string(&what)?)
+}
+
+/// Whether a connected device may copy this one's GitHub sign-in, or give it one.
+pub fn set_give_account(on: bool) -> Result<()> {
+    put("lan_give_account", if on { "1" } else { "0" })
 }
 
 /// Turns sharing on or off. The first time, a pairing code is made.
@@ -116,19 +177,24 @@ pub fn set_auto(on: bool) -> Result<()> {
 
 /// Connects to a sharing device. `address` may be empty: it is then found on the network.
 pub fn pair(code: &str, address: &str) -> Result<()> {
-    let code = normalize(code)?;
-    let addr = match address.trim() {
+    let (code, from_link) = read_link(code);
+    let code = normalize(&code)?;
+    let given = if address.trim().is_empty() { from_link.as_str() } else { address.trim() };
+    // An address from a link may be out of date, or be from another network card: then search as usual
+    let usable = resolve(given).ok().filter(|a| TcpStream::connect_timeout(a, Duration::from_secs(2)).is_ok());
+    let addr = match usable.map_or("", |_| given) {
         "" => find(&code).context("No device with that code answered. Check that sharing is on, or type its address.")?,
         a => resolve(a)?,
     };
     request(&code, addr, "hello", json!({}))?;
     put("lan_peer", &code)?;
     put("lan_addr", &addr.to_string())?;
+    put("lan_settings_base", "")?;
     put("lan_base", "[]") // a first sync joins both lists and removes nothing
 }
 
 pub fn unpair() -> Result<()> {
-    for key in ["lan_peer", "lan_addr", "lan_base"] {
+    for key in ["lan_peer", "lan_addr", "lan_base", "lan_settings_base"] {
         put(key, "")?;
     }
     Ok(())
@@ -158,7 +224,7 @@ pub fn sync_now() -> Result<String> {
     let result = sync_inner();
     let now = chrono::Local::now().format("%H:%M");
     let text = match &result {
-        Ok(()) => format!("Lists in sync (at {now})."),
+        Ok(()) => format!("Synced at {now}."),
         Err(e) => format!("Sync failed at {now}: {e:#}"),
     };
     if let Ok(mut last) = LAST.lock() {
@@ -168,6 +234,97 @@ pub fn sync_now() -> Result<String> {
 }
 
 fn sync_inner() -> Result<()> {
+    let what = what();
+    if what.account {
+        sync_account()?; // first, so that the rest is followed by a working sign-in
+    }
+    if what.mirrors {
+        sync_mirrors()?;
+    }
+    if what.settings {
+        sync_settings()?;
+    }
+    if what.history {
+        let store = &lan()?.store;
+        store.merge_history(&remote("history", json!({}))?)?;
+        remote("merge_history", store.dump_history()?)?;
+    }
+    Ok(())
+}
+
+fn token() -> String {
+    lan().ok().and_then(|l| l.engine.token.lock().ok().map(|t| t.clone())).unwrap_or_default()
+}
+
+fn take_token(token: &str) -> Result<()> {
+    if let Ok(mut t) = lan()?.engine.token.lock() {
+        *t = token.to_string();
+    }
+    crate::config::save_token(token).map_err(|e| anyhow!("The sign-in could not be saved: {e}"))?;
+    sync::emit(Event::TokenReceived(token.to_string()));
+    Ok(())
+}
+
+/// Copies the sign-in to whichever side has none. A device that is signed in is never changed.
+fn sync_account() -> Result<()> {
+    let mine = token();
+    if mine.is_empty() {
+        match remote("token_get", json!({}))?.as_str() {
+            Some(t) if !t.is_empty() => take_token(t),
+            _ => Ok(()),
+        }
+    } else {
+        remote("token_offer", json!({ "token": mine })).map(drop)
+    }
+}
+
+fn shared_settings(store: &Store) -> Result<serde_json::Map<String, Value>> {
+    let Value::Object(mut all) = serde_json::to_value(store.load_settings())? else { bail!("settings are unreadable") };
+    all.retain(|k, _| !OWN_SETTINGS.contains(&k.as_str()) && k != "downloads_dir");
+    Ok(all)
+}
+
+fn apply_settings(store: &Store, changes: &serde_json::Map<String, Value>) -> Result<()> {
+    let now = store.load_settings();
+    let Value::Object(mut all) = serde_json::to_value(&now)? else { bail!("settings are unreadable") };
+    for (k, v) in changes {
+        if !OWN_SETTINGS.contains(&k.as_str()) {
+            all.insert(k.clone(), v.clone());
+        }
+    }
+    let mut next: crate::store::Settings = serde_json::from_value(all.into())?;
+    next.downloads_dir = now.downloads_dir.clone();
+    if next != now {
+        store.save_settings(&next)?;
+        sync::emit(Event::MirrorsChanged);
+    }
+    Ok(())
+}
+
+/// Setting by setting: what changed since the last sync wins, and the sharing device wins a tie.
+fn sync_settings() -> Result<()> {
+    let store = &lan()?.store;
+    let base: Value = serde_json::from_str(&setting("lan_settings_base")).unwrap_or_default();
+    let Value::Object(theirs) = remote("settings", json!({}))? else { bail!("the other device sent no settings") };
+    let mine = shared_settings(store)?;
+    let merged: serde_json::Map<String, Value> = theirs
+        .iter()
+        .map(|(k, t)| {
+            let pick = match mine.get(k) {
+                Some(m) if base.get(k) == Some(t) => m,
+                _ => t,
+            };
+            (k.clone(), pick.clone())
+        })
+        .collect();
+    if merged != theirs {
+        remote("apply_settings", Value::Object(merged.clone()))?;
+    }
+    apply_settings(store, &merged)?;
+    put("lan_settings_base", &Value::Object(merged).to_string())
+}
+
+fn sync_mirrors() -> Result<()> {
     let store = &lan()?.store;
     let base: Vec<Item> = serde_json::from_str(&setting("lan_base")).unwrap_or_default();
     let theirs: Vec<Item> = serde_json::from_value(remote("list", json!({}))?)?;
@@ -250,9 +407,34 @@ fn handle(method: &str, args: &Value) -> Result<Value> {
         true => Err(anyhow!("{dst} is being checked right now. Try again afterwards.")),
         false => Ok(()),
     };
-    // Only what is listed here can be done from another device: no token, settings, or shutdown
+    // Only what is listed here can be done from another device. The token moves only if this device allows it.
+    let may_share = || match setting("lan_give_account") == "1" {
+        true => Ok(()),
+        false => Err(anyhow!("Turn on sharing the GitHub sign-in on the other device first.")),
+    };
     match method {
         "hello" => Ok(Value::Null),
+        "settings" => Ok(shared_settings(store)?.into()),
+        "apply_settings" => {
+            apply_settings(store, args.as_object().context("no settings")?)?;
+            Ok(Value::Null)
+        }
+        "history" => store.dump_history(),
+        "merge_history" => {
+            store.merge_history(args)?;
+            Ok(Value::Null)
+        }
+        "token_get" => {
+            may_share()?;
+            Ok(token().into())
+        }
+        "token_offer" => {
+            if token().is_empty() {
+                may_share()?;
+                take_token(text("token")?)?;
+            }
+            Ok(Value::Null)
+        }
         "list" => Ok(serde_json::to_value(items(store)?)?),
         "apply" => {
             let expect: Vec<Item> = serde_json::from_value(args["expect"].clone())?;
@@ -567,6 +749,26 @@ mod tests {
         assert_eq!(merge(&base, &mine, &theirs), [item("me/a", "o/a2"), item("me/new", "o/n")]);
         // Never synced: both lists are joined
         assert_eq!(merge(&[], &mine[2..], &theirs).len(), 2);
+    }
+
+    #[test]
+    fn a_link_carries_code_and_address() {
+        assert_eq!(read_link("gitmirror://pair?code=AB&host=10.0.0.2"), ("AB".to_string(), "10.0.0.2".to_string()));
+        assert_eq!(read_link(" AB-CD "), ("AB-CD".to_string(), String::new()));
+        let dots = qr("gitmirror://pair?code=AB");
+        assert_eq!(dots.len(), dots[0].len());
+    }
+
+    #[test]
+    fn history_merges_without_doubling() {
+        let dir = std::env::temp_dir().join(format!("gm-history-{}", std::process::id()));
+        let store = Store::open(dir.join("a.db")).unwrap();
+        let data = json!({ "runs": [["2026-01-01", "manual", 5, 1, 1, 1, 0, 10, 10, 0]], "synced": [["me/a", "v1", "s"]] });
+        store.merge_history(&data).unwrap();
+        store.merge_history(&data).unwrap();
+        let all = store.dump_history().unwrap();
+        assert_eq!((all["runs"].as_array().unwrap().len(), all["synced"].as_array().unwrap().len()), (1, 1));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
