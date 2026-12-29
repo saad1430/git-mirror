@@ -55,6 +55,16 @@ pub struct CmdSender(Sender<Cmd>);
 impl CmdSender {
     pub fn send(&self, cmd: Cmd) -> std::result::Result<(), std::sync::mpsc::SendError<Cmd>> {
         CMD_PENDING.store(true, Ordering::SeqCst);
+        // Asked for while another mirror is being checked: it shows as queued right away
+        if let Cmd::CheckOne(d) | Cmd::CheckParts(Some(d), _) = &cmd {
+            if is_busy() && current_mirror().as_ref() != Some(d) {
+                if let Ok(mut q) = QUEUED.lock() {
+                    if !q.contains(d) {
+                        q.push(d.clone());
+                    }
+                }
+            }
+        }
         self.0.send(cmd)
     }
 }
@@ -91,6 +101,31 @@ pub fn statuses() -> std::collections::HashMap<String, String> {
     STATUSES.lock().map(|s| s.iter().cloned().collect()).unwrap_or_default()
 }
 
+/// The mirrors whose turn in the running check is still to come.
+static QUEUED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn set_queued(list: Vec<String>) {
+    if let Ok(mut q) = QUEUED.lock() {
+        *q = list;
+    }
+}
+
+/// The status line to show for a mirror. `known` is the last one it reported.
+pub fn shown_status(dst: &str, enabled: bool, known: Option<&str>) -> String {
+    let queued = QUEUED.lock().map(|q| q.iter().any(|d| d == dst)).unwrap_or(false);
+    status_line(queued, enabled, known)
+}
+
+fn status_line(queued: bool, enabled: bool, known: Option<&str>) -> String {
+    match known {
+        Some(k) if queued && k != "Off" => format!("Queued · {k}"),
+        _ if queued => "Queued".into(),
+        Some(k) => k.into(),
+        None if enabled => "Waiting for the next check".into(),
+        None => "Off".into(),
+    }
+}
+
 pub fn current_mirror() -> Option<String> {
     CURRENT.lock().ok().and_then(|c| c.clone())
 }
@@ -108,7 +143,12 @@ pub fn emit(e: Event) {
                 now.clone_from(c);
             }
         }
-        Event::Busy(b) => BUSY.store(*b, Ordering::SeqCst),
+        Event::Busy(b) => {
+            BUSY.store(*b, Ordering::SeqCst);
+            if *b {
+                crate::update::nudge();
+            }
+        }
         Event::Metered(m) => METERED.store(*m, Ordering::SeqCst),
         _ => {}
     }
@@ -893,6 +933,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     ticks += 1;
+                    set_queued(Vec::new()); // nothing runs: a click that could not start a check isn't queued either
                     // Pick up a changed interval without waiting for the old one to run out
                     if ticks % 4 == 0 {
                         let now_secs = store.load_settings().check_minutes as u64 * 60;
@@ -995,7 +1036,9 @@ fn sync_all(
                         }
                     }
                 }
-                if let Some(m) = queue.pop_front() {
+                let next = queue.pop_front();
+                set_queued(queue.iter().filter(|q| q.enabled || forced.contains(&q.dst)).map(|q| q.dst.clone()).collect());
+                if let Some(m) = next {
                     let forced_now = forced.contains(&m.dst);
                     let scope = asked_parts.get(&m.dst).copied().unwrap_or(round);
                     let out = sync_one(client, dir, store, &token, &m, forced_now, scope);
@@ -1069,6 +1112,7 @@ fn sync_all(
     if !cancelled() {
         crate::selfquit::task_finished();
     }
+    set_queued(Vec::new());
     emit(Event::Busy(false));
     if fixed_next.is_none() { anchor } else { None }
 }
@@ -1407,6 +1451,16 @@ fn explain_create_failure(code: u16, msg: &str, owner: &str, name: &str) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mirror_waiting_its_turn_says_queued() {
+        assert_eq!(status_line(true, true, None), "Queued");
+        assert_eq!(status_line(true, true, Some("Up to date")), "Queued · Up to date");
+        assert_eq!(status_line(true, false, Some("Off")), "Queued"); // asked for by hand
+        assert_eq!(status_line(false, true, Some("Checking...")), "Checking...");
+        assert_eq!(status_line(false, true, None), "Waiting for the next check");
+        assert_eq!(status_line(false, false, None), "Off");
+    }
 
     #[test]
     fn explains_organization_failures() {

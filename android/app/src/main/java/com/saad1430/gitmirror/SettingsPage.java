@@ -442,6 +442,17 @@ final class SettingsPage {
 
     private android.widget.EditText updateHours;
 
+    /** Leaving the app doesn't take the focus away, so a number that was just typed is saved here. */
+    void saveTyped() {
+        if (updateHours.hasFocus()) {
+            saveUpdateHours();
+        }
+    }
+
+    void openUpdates() {
+        jumpTo(updates);
+    }
+
     private void saveUpdateHours() {
         try {
             int hours = Integer.parseInt(updateHours.getText().toString().trim());
@@ -654,6 +665,9 @@ final class SettingsPage {
             } else {
                 updateStatus.setText(checking ? "Checking…" : "Not checked yet.");
             }
+        }
+        if (updateCheck.isChecked() && !MirrorService.canAnnounceUpdates(activity)) {
+            updateStatus.append("\nNotifications are turned off for Git Mirror in Android's settings, so new versions are only shown in the app.");
         }
     }
 

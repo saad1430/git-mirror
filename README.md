@@ -39,7 +39,7 @@ allowed to create them for you.
 
 Every release also publishes `SHA256SUMS.txt` so you can check your download.
 
-**Updates:** every version looks for a newer release on start and every 6 hours while running, with a system notification for each new version (Settings, "Updates"; it can be turned
+**Updates:** every version looks for a newer release on start and every 24 hours while running (you can change that), with a system notification for each new version (Settings, "Updates"; it can be turned
 off). It shows what is new; nothing is installed until you press **Update**. On Windows and for the Linux `.tar.gz`
 the desktop app then downloads the new version, replaces itself and restarts, with your mirrors and settings kept
 (the folder it runs from has to be writable; otherwise the error says so). For the Linux `.deb` and the macOS `.dmg`
@@ -138,12 +138,17 @@ does not start the countdown, and a new check starting during it pauses it until
 
 Sync the mirror list between, say, a PC and a phone, and control one from the other.
 
-1. On the device to be controlled, turn on **Share this device** (**Devices** tab). It shows a QR code and a pairing link.
-2. On the other one, press **Scan QR code** (Android), or paste the link or code and press **Connect**.
+1. On one device, open **Devices** and turn on **Share this device**. It shows a code and a QR code.
+2. On the other one, leave it off. Its Devices page lists the shared devices on the network: press **Connect** and
+   enter the code. On Android you can scan the QR code instead.
+
+A shared device never connects to another one itself. Both must run the same version of Git-Mirror: if they don't,
+nothing is synced and both say which one to update.
 
 The connecting device chooses what to sync: mirrors, settings, stats and history, and the GitHub sign-in (off by
 default, and the sharing device must allow it). Caches are not copied: each device downloads its own. Sharing uses
-TCP and UDP port 47615. Traffic is encrypted with the pairing code. Give one device a long check interval, so both
+TCP and UDP port 47615. Traffic is encrypted with the pairing code; while a
+device is shared, others on the network can see its name and version without the code. Give one device a long check interval, so both
 don't push to the same repo at once.
 
 ## Where your data lives

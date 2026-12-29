@@ -140,8 +140,9 @@ fn start_with(data_dir: PathBuf, initial: String) -> Result<()> {
         verify_in_background(initial);
     }
     update::watch(|| ctl().map(|c| c.store.load_settings().update_hours).unwrap_or(24), || {
-        if ctl().map(|c| c.store.load_settings().update_check).unwrap_or(false) {
-            check_for_update(false);
+        match ctl().map(|c| c.store.load_settings().update_check) {
+            Ok(true) => check_for_update(false),
+            _ => update::Looked::Off,
         }
     });
     Ok(())
@@ -149,14 +150,15 @@ fn start_with(data_dir: PathBuf, initial: String) -> Result<()> {
 
 /// Looks for a newer Git-Mirror. A manual check always reports its result; the daily one only speaks up
 /// about a version it hasn't mentioned before.
-fn check_for_update(manual: bool) {
-    let Ok(c) = ctl() else { return };
+fn check_for_update(manual: bool) -> update::Looked {
+    let Ok(c) = ctl() else { return update::Looked::Failed };
     let include_pre = c.store.load_settings().update_prerelease;
     let already = with_shared(|s| std::mem::replace(&mut s.update_checking, true)).unwrap_or(true);
     if already {
-        return;
+        return update::Looked::Done;
     }
     let result = update::check(include_pre);
+    let looked = if result.is_ok() { update::Looked::Done } else { update::Looked::Failed };
     let mut message = None;
     with_shared(|s| {
         s.update_checking = false;
@@ -184,6 +186,7 @@ fn check_for_update(manual: bool) {
     if let Some(m) = message {
         notify(m);
     }
+    looked
 }
 
 fn apply_event(s: &mut Shared, e: Event) {
@@ -463,7 +466,13 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
         }
         "lan_pair" => {
             crate::lan::pair(str_arg(args, "code")?, args["address"].as_str().unwrap_or(""))?;
-            crate::lan::sync_now().map(Value::String)
+            crate::lan::sync_now().ok(); // connected either way; how the sync went is in lan_info
+            Ok(Value::Null)
+        }
+        "lan_search" => Ok(serde_json::to_value(crate::lan::search())?),
+        "lan_name" => {
+            crate::lan::set_device_name(str_arg(args, "name")?);
+            Ok(Value::Null)
         }
         "lan_unpair" => {
             crate::lan::unpair()?;
@@ -513,9 +522,7 @@ fn check(mut cmd: Cmd, args: &Value) -> Result<Value> {
 }
 
 fn mirror_json(m: &Mirror, status: &HashMap<String, String>, current: Option<&str>) -> Value {
-    let text = status.get(&m.dst).cloned().unwrap_or_else(|| {
-        if m.enabled { "Waiting for the next check".into() } else { "Off".into() }
-    });
+    let text = sync::shown_status(&m.dst, m.enabled, status.get(&m.dst).map(String::as_str));
     json!({
         "src": m.src,
         "dst": m.dst,

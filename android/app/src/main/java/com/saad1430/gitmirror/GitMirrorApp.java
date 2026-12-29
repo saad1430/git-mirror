@@ -61,6 +61,13 @@ public class GitMirrorApp extends Application {
         }
         if (startError == null) {
             try {
+                // How other devices list this one (see DevicesPage)
+                String name = android.provider.Settings.Global.getString(app.getContentResolver(), "device_name");
+                Native.request("lan_name", Native.args("name", name == null || name.isEmpty() ? android.os.Build.MODEL : name));
+            } catch (Native.Failure | RuntimeException ignored) {
+                // it goes by a general name instead
+            }
+            try {
                 JSONObject settings = Native.requestObject("settings");
                 amoled = settings.optBoolean("amoled");
                 remember(settings);

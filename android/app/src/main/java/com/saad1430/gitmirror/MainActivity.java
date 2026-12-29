@@ -53,6 +53,7 @@ public class MainActivity extends AppCompatActivity {
     static final String TOKEN_PAGE =
             "https://github.com/settings/tokens/new?scopes=repo,workflow&description=git-mirror&default_expires_at=30";
     private static final long POLL_MS = 1000;
+    static final String EXTRA_UPDATES = "com.saad1430.gitmirror.UPDATES";
 
     /** Survives the screen being recreated (theme change, rotation), so a notice is shown once. */
     private static long lastNoticeId = -1;
@@ -187,6 +188,7 @@ public class MainActivity extends AppCompatActivity {
             mirrorsPage.update(lastState);
             settingsPage.updateAccount(lastState);
         }
+        openFrom(getIntent());
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -276,6 +278,32 @@ public class MainActivity extends AppCompatActivity {
         super.onPause();
         polling = false;
         main.removeCallbacks(poll);
+        if (settingsPage != null) {
+            settingsPage.saveTyped();
+        }
+    }
+
+    @Override
+    public void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        openFrom(intent);
+    }
+
+    /** The "new version" notification opens the app where the update can be installed. */
+    private void openFrom(Intent intent) {
+        if (settingsPage != null && intent != null && intent.getBooleanExtra(EXTRA_UPDATES, false)) {
+            intent.removeExtra(EXTRA_UPDATES);
+            openUpdates(false);
+        }
+    }
+
+    /** Shows the Updates part of Settings, and asks GitHub right away when `check` is set. */
+    void openUpdates(boolean check) {
+        showPage(R.id.nav_settings);
+        settingsPage.openUpdates();
+        if (check) {
+            checkForUpdate();
+        }
     }
 
     @Override
@@ -363,6 +391,8 @@ public class MainActivity extends AppCompatActivity {
             activityPage.update(s);
         } else if (page == R.id.nav_stats) {
             statsPage.tick();
+        } else if (page == R.id.nav_devices) {
+            devicesPage.tick();
         }
         updateSignInDialog(s);
 

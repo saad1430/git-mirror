@@ -135,25 +135,59 @@ fn pick(releases: Vec<ApiRelease>, current: &str, include_pre: bool, suffix: &st
     })
 }
 
-/// Asks GitHub for the releases. Ok(None) means this is already the newest version.
+/// A check that failed (no connection yet, GitHub busy) is tried again after this long, not after a whole period.
+const RETRY: chrono::Duration = chrono::Duration::minutes(15);
+
+static WATCHER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+static NUDGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How a look for updates went.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Looked {
+    Done,
+    Failed,
+    /// Automatic checks are off, so switching them on takes effect right away.
+    Off,
+}
+
+fn is_due(last: Option<(chrono::DateTime<chrono::Utc>, Looked)>, now: chrono::DateTime<chrono::Utc>, hours: u32, nudged: bool) -> bool {
+    let Some((at, how)) = last else { return true };
+    let wait = match how {
+        Looked::Done => chrono::Duration::hours(i64::from(hours.max(1))),
+        Looked::Failed if nudged => chrono::Duration::minutes(1),
+        Looked::Failed => RETRY,
+        Looked::Off => chrono::Duration::zero(),
+    };
+    now - at >= wait || now < at
+}
+
 /// Runs `look` shortly after start and then every `hours()` hours, for as long as the program lives. The time
 /// is read from the wall clock in short steps: a plain long sleep stands still while a phone or PC is asleep.
-pub fn watch(hours: impl Fn() -> u32 + Send + 'static, look: impl Fn() + Send + 'static) {
+pub fn watch(hours: impl Fn() -> u32 + Send + 'static, look: impl Fn() -> Looked + Send + 'static) {
+    use std::sync::atomic::Ordering::SeqCst;
     std::thread::spawn(move || {
+        WATCHER.set(std::thread::current()).ok();
         std::thread::sleep(Duration::from_secs(5)); // let start-up finish first
-        let mut last: Option<chrono::DateTime<chrono::Utc>> = None;
+        let mut last = None;
         loop {
-            let now = chrono::Utc::now();
-            let every = chrono::Duration::hours(i64::from(hours().max(1)));
-            if last.is_none_or(|t| now - t >= every || now < t) {
-                look();
-                last = Some(now);
+            if is_due(last, chrono::Utc::now(), hours(), NUDGED.swap(false, SeqCst)) {
+                last = Some((chrono::Utc::now(), look()));
             }
-            std::thread::sleep(Duration::from_secs(60));
+            std::thread::park_timeout(Duration::from_secs(60));
         }
     });
 }
 
+/// A check of the mirrors has started, so the device is awake and online: a look for updates that is due, or that
+/// failed before, happens now.
+pub fn nudge() {
+    NUDGED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(t) = WATCHER.get() {
+        t.unpark();
+    }
+}
+
+/// Asks GitHub for the releases. Ok(None) means this is already the newest version.
 pub fn check(include_pre: bool) -> Result<Option<Release>> {
     let agent = ureq::AgentBuilder::new().user_agent("git-mirror").timeout(Duration::from_secs(20)).build();
     let resp = agent.get(RELEASES_API).set("Accept", "application/vnd.github+json").call().map_err(|e| match e {
@@ -435,6 +469,20 @@ mod tests {
     }
 
     /// Talks to GitHub: `cargo test live_release_check -- --ignored --nocapture`
+    #[test]
+    fn a_failed_look_is_repeated_soon() {
+        let now = chrono::Utc::now();
+        let ago = |minutes, how| Some((now - chrono::Duration::minutes(minutes), how));
+        assert!(is_due(None, now, 24, false));
+        assert!(!is_due(ago(60, Looked::Done), now, 24, true)); // a mirror check doesn't shorten the period
+        assert!(is_due(ago(24 * 60, Looked::Done), now, 24, false));
+        assert!(is_due(ago(60, Looked::Done), now, 1, false)); // a shorter period counts at once
+        assert!(!is_due(ago(5, Looked::Failed), now, 24, false));
+        assert!(is_due(ago(5, Looked::Failed), now, 24, true));
+        assert!(is_due(ago(15, Looked::Failed), now, 24, false));
+        assert!(is_due(ago(0, Looked::Off), now, 24, false));
+    }
+
     #[test]
     #[ignore]
     fn live_release_check() {
