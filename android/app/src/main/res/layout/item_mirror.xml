@@ -109,6 +109,16 @@
                     android:textAppearance="?attr/textAppearanceBodyMedium" />
             </LinearLayout>
 
+            <!-- Only when the destination holds different code -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/mirror_resolve"
+                style="@style/Widget.Material3.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Resolve"
+                android:visibility="gone" />
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

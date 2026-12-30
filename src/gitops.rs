@@ -8,6 +8,25 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
+/// The destination's branch holds commits that the source doesn't have, so the code can't be sent without losing them.
+#[derive(Debug)]
+pub struct DifferentHistory(String);
+
+const DIFFERENT: &str = "the destination repo already has different history";
+
+impl std::fmt::Display for DifferentHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{DIFFERENT} on \"{}\", so nothing was overwritten. Press Resolve next to the mirror to choose what to do.", self.0)
+    }
+}
+
+impl std::error::Error for DifferentHistory {}
+
+/// Whether a mirror's status line is about `DifferentHistory`. The line is all that a connected device sends.
+pub fn is_conflict(status: &str) -> bool {
+    status.contains(DIFFERENT)
+}
+
 /// Nothing to set up. libgit2's "dubious ownership" check stays on; see `open_cache`.
 pub fn init() {}
 
@@ -159,7 +178,54 @@ pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Resul
 
 /// Sends the default branch and all tags to the destination. Anything the server refuses is reported.
 pub fn push_destination(cache: &Path, dst_url: &str, token: &str, branch: &str) -> Result<()> {
-    push(cache, dst_url, token, branch, true)
+    push(cache, dst_url, token, branch, true, false)
+}
+
+/// Like `push_destination`, but the code replaces whatever is on that branch. Only for when the user chose that.
+pub fn overwrite_destination(cache: &Path, dst_url: &str, token: &str, branch: &str) -> Result<()> {
+    push(cache, dst_url, token, branch, true, true)
+}
+
+/// Deletes the destination's other branches, and the tags that the source doesn't have. Returns what the server kept.
+pub fn remove_leftovers(cache: &Path, dst_url: &str, token: &str, branch: &str) -> Result<Vec<String>> {
+    let repo = open_cache(cache).context("opening the local copy of the source")?;
+    let mut remote = repo.remote_anonymous(dst_url)?;
+    let mut cb = RemoteCallbacks::new();
+    auth(&mut cb, Some(token.to_string()));
+    let names: Vec<String> = {
+        let conn = remote
+            .connect_auth(git2::Direction::Fetch, Some(cb), None)
+            .with_context(|| format!("pushing to {dst_url}"))?;
+        let list = conn.list()?.iter().map(|h| h.name().to_string()).collect();
+        list
+    };
+    let keep = format!("refs/heads/{branch}");
+    let extra: Vec<String> = names
+        .into_iter()
+        .filter(|n| !n.ends_with("^{}") && *n != keep)
+        .filter(|n| n.starts_with("refs/heads/") || (n.starts_with("refs/tags/") && repo.find_reference(n).is_err()))
+        .map(|n| format!(":{n}"))
+        .collect();
+    let mut kept = Vec::new();
+    if extra.is_empty() {
+        return Ok(kept);
+    }
+    {
+        let mut cb = RemoteCallbacks::new();
+        cb.push_update_reference(|name, status| {
+            if let Some(msg) = status {
+                kept.push(format!("{name}: {msg}"));
+            }
+            Ok(())
+        });
+        auth(&mut cb, Some(token.to_string()));
+        let mut po = PushOptions::new();
+        po.remote_callbacks(cb);
+        let specs: Vec<&str> = extra.iter().map(String::as_str).collect();
+        remote.push(&specs, Some(&mut po)).with_context(|| format!("pushing to {dst_url}"))?;
+    }
+    logln!("  removed {} old branch(es) and tag(s)", extra.len() - kept.len());
+    Ok(kept)
 }
 
 /// For a releases-only check: sends the tags the releases hang on and leaves the branch alone. A destination that
@@ -175,21 +241,22 @@ pub fn push_tags(cache: &Path, dst_url: &str, token: &str, branch: &str) -> Resu
         let found = conn.list()?.iter().any(|h| h.name().starts_with("refs/heads/"));
         found
     };
-    push(cache, dst_url, token, branch, !has_branch)
+    push(cache, dst_url, token, branch, !has_branch, false)
 }
 
-fn push(cache: &Path, dst_url: &str, token: &str, branch: &str, with_branch: bool) -> Result<()> {
+fn push(cache: &Path, dst_url: &str, token: &str, branch: &str, with_branch: bool, overwrite: bool) -> Result<()> {
     let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
     let repo = open_cache(cache).context("opening the local copy of the source")?;
     if with_branch && repo.find_reference(&format!("refs/heads/{branch}")).is_err() {
         let have = branch_names(cache).unwrap_or_default().join(", ");
         bail!("the source has no branch called \"{branch}\" (branches found: {})", if have.is_empty() { "none" } else { &have });
     }
-    // The branch is never forced, so different history at the destination is refused instead of overwritten.
+    // The branch is not forced unless the user chose to replace what is there, so different history at the destination is refused instead of overwritten.
     // Tags are forced: the source is the truth, and a tag moved upstream must move here too, not fail the sync.
     let mut specs = Vec::new();
     if with_branch {
-        specs.push(format!("refs/heads/{branch}:refs/heads/{branch}"));
+        let force = if overwrite { "+" } else { "" };
+        specs.push(format!("{force}refs/heads/{branch}:refs/heads/{branch}"));
     }
     for tag in repo.tag_names(None)?.iter().flatten() {
         specs.push(format!("+refs/tags/{tag}:refs/tags/{tag}"));
@@ -236,10 +303,7 @@ fn push(cache: &Path, dst_url: &str, token: &str, branch: &str, with_branch: boo
         let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
         if let Err(e) = remote.push(&specs, Some(&mut po)) {
             if e.code() == git2::ErrorCode::NotFastForward {
-                bail!(
-                    "the destination repo already has different history on \"{branch}\", so nothing was overwritten. \
-                     Mirror into a new, empty repo instead (or remove the old content first)."
-                );
+                return Err(DifferentHistory(branch.to_string()).into());
             }
             return Err(anyhow::Error::new(e).context(format!("pushing to {dst_url}")));
         }
@@ -339,6 +403,23 @@ mod tests {
         assert!(text.contains("different history") && text.contains("nothing was overwritten"), "{text}");
         let still = Repository::open_bare(&bare).unwrap();
         assert_eq!(still.find_reference(&format!("refs/heads/{branch}")).unwrap().target(), Some(theirs));
+        assert!(err.is::<DifferentHistory>() && is_conflict(&format!("Queued · Failed: {}", crate::errors::friendly(&err))));
+
+        // The user chose to replace it: the source's code is there, and nothing of the old content
+        let ours = repo.head().unwrap().target().unwrap();
+        repo.tag_lightweight("v1", &repo.find_object(ours, None).unwrap(), false).unwrap();
+        fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
+        still.reference("refs/heads/old", theirs, false, "").unwrap();
+        still.reference("refs/tags/v0", theirs, false, "").unwrap();
+        let url = bare.to_str().unwrap();
+        overwrite_destination(&cache, url, "unused", &branch).unwrap();
+        assert!(remove_leftovers(&cache, url, "unused", &branch).unwrap().is_empty());
+        let now = Repository::open_bare(&bare).unwrap();
+        let mut names: Vec<String> = now.references().unwrap().map(|r| r.unwrap().name().unwrap().to_string()).collect();
+        names.sort();
+        assert_eq!(names, [format!("refs/heads/{branch}"), "refs/tags/v1".to_string()]);
+        assert_eq!(now.find_reference(&names[0]).unwrap().target(), Some(ours));
+        push_destination(&cache, url, "unused", &branch).unwrap(); // an ordinary check works again
         let _ = fs::remove_dir_all(&base);
     }
 

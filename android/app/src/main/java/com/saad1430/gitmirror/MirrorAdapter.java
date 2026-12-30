@@ -39,6 +39,8 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
     private final List<JSONObject> items = new ArrayList<>();
     private final Set<String> selected = new LinkedHashSet<>();
     private boolean selecting;
+    /** The mirrors whose different destination was already asked about by itself; the button asks again. */
+    private static final Set<String> askedAbout = new LinkedHashSet<>();
 
     MirrorAdapter(MainActivity activity) {
         this.activity = activity;
@@ -60,6 +62,78 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
             activity.selectionChanged();
         }
         notifyDataSetChanged();
+        for (JSONObject m : items) {
+            // Not on top of another question, and not while the app is in the background
+            if (m.optBoolean("conflict") && !selecting && activity.canResolve() && activity.hasWindowFocus()
+                    && !askedAbout.contains(m.optString("dst"))) {
+                resolve(m);
+                break;
+            }
+        }
+    }
+
+    // ---------- a destination with different code ----------
+
+    /** The destination holds code the source doesn't have: asks what to do with it. */
+    private void resolve(JSONObject m) {
+        String dst = m.optString("dst");
+        askedAbout.add(dst);
+        if (!activity.canResolve()) {
+            activity.message("Connect your GitHub account in Settings first.");
+            return;
+        }
+        String[] labels = {"Copy into a new repo", "Delete what is there and replace it", "Turn this mirror off"};
+        // A list and a message can't be shown together, so the title says it all
+        new MaterialAlertDialogBuilder(activity)
+                .setTitle(dst + " has code that is not in the source. What should happen?")
+                .setItems(labels, (d, which) -> {
+                    if (which == 0) {
+                        newDestination(dst, m.optString("other_dst"));
+                    } else if (which == 1) {
+                        confirmReplace(dst, m.optString("src"));
+                    } else {
+                        activity.background(() -> Native.request("set_enabled", Native.args("dst", dst, "on", false)), v -> {
+                            activity.message(dst + " is paused. It won't be checked until you turn it back on.");
+                            activity.refresh();
+                        });
+                    }
+                })
+                .setNegativeButton("Decide later", null)
+                .show();
+    }
+
+    private void confirmReplace(String dst, String src) {
+        new MaterialAlertDialogBuilder(activity)
+                .setTitle("Delete what is there?")
+                .setMessage("This deletes all code, branches, tags and releases that are only in " + dst + ", and copies " + src
+                        + " into it. Its issues, pull requests, stars and settings stay.\n\nThis can't be undone.")
+                .setPositiveButton("Delete and replace", (d, w) -> activity.replaceDestination(dst, false))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void newDestination(String dst, String offered) {
+        View view = LayoutInflater.from(activity).inflate(R.layout.dialog_new_destination, null);
+        android.widget.EditText name = view.findViewById(R.id.new_dst_name);
+        MaterialCheckBox hidden = view.findViewById(R.id.new_dst_private);
+        name.setText(offered);
+        ((TextView) view.findViewById(R.id.new_dst_hint)).setText("Git Mirror creates this repo and copies into it from now on. "
+                + dst + " stays as it is.");
+        androidx.appcompat.app.AlertDialog dialog = new MaterialAlertDialogBuilder(activity)
+                .setTitle("Copy into a new repo")
+                .setView(view)
+                .setPositiveButton("Create", null)
+                .setNegativeButton("Cancel", null)
+                .show();
+        dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String to = MainActivity.text(name);
+            boolean isPrivate = hidden.isChecked();
+            activity.background(() -> Native.request("new_dst", Native.args("dst", dst, "new", to, "private", isPrivate)), x -> {
+                dialog.dismiss();
+                activity.message("Creating " + to + "…");
+                activity.refresh();
+            }, name::setError);
+        });
     }
 
     // ---------- order ----------
@@ -300,6 +374,8 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
         h.select.setChecked(selected.contains(dst));
         h.select.setOnCheckedChangeListener((b, on) -> toggle(dst, on));
 
+        h.resolve.setVisibility(m.optBoolean("conflict") && !running ? View.VISIBLE : View.GONE);
+        h.resolve.setOnClickListener(v -> resolve(m));
         h.check.setEnabled(enabled && !running);
         h.check.setText(running ? "Checking…" : "Check now");
         h.check.setOnClickListener(v -> activity.checkNow(dst));
@@ -478,6 +554,7 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
         final MaterialCheckBox select;
         final CircularProgressIndicator running;
         final Chip issues;
+        final MaterialButton resolve;
         final MaterialButton check;
         final MaterialButton more;
         final MaterialButton moreCompact;
@@ -493,6 +570,7 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
             select = v.findViewById(R.id.mirror_select);
             running = v.findViewById(R.id.mirror_running);
             issues = v.findViewById(R.id.mirror_issues_chip);
+            resolve = v.findViewById(R.id.mirror_resolve);
             check = v.findViewById(R.id.mirror_check);
             more = v.findViewById(R.id.mirror_more);
             moreCompact = v.findViewById(R.id.mirror_more_compact);

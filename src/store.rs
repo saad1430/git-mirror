@@ -191,6 +191,11 @@ pub fn parse_backup(text: &str) -> std::result::Result<(Export, usize), String> 
 /// nobody has looked yet whether the new source is the same project (see [`Store::set_source`]).
 const ISSUES_FROM: &str = "issues_from:";
 
+/// Set while a destination is being emptied, so that the next check finishes what was cut off.
+fn replacing_key(dst: &str) -> String {
+    format!("replacing:{}", dst.to_ascii_lowercase())
+}
+
 fn issues_from_key(dst: &str) -> String {
     format!("{ISSUES_FROM}{}", dst.to_lowercase())
 }
@@ -347,6 +352,7 @@ impl Store {
         let mut c = self.conn()?;
         let tx = c.transaction()?;
         tx.execute("UPDATE mirrors SET src=?1 WHERE dst=?2", params![src, dst])?;
+        tx.execute("DELETE FROM settings WHERE key=?1", params![replacing_key(dst)])?;
         if crate::config::parse_src(&old.src).ok() != Some(new) {
             tx.execute("DELETE FROM synced WHERE dst=?1", params![dst])?;
             if let Ok(crate::config::Source { host: None, path, .. }) = crate::config::parse_src(&old.src) {
@@ -358,9 +364,53 @@ impl Store {
         Ok(())
     }
 
+    /// Lets a mirror copy into another, new repo, keeping its place and settings. What was copied into the old one is
+    /// forgotten, as nothing of it is in the new one.
+    pub fn set_destination(&self, dst: &str, new: &str) -> Result<()> {
+        let mirrors = self.list_mirrors()?;
+        if !mirrors.iter().any(|m| m.dst.eq_ignore_ascii_case(dst)) {
+            bail!("there is no mirror into {dst}");
+        }
+        if mirrors.iter().any(|m| m.dst.eq_ignore_ascii_case(new)) {
+            bail!("{new} is already the destination of a mirror. Each mirror needs its own repo.");
+        }
+        let mut c = self.conn()?;
+        let tx = c.transaction()?;
+        tx.execute("UPDATE mirrors SET dst=?1 WHERE dst=?2", params![new, dst])?;
+        for name in [dst, new] {
+            for table in ["synced", "issue_map", "comment_map", "issue_sync"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE dst=?1"), params![name])?;
+            }
+            for key in [issues_from_key(name), replacing_key(name)] {
+                tx.execute("DELETE FROM settings WHERE key=?1", params![key])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// The destination now holds this mirror's code instead of what was there: its releases have to be copied again,
+    /// and the rest of the old content is still to be removed.
+    pub fn start_replacing(&self, dst: &str) -> Result<()> {
+        let mut c = self.conn()?;
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM synced WHERE dst=?1", params![dst])?;
+        tx.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?1, '1')", params![replacing_key(dst)])?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn is_replacing(&self, dst: &str) -> bool {
+        self.get(&replacing_key(dst)).is_some()
+    }
+
+    pub fn done_replacing(&self, dst: &str) -> Result<()> {
+        self.conn()?.execute("DELETE FROM settings WHERE key=?1", params![replacing_key(dst)])?;
+        Ok(())
+    }
+
     pub fn remove_mirror(&self, dst: &str, forget_history: bool) -> Result<()> {
         let c = self.conn()?;
         c.execute("DELETE FROM mirrors WHERE dst=?1", params![dst])?;
+        c.execute("DELETE FROM settings WHERE key=?1", params![replacing_key(dst)])?;
         if forget_history {
             for table in ["synced", "issue_map", "comment_map", "issue_sync"] {
                 c.execute(&format!("DELETE FROM {table} WHERE dst=?1"), params![dst])?;
@@ -377,6 +427,7 @@ impl Store {
         let mut removed = 0;
         for dst in dsts {
             removed += tx.execute("DELETE FROM mirrors WHERE dst=?1", params![dst])?;
+            tx.execute("DELETE FROM settings WHERE key=?1", params![replacing_key(dst)])?;
             if forget_history {
                 for table in ["synced", "issue_map", "comment_map", "issue_sync"] {
                     tx.execute(&format!("DELETE FROM {table} WHERE dst=?1"), params![dst])?;
@@ -846,6 +897,32 @@ mod tests {
         s.set_source("me/x", "https://codefloe.com/a/b").unwrap();
         assert!(s.load_done("me/x").unwrap().is_empty());
         assert_eq!(s.list_mirrors().unwrap()[0].src, "https://codefloe.com/a/b");
+    }
+
+    #[test]
+    fn a_new_destination_keeps_the_place_and_starts_empty() {
+        let s = temp_store("newdst");
+        for (src, dst) in [("o/a", "me/a"), ("o/b", "me/b"), ("o/c", "me/c")] {
+            s.add_mirror(&m(src, dst)).unwrap();
+        }
+        s.mark_done("me/a", "v1", &Signature::new()).unwrap();
+        s.start_replacing("me/a").unwrap();
+        assert!(s.is_replacing("ME/A") && s.load_done("me/a").unwrap().is_empty());
+        s.mark_done("me/a", "v1", &Signature::new()).unwrap();
+        assert!(s.set_destination("me/a", "ME/B").is_err());
+        assert!(s.set_destination("me/none", "me/x").is_err());
+        s.set_destination("me/a", "me/a-mirror").unwrap();
+        let list: Vec<(String, String)> = s.list_mirrors().unwrap().into_iter().map(|m| (m.src, m.dst)).collect();
+        assert_eq!(list[0], ("o/a".to_string(), "me/a-mirror".to_string()));
+        assert!(s.load_done("me/a-mirror").unwrap().is_empty() && s.load_done("me/a").unwrap().is_empty());
+        assert!(!s.is_replacing("me/a"));
+        // Emptying a repo never goes on for a mirror that was removed or changed since
+        s.start_replacing("me/b").unwrap();
+        s.set_source("me/b", "o/other").unwrap();
+        assert!(!s.is_replacing("me/b"));
+        s.start_replacing("me/c").unwrap();
+        s.remove_mirror("me/c", false).unwrap();
+        assert!(!s.is_replacing("me/c"));
     }
 
     #[test]

@@ -379,6 +379,15 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             with_shared(|s| s.status.remove(dst))?;
             Ok(Value::Null)
         }
+        // The destination holds different code. Three ways out: this one, "new_dst", or "set_enabled" off
+        "replace_dst" => {
+            let dst = str_arg(args, "dst")?;
+            if !c.store.list_mirrors()?.iter().any(|m| m.dst == dst) {
+                return Err(anyhow!("There is no mirror into {dst}."));
+            }
+            check(Cmd::Replace(dst.to_string()), args)
+        }
+        "new_dst" => new_destination(args),
         "remove" => {
             let dst = str_arg(args, "dst")?;
             c.store.remove_mirror(dst, args["forget"].as_bool().unwrap_or(false))?;
@@ -561,7 +570,7 @@ fn check(mut cmd: Cmd, args: &Value) -> Result<Value> {
     let settings = c.store.load_settings();
     let mut parts = parts(args);
     if !force && settings.skip_metered && crate::metered::is_metered() {
-        let can_limit = parts.is_none() && settings.metered_scope().any();
+        let can_limit = parts.is_none() && !matches!(cmd, Cmd::Replace(_)) && settings.metered_scope().any();
         if !(flag("limited") && can_limit) {
             with_shared(|s| s.metered = true)?;
             // the app asks first, then calls again with "force" or "limited"
@@ -582,8 +591,9 @@ fn check(mut cmd: Cmd, args: &Value) -> Result<Value> {
     Ok(json!({ "metered": false, "battery_saver": false }))
 }
 
-fn mirror_json(m: &Mirror, status: &HashMap<String, String>, current: Option<&str>) -> Value {
+fn mirror_json(m: &Mirror, all: &[Mirror], status: &HashMap<String, String>, current: Option<&str>) -> Value {
     let text = sync::shown_status(&m.dst, m.enabled, status.get(&m.dst).map(String::as_str));
+    let conflict = m.enabled && crate::gitops::is_conflict(&text);
     json!({
         "src": m.src,
         "dst": m.dst,
@@ -591,6 +601,9 @@ fn mirror_json(m: &Mirror, status: &HashMap<String, String>, current: Option<&st
         "issues": m.issues,
         "status": text,
         "failed": text.starts_with("Failed"),
+        // The destination holds different code and the user has to choose; the name is one to offer for a new repo
+        "conflict": conflict,
+        "other_dst": conflict.then(|| sync::other_name(&m.dst, all)),
         "running": current == Some(m.dst.as_str()),
         "src_url": source_link(&m.src),
         "dst_url": format!("https://github.com/{}", m.dst),
@@ -617,7 +630,7 @@ fn state(view: bool) -> Result<Value> {
         let there = there.filter(|_| !s.busy);
         let current = there.map_or(&s.current, |o| &o.current);
         let progress = there.map_or(&s.progress, |o| &o.progress);
-        let list: Vec<Value> = mirrors.iter().map(|m| mirror_json(m, &s.status, current.as_deref())).collect();
+        let list: Vec<Value> = mirrors.iter().map(|m| mirror_json(m, &mirrors, &s.status, current.as_deref())).collect();
         json!({
             "busy": s.busy || there.is_some(),
             // The name of the connected device the check runs on; null when it runs here
@@ -706,6 +719,32 @@ fn add_mirror(args: &Value) -> Result<Value> {
         notify(msg);
     });
     Ok(json!({ "pending": true }))
+}
+
+/// Lets a mirror copy into a new repo ("new") that is created for it, instead of into "dst".
+fn new_destination(args: &Value) -> Result<Value> {
+    let c = ctl()?;
+    let dst = str_arg(args, "dst")?.to_string();
+    let new = str_arg(args, "new")?.trim().to_string();
+    let private = args["private"].as_bool().unwrap_or(false);
+    let token = token_value();
+    if token.is_empty() {
+        return Err(anyhow!("Connect your GitHub account first, so the repo can be created for you."));
+    }
+    sync::check_new_destination(&c.store, &dst, &new)?;
+    with_shared(|s| s.creating = true)?;
+    CHANGED.ring();
+    std::thread::spawn(move || {
+        let msg = match sync::use_new_destination(&c.store, &token, &dst, &new, private) {
+            Ok(done) => done,
+            Err(e) => format!("Could not switch to {new}: {e:#}"),
+        };
+        sync::log(msg.clone());
+        with_shared(|s| s.creating = false).ok();
+        CHANGED.ring();
+        notify(msg);
+    });
+    Ok(Value::Null)
 }
 
 fn add_after_create(m: &Mirror, ok: String) -> String {
@@ -923,6 +962,17 @@ mod tests {
         let names: Vec<&str> = s["mirrors"].as_array().unwrap().iter().map(|m| m["dst"].as_str().unwrap()).collect();
         assert_eq!(names, ["me/one", "me/two"]);
         assert_eq!(s["mirrors"][1]["src_url"], "https://codeberg.org/a/b");
+
+        // Different code at the destination is offered to be resolved, unless the mirror is off
+        assert_eq!(s["mirrors"][0]["conflict"], false);
+        let failed = format!("Failed: {}", "the destination repo already has different history on \"main\", so nothing was overwritten.");
+        with_shared(|s| s.status.insert("me/one".into(), failed)).unwrap();
+        let one = ok("state", "")["mirrors"][0].clone();
+        assert_eq!((one["conflict"].as_bool(), one["other_dst"].as_str()), (Some(true), Some("me/one-mirror")));
+        assert!(err("replace_dst", r#"{"dst":"me/none"}"#).contains("no mirror"));
+        assert!(err("replace_dst", r#"{"dst":"me/one"}"#).contains("Connect your GitHub account"));
+        assert!(err("new_dst", r#"{"dst":"me/one","new":"me/three"}"#).contains("Connect your GitHub account"));
+        with_shared(|s| s.status.remove("me/one")).unwrap();
 
         ok("move", r#"{"dst":"me/two","delta":-1}"#);
         ok("set_enabled", r#"{"dst":"me/one","on":false}"#);

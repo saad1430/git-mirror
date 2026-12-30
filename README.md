@@ -238,7 +238,12 @@ and the failed one is tried again at the next check.
 
 **It worked for a long time and now the code is refused.**
 Either the copy was changed by hand, or the original project rewrote its history. Git-Mirror doesn't overwrite your copy in
-that case. To start fresh, mirror into a new, empty repository.
+that case. It asks what to do, and **Resolve** next to the mirror asks again later:
+
+- **Copy into a new repo.** Git-Mirror creates it, and the old one stays as it is.
+- **Replace what is there.** The old code, branches, tags and releases are deleted, which can't be undone. Issues, pull
+  requests, stars and settings stay.
+- **Turn the mirror off.**
 
 **Why does it only copy the default branch?**
 A mirror keeps a project and its releases safe, not every branch that someone is working on. All tags are copied.
