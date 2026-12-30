@@ -6,7 +6,7 @@ use crate::store::{Scope, parse_backup, Export, Run, Settings, Store, Totals, Us
 use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::update::{self, Release};
 use crate::timefmt::{local_datetime, stored_datetime};
-use crate::{battery, cache, lan, live, metered, pair, platform, selfquit, tray};
+use crate::{battery, cache, gitops, lan, live, metered, pair, platform, selfquit, tray};
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -50,6 +50,8 @@ enum Note {
     /// Something another device refused.
     Refused(String),
     AddMirror(Mirror, String),
+    /// A mirror got a new destination repo, or why not.
+    NewDestination(std::result::Result<String, String>),
     ImportReady { export: Export, skipped: usize },
     Token(std::result::Result<(String, String), String>), // Ok((login, message))
     SignInCode(DeviceCode),
@@ -65,11 +67,24 @@ enum Note {
     UpdateInstalled(std::result::Result<update::Installed, String>),
 }
 
+/// The question what to do with a destination that holds different code.
+struct Resolve {
+    dst: String,
+    /// The user picked "replace" and is asked once more.
+    replacing: bool,
+    new_dst: String,
+    private: bool,
+    /// The new repo is being created.
+    working: bool,
+    error: String,
+}
+
 enum Change {
     Move(String, i32),
     CheckOne(String),
     CheckPart(String, Scope),
     EditSource(String, String),
+    Resolve(String),
     Enabled(String, bool),
     KeepFiles(String, bool),
     Issues(String, bool),
@@ -157,6 +172,9 @@ pub struct App {
     pending_remove: Option<PendingRemove>,
     /// A mirror whose source is being changed: (destination, text in the box, why it was refused).
     edit_source: Option<(String, String, String)>,
+    resolve: Option<Resolve>,
+    /// The mirrors this was already asked about by itself; the button in the list asks again.
+    resolve_asked: std::collections::HashSet<String>,
     pending_import: Option<(Export, usize)>,
 
     token_input: String,
@@ -198,6 +216,8 @@ pub struct App {
     lan_polled: Option<Instant>,
     lan_found: Vec<lan::Found>,
     lan_searched: Option<Instant>,
+    /// The Devices tab is the open one.
+    devices_shown: bool,
     lan_searching: bool,
     /// A device wants to connect and its code is on screen.
     lan_asked: bool,
@@ -281,6 +301,8 @@ impl App {
             notice,
             pending_remove: None,
             edit_source: None,
+            resolve: None,
+            resolve_asked: Default::default(),
             pending_import: None,
             token_input: String::new(),
             remember_token: HAS_CRED_STORE,
@@ -308,6 +330,7 @@ impl App {
             lan_polled: None,
             lan_found: Vec::new(),
             lan_searched: None,
+            devices_shown: false,
             lan_searching: false,
             lan_asked: false,
         };
@@ -377,6 +400,7 @@ impl App {
                 Cmd::CheckNow => (None, Scope::ALL),
                 Cmd::CheckOne(d) => (Some(d), Scope::ALL),
                 Cmd::CheckParts(d, s) => (d, s),
+                Cmd::Replace(_) | Cmd::Wake => return, // only for the worker here
             };
             if let Err(e) = live::check_on(&id, dst.as_deref(), scope) {
                 tx.send(Note::Refused(format!("The check did not start: {e:#}"))).ok();
@@ -507,6 +531,17 @@ impl App {
                     self.creating = false;
                     self.notice = s;
                 }
+                Note::NewDestination(result) => match result {
+                    Ok(msg) => {
+                        self.resolve = None;
+                        self.notice = msg;
+                        self.reload();
+                    }
+                    Err(e) => match &mut self.resolve {
+                        Some(r) => (r.working, r.error) = (false, e),
+                        None => self.notice = e,
+                    },
+                },
                 Note::AddMirror(m, msg) => {
                     self.creating = false;
                     match self.store.add_mirror(&m) {
@@ -1072,6 +1107,9 @@ impl App {
                         row.col(|ui| {
                             let text = sync::shown_status(&m.dst, m.enabled, self.status.get(&m.dst).map(String::as_str));
                             let color = if text.starts_with("Failed") { Color32::LIGHT_RED } else { ui.visuals().text_color() };
+                            if m.enabled && gitops::is_conflict(&text) && ui.button("Resolve").on_hover_text("Choose what to do with the different code there").clicked() {
+                                change = Some(Change::Resolve(m.dst.clone()));
+                            }
                             ui.add(egui::Label::new(RichText::new(&text).color(color)).truncate());
                         });
                         row.col(|ui| {
@@ -1136,7 +1174,11 @@ impl App {
                 ui.label(RichText::new(format!("copied from {}", m.src)).small().weak());
                 let text = sync::shown_status(&m.dst, m.enabled, self.status.get(&m.dst).map(String::as_str));
                 let color = if text.starts_with("Failed") { Color32::LIGHT_RED } else { ui.visuals().text_color() };
+                let conflict = m.enabled && gitops::is_conflict(&text);
                 ui.label(RichText::new(text).color(color));
+                if conflict && ui.button("Resolve").clicked() {
+                    change = Some(Change::Resolve(m.dst.clone()));
+                }
 
                 ui.horizontal_wrapped(|ui| {
                     let mut keep = m.keep_files;
@@ -1181,6 +1223,126 @@ impl App {
         self.apply_mirror_change(change, remove);
     }
 
+    fn ask_resolve(&mut self, dst: String) {
+        self.resolve_asked.insert(dst.clone());
+        let new_dst = sync::other_name(&dst, &self.mirrors);
+        self.resolve = Some(Resolve { dst, replacing: false, new_dst, private: self.new_private, working: false, error: String::new() });
+    }
+
+    /// A destination that turned out to hold different code: asks what to do, once by itself and then from the list.
+    fn resolve_dialog(&mut self, ctx: &egui::Context) {
+        let free = self.edit_source.is_none() && self.pending_where.is_none() && self.pending_metered.is_none() && self.pending_remove.is_none() && self.pending_import.is_none();
+        if self.resolve.is_none() && free && self.token_set() {
+            let conflict = |m: &&Mirror| m.enabled && self.status.get(&m.dst).is_some_and(|s| gitops::is_conflict(s));
+            let next = self.mirrors.iter().filter(conflict).map(|m| m.dst.clone()).find(|d| !self.resolve_asked.contains(d));
+            if let Some(dst) = next {
+                self.ask_resolve(dst);
+            }
+        }
+        enum Pick {
+            Replace,
+            New,
+            Off,
+            Close,
+        }
+        let ready = self.token_set();
+        let running = self.current_anywhere().filter(|_| self.busy_anywhere());
+        let Some(r) = &mut self.resolve else { return };
+        let Some(m) = self.mirrors.iter().find(|m| m.dst == r.dst) else {
+            self.resolve = None; // removed meanwhile, here or on a connected device
+            return;
+        };
+        let running = running.as_deref() == Some(r.dst.as_str());
+        let mut pick = None;
+        let title = if r.replacing { "Delete what is there?" } else { "The destination has different code" };
+        egui::Window::new(title).id(egui::Id::new("resolve")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_max_width(400.0);
+            let wide = egui::vec2(ui.available_width(), 32.0);
+            if r.replacing {
+                ui.label(format!("This deletes all code, branches, tags and releases that are only in {}, and copies {} into it.", r.dst, m.src));
+                ui.label("Its issues, pull requests, stars and settings stay.");
+                ui.colored_label(AMBER, "This can't be undone.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let delete = egui::Button::new(RichText::new("Delete and replace").color(Color32::LIGHT_RED));
+                    if ui.add_enabled(ready && !running, delete).clicked() {
+                        pick = Some(Pick::Replace);
+                    }
+                    if ui.button("Back").clicked() {
+                        r.replacing = false;
+                    }
+                });
+                return;
+            }
+            ui.label(format!("{} holds code that is not in {}. Nothing was overwritten. What should happen?", r.dst, m.src));
+            if !ready {
+                ui.colored_label(AMBER, "Connect your GitHub account in Settings to change repos from this device.");
+            }
+            ui.add_space(6.0);
+            ui.add_enabled_ui(ready && !r.working && !running, |ui| {
+                ui.strong("Copy into a new repo");
+                ui.label(RichText::new(format!("{} stays as it is.", r.dst)).small().weak());
+                ui.add(egui::TextEdit::singleline(&mut r.new_dst).desired_width(f32::INFINITY));
+                ui.checkbox(&mut r.private, "Make the new repo private");
+                if ui.add(egui::Button::new("Create and use it").min_size(wide)).clicked() {
+                    pick = Some(Pick::New);
+                }
+                ui.separator();
+                ui.strong("Replace what is there");
+                if ui.add(egui::Button::new("Delete the old content...").min_size(wide)).clicked() {
+                    r.replacing = true;
+                }
+            });
+            ui.separator();
+            ui.add_enabled_ui(!r.working, |ui| {
+                ui.strong("Stop copying");
+                if ui.add(egui::Button::new("Turn this mirror off").min_size(wide)).clicked() {
+                    pick = Some(Pick::Off);
+                }
+            });
+            ui.add_space(4.0);
+            if running {
+                ui.label("This mirror is being checked right now.");
+            }
+            if !r.error.is_empty() {
+                ui.colored_label(AMBER, r.error.as_str());
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Decide later").clicked() {
+                    pick = Some(Pick::Close);
+                }
+                if r.working {
+                    ui.spinner();
+                }
+            });
+        });
+        let dst = r.dst.clone();
+        match pick {
+            None => {}
+            Some(Pick::New) => {
+                (r.working, r.error) = (true, String::new());
+                let (new, private) = (r.new_dst.trim().to_string(), r.private);
+                let (store, token, tx) = (self.store.clone(), self.token_value(), self.note_tx.clone());
+                std::thread::spawn(move || {
+                    let done = sync::use_new_destination(&store, &token, &dst, &new, private);
+                    if let Ok(msg) = &done {
+                        sync::log(msg.clone());
+                    }
+                    tx.send(Note::NewDestination(done.map_err(|e| format!("{e:#}")))).ok();
+                });
+            }
+            Some(Pick::Replace) => {
+                self.resolve = None;
+                self.check_here(Cmd::Replace(dst));
+            }
+            Some(Pick::Off) => {
+                self.resolve = None;
+                self.apply_mirror_change(Some(Change::Enabled(dst, false)), None);
+            }
+            Some(Pick::Close) => self.resolve = None,
+        }
+    }
+
     fn apply_mirror_change(&mut self, change: Option<Change>, remove: Option<PendingRemove>) {
         if let Some(c) = change {
             let r = match c {
@@ -1190,6 +1352,10 @@ impl App {
                 }
                 Change::CheckPart(d, scope) => {
                     self.request_check(Cmd::CheckParts(Some(d), scope));
+                    Ok(())
+                }
+                Change::Resolve(d) => {
+                    self.ask_resolve(d);
                     Ok(())
                 }
                 Change::EditSource(d, src) => {
@@ -1565,6 +1731,13 @@ impl App {
     }
 
     fn devices_tab(&mut self, ui: &mut egui::Ui) {
+        if !std::mem::replace(&mut self.devices_shown, true) {
+            lan::scan(true);
+        }
+        // A window left open in the background, or hidden in the tray, doesn't keep a scan going
+        if ui.input(|i| i.focused) {
+            lan::devices_open();
+        }
         let info = lan::info();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if info.paired {
@@ -1677,10 +1850,22 @@ impl App {
         }
     }
 
+    /// Starts a scan of the network, or stops the one that is going on.
+    fn scan_button(&mut self, ui: &mut egui::Ui, scanning: bool) {
+        if ui.button(if scanning { "Stop scanning" } else { "Scan devices" }).clicked() {
+            lan::scan(!scanning);
+            self.lan_searched = None;
+        }
+        if scanning {
+            ui.spinner();
+        }
+    }
+
     /// Not shared and not connected: the shared devices around, and a way in with their code.
     fn search_cards(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if !self.lan_searching && self.lan_searched.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+        let scanning = lan::scanning();
+        if scanning && !self.lan_searching && self.lan_searched.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
             self.lan_searching = true;
             self.lan_searched = Some(Instant::now());
             let (tx, ctx) = (self.note_tx.clone(), ctx.clone());
@@ -1693,9 +1878,11 @@ impl App {
         lan_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Shared devices on this network");
-                ui.spinner();
+                self.scan_button(ui, scanning);
             });
-            if self.lan_found.is_empty() {
+            if !scanning && self.lan_found.is_empty() {
+                ui.label(RichText::new("Not scanning. Turn on \"Share this device\" on the other one, then press Scan devices.").weak());
+            } else if self.lan_found.is_empty() {
                 ui.label(RichText::new("Looking... Turn on \"Share this device\" on the other one, and it shows up here.").weak());
             }
             for f in self.lan_found.clone() {
@@ -1805,9 +1992,11 @@ impl App {
                 ui.heading(format!("Connected to {name}"));
             } else if info.problem.is_some() {
                 ui.heading(format!("{name} can't be reached"));
-                ui.label("It connects again by itself once that device is on, shared and on this network.");
-            } else {
+                ui.label("That device has to be on, shared and on this network. A scan finds it again.");
+            } else if info.scanning {
                 ui.heading(format!("Looking for {name}..."));
+            } else {
+                ui.heading(format!("Not connected to {name}"));
             }
             if online {
                 if let Some(p) = &info.peer {
@@ -1832,6 +2021,9 @@ impl App {
                     self.lan_state = None;
                     self.lan_message.clear();
                     self.lan_searched = None;
+                }
+                if !online {
+                    self.scan_button(ui, info.scanning);
                 }
                 if self.lan_waiting {
                     ui.spinner();
@@ -2680,7 +2872,7 @@ impl App {
         if self.pending_metered.is_some() {
             let mut choice = None;
             let mut limited = false;
-            let chosen = matches!(self.pending_metered, Some(Cmd::CheckParts(..)));
+            let chosen = matches!(self.pending_metered, Some(Cmd::CheckParts(..) | Cmd::Replace(_)));
             let allowed = self.settings.metered_scope();
             let can_limit = !self.pending_for_battery && !chosen && allowed.any();
             let for_battery = self.pending_for_battery;
@@ -2755,6 +2947,8 @@ impl App {
                 self.edit_source = None;
             }
         }
+
+        self.resolve_dialog(ctx);
 
         if self.confirm_reset {
             egui::Window::new("Reset statistics?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -3103,6 +3297,9 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.linked = live::linked();
+        if ctx.input(|i| i.focused) {
+            live::watching(); // connected devices keep up with each other closely only while somebody looks
+        }
 
         if selfquit::status().due {
             // The countdown ran out with no answer: close, without asking anything
@@ -3160,6 +3357,9 @@ impl eframe::App for App {
         }
         self.progress_bar(ctx);
         self.self_quit_banner(ctx);
+        if self.tab != Tab::Devices && std::mem::take(&mut self.devices_shown) {
+            lan::scan(false);
+        }
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Mirrors => self.mirrors_tab(ui),
             Tab::Log => self.log_tab(ui),

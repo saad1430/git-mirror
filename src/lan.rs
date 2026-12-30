@@ -7,6 +7,7 @@
 //! Pairing gives each pair of devices a random 256-bit key. Each TCP connection carries one request and one answer,
 //! sealed with ChaCha20-Poly1305 under keys made from that key and a fresh value from both sides, so nothing can be
 //! read, changed or replayed.
+use crate::bell::Bell;
 use crate::config::{parse_src, validate_dst, Mirror};
 use crate::store::{Scope, Store};
 use crate::sync::{self, Cmd, Engine, Event};
@@ -55,6 +56,15 @@ static PROBLEM: Mutex<Option<String>> = Mutex::new(None);
 static CLIENTS: Mutex<Vec<(Peer, Instant)>> = Mutex::new(Vec::new());
 static FOUND: Mutex<Vec<(Found, Instant)>> = Mutex::new(Vec::new());
 static SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Rings when sharing is switched on or off.
+static SHARING: Bell = Bell::new();
+/// The Devices page says this often enough that it is open; after this long without a word it is not.
+const PAGE_GONE: Duration = Duration::from_secs(15);
+/// Whether a scan is switched on, and when the Devices page was last on screen.
+static SCAN: Mutex<(bool, Option<Instant>)> = Mutex::new((false, None));
+static RECOVERING: AtomicBool = AtomicBool::new(false);
+/// When the last regular sync started.
+static SYNCED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Which of two devices has to be updated before they can work together.
 #[derive(Clone, Copy, Serialize, PartialEq, Debug)]
@@ -191,6 +201,7 @@ pub struct Info {
     /// The QR code that pairs without typing, a row per string, '1' for a dark square.
     pub qr: Vec<String>,
     pub sharing: bool,
+    pub scanning: bool,
     /// Set while another device waits for the code.
     pub asking: Option<Asking>,
     /// The shared device whose code has to be typed here now.
@@ -225,6 +236,51 @@ fn put(key: &str, value: &str) -> Result<()> {
     lan()?.store.set(key, value)
 }
 
+/// Starts or stops scanning the network for devices: the Devices page was opened, or the user asked for it there.
+pub fn scan(on: bool) {
+    if let Ok(mut s) = SCAN.lock() {
+        *s = (on, Some(Instant::now()));
+    }
+    RECOVERING.store(false, Ordering::SeqCst);
+    if on {
+        if let Ok(mut last) = SWEPT.lock() {
+            *last = None; // asks every address again
+        }
+        crate::live::hurry();
+    }
+}
+
+/// Called again and again while the Devices page is on screen. A scan ends by itself when this stops.
+pub fn devices_open() {
+    let resumed = SCAN.lock().is_ok_and(|mut s| {
+        let was = scan_active(*s);
+        s.1 = Some(Instant::now());
+        s.0 && !was
+    });
+    if resumed {
+        crate::live::hurry();
+    }
+}
+
+/// Whether a scan is going on: switched on, and the Devices page still on screen.
+pub fn scanning() -> bool {
+    SCAN.lock().is_ok_and(|s| scan_active(*s))
+}
+
+fn scan_active((on, open): (bool, Option<Instant>)) -> bool {
+    on && open.is_some_and(|t| t.elapsed() < PAGE_GONE)
+}
+
+/// A connection was just lost: the next few tries to get it back may look for a new address.
+pub(crate) fn recover(on: bool) {
+    RECOVERING.store(on, Ordering::SeqCst);
+}
+
+/// Whether the network may be searched now. Nothing searches it all the time.
+pub(crate) fn looking() -> bool {
+    scanning() || RECOVERING.load(Ordering::SeqCst)
+}
+
 /// Starts listening (if sharing is on) and the automatic sync. Safe to call more than once.
 pub fn start(store: Store, engine: &'static Engine) {
     if LAN.set(Lan { store, engine }).is_err() {
@@ -245,12 +301,26 @@ pub fn start(store: Store, engine: &'static Engine) {
     std::thread::spawn(serve);
     std::thread::spawn(discovery);
     crate::live::start();
-    std::thread::spawn(|| loop {
-        std::thread::sleep(Duration::from_secs(30));
-        if is_client() && setting("lan_auto") != "0" && !sync::is_busy() {
-            sync_now().ok(); // the outcome is kept for the screen
-        }
-    });
+}
+
+/// The engine starts a moment before this part does. Its first check waits here, to know about a connected device.
+pub(crate) fn wait_for_start() {
+    let end = Instant::now() + Duration::from_secs(2);
+    while LAN.get().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The regular sync, while connected: often when somebody is looking, else rarely. A changed mirror list doesn't wait
+/// for it (see `follow_list`).
+pub(crate) fn regular_sync() {
+    let every = Duration::from_secs(if crate::live::watched() { 30 } else { 15 * 60 });
+    let Ok(mut last) = SYNCED.lock() else { return };
+    if last.is_some_and(|t| t.elapsed() < every) || setting("lan_auto") == "0" || sync::is_busy() {
+        return;
+    }
+    *last = Some(Instant::now());
+    std::thread::spawn(|| sync_now().ok()); // the outcome is kept for the screen
 }
 
 // ---------- what the screens call ----------
@@ -322,6 +392,7 @@ pub fn info() -> Info {
         give_account: setting("lan_give_account") == "1",
         qr: qr(&link),
         sharing,
+        scanning: scanning(),
         asking: crate::pair::asking().map(|(name, code)| Asking { name, code }),
         entering: crate::pair::entering(),
         address: hosts.first().cloned(),
@@ -387,7 +458,7 @@ pub fn remove_client(id: &str) -> Result<()> {
 fn client_info(k: &Known) -> Device {
     let seen = CLIENTS.lock().ok().and_then(|c| c.iter().find(|(p, _)| p.id == k.id).cloned());
     match seen {
-        Some((p, at)) => p.info(at.elapsed() < Duration::from_secs(15)),
+        Some((p, at)) => p.info(at.elapsed() < Duration::from_secs(15) || crate::live::is_linked(&p.id)),
         None => Peer { id: k.id.clone(), name: k.name.clone(), version: k.version.clone() }.info(false),
     }
 }
@@ -423,7 +494,10 @@ pub fn set_sharing(on: bool) -> Result<()> {
     if let Ok(mut c) = CLIENTS.lock() {
         c.clear();
     }
-    put("lan_share", if on { "1" } else { "0" })
+    put("lan_share", if on { "1" } else { "0" })?;
+    SHARING.ring();
+    crate::live::hurry();
+    Ok(())
 }
 
 pub fn set_auto(on: bool) -> Result<()> {
@@ -516,8 +590,10 @@ pub fn remote(method: &str, args: Value) -> Result<Value> {
     let key = setting("lan_peer");
     let ask = |method: &str, args: Value| -> Result<Result<Value>> {
         let saved: Option<SocketAddr> = setting("lan_addr").parse().ok();
-        let addr = match saved.filter(answers) {
+        // While connected the request itself shows whether it is still there, which saves a connection each time
+        let addr = match saved.filter(|a| ONLINE.load(Ordering::SeqCst) || answers(a)) {
             Some(a) => a,
+            None if !looking() => bail!("{} could not be reached. Open Devices and scan to look for it on this network.", info_name()),
             None => {
                 // Asking every address of the network is for people who are waiting, so rarely done from here
                 let a = find(&peer_id(), sweep_due(Duration::from_secs(600))).with_context(|| {
@@ -906,8 +982,9 @@ fn is_local(ip: IpAddr) -> bool {
 
 /// Waits until sharing is switched on, so nothing listens on the network before that.
 fn wait_for_sharing() {
+    let mut heard = 0;
     while !is_sharing() {
-        std::thread::sleep(Duration::from_secs(1));
+        SHARING.wait(&mut heard, Duration::from_secs(3600));
     }
 }
 
@@ -1265,6 +1342,15 @@ mod tests {
         assert_eq!(merge(&base, &list("abcd"), &list("cab")), list("cabd")); // added here, moved there
         assert_eq!(merge(&base, &list("cb"), &base), list("cb")); // moved and removed here
         assert_eq!(merge(&[], &list("ba"), &list("ab")), list("ab")); // the first sync
+    }
+
+    #[test]
+    fn a_scan_ends_with_the_page() {
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
+        assert!(!scan_active((false, None))); // the Devices page was never opened
+        assert!(scan_active((true, ago(0))));
+        assert!(!scan_active((false, ago(0)))); // stopped by the user
+        assert!(!scan_active((true, ago(20)))); // the page was left
     }
 
     #[test]

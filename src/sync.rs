@@ -45,6 +45,11 @@ pub enum Cmd {
     CheckOne(String),
     /// A check of some parts only (source, releases, or what a metered connection allows): every mirror, or one.
     CheckParts(Option<String>, Scope),
+    /// Check this mirror and, when its destination holds different code, replace everything there. Only after the user
+    /// confirmed it, and only on this device.
+    Replace(String),
+    /// Look at the clock and the settings again.
+    Wake,
 }
 
 /// Sends commands to the worker. Sending also raises a flag, so an issue copy that is in progress notices that
@@ -56,7 +61,7 @@ impl CmdSender {
     pub fn send(&self, cmd: Cmd) -> std::result::Result<(), std::sync::mpsc::SendError<Cmd>> {
         CMD_PENDING.store(true, Ordering::SeqCst);
         // Asked for while another mirror is being checked: it shows as queued right away
-        if let Cmd::CheckOne(d) | Cmd::CheckParts(Some(d), _) = &cmd {
+        if let Cmd::CheckOne(d) | Cmd::Replace(d) | Cmd::CheckParts(Some(d), _) = &cmd {
             if is_busy() && current_mirror().as_ref() != Some(d) {
                 if let Ok(mut q) = QUEUED.lock() {
                     if !q.contains(d) {
@@ -88,6 +93,31 @@ pub fn is_metered_now() -> bool {
 pub fn is_busy() -> bool {
     BUSY.load(Ordering::SeqCst)
 }
+/// The running check covers every mirror and every part.
+static FULL_ROUND: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_full_round() -> bool {
+    FULL_ROUND.load(Ordering::SeqCst)
+}
+
+/// The mirrors whose destination may be replaced in the check that is about to run. The worker fills and empties it.
+static REPLACE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn may_replace(dst: &str) {
+    if let Ok(mut r) = REPLACE.lock() {
+        r.push(dst.to_string());
+    }
+}
+
+/// Takes the permission back, whether or not it was used. True when there was one.
+fn take_replace(dst: &str) -> bool {
+    REPLACE.lock().is_ok_and(|mut r| {
+        let before = r.len();
+        r.retain(|d| d != dst);
+        r.len() != before
+    })
+}
+
 static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// The last status line of each mirror and the one being checked, for a connected device to read.
@@ -508,8 +538,9 @@ fn check_destination(ctx: &Ctx) -> Result<()> {
     }
 }
 
-/// `with_branch` false sends only the tags (a releases-only check).
-fn mirror_git(ctx: &Ctx, with_branch: bool) -> Result<()> {
+/// `with_branch` false sends only the tags (a releases-only check). `replace`: different code at the destination makes
+/// room for this. Returns true when the destination was emptied, so that nothing copied earlier is there any more.
+fn mirror_git(ctx: &Ctx, with_branch: bool, replace: bool) -> Result<bool> {
     let src = &ctx.src;
     let src_url = match &ctx.src_host {
         Some(h) => format!("https://{h}/{src}.git"),
@@ -526,11 +557,75 @@ fn mirror_git(ctx: &Ctx, with_branch: bool) -> Result<()> {
     let branch = default_branch(ctx, remote_head)?;
     logln!("Sending to {} ...", ctx.dst);
     let dst_url = format!("https://github.com/{}.git", ctx.dst);
-    if with_branch {
-        crate::gitops::push_destination(&cache, &dst_url, &ctx.token, &branch)
-    } else {
-        crate::gitops::push_tags(&cache, &dst_url, &ctx.token, &branch)
+    if !with_branch {
+        crate::gitops::push_tags(&cache, &dst_url, &ctx.token, &branch)?;
+        return Ok(false);
     }
+    match crate::gitops::push_destination(&cache, &dst_url, &ctx.token, &branch) {
+        Err(e) if replace && e.is::<crate::gitops::DifferentHistory>() => {
+            logln!("Replacing what is in {}, as you chose...", ctx.dst);
+            crate::gitops::overwrite_destination(&cache, &dst_url, &ctx.token, &branch)?;
+            ctx.store.start_replacing(&ctx.dst)?;
+        }
+        other => other?,
+    }
+    // Also when an earlier check was cut off while it did this
+    if !ctx.store.is_replacing(&ctx.dst) {
+        return Ok(false);
+    }
+    remove_releases(ctx, API)?;
+    use_branch(ctx, API, &branch)?;
+    for kept in crate::gitops::remove_leftovers(&cache, &dst_url, &ctx.token, &branch)? {
+        logln!("  GitHub kept {kept}");
+    }
+    ctx.store.done_replacing(&ctx.dst)?;
+    Ok(true)
+}
+
+/// Deletes every release of the destination, with its files. The tags are dealt with separately.
+fn remove_releases(ctx: &Ctx, api: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Old {
+        id: u64,
+    }
+    let url = format!("{api}/repos/{}/releases", ctx.dst);
+    let mut removed = 0;
+    loop {
+        let page: Vec<Old> =
+            with_retry(|| Ok(ctx.req("GET", &url).query("per_page", "100").timeout(Duration::from_secs(60)).call()?.json_counted()?))?;
+        let before = removed;
+        for old in &page {
+            if cancelled() {
+                bail!("stopped by user");
+            }
+            emit(Event::Progress { label: format!("Removing the old releases of {}: {removed} so far", ctx.dst), frac: None });
+            match with_retry(|| Ok(ctx.req("DELETE", &format!("{url}/{}", old.id)).timeout(Duration::from_secs(60)).call()?)) {
+                Ok(_) => removed += 1,
+                // Already gone: the list can be a moment behind
+                Err(e) if matches!(e.downcast_ref::<ureq::Error>(), Some(ureq::Error::Status(404, _))) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if removed == before {
+            break;
+        }
+    }
+    if removed > 0 {
+        logln!("  removed {removed} old release(s)");
+    }
+    emit(Event::ProgressClear);
+    Ok(())
+}
+
+/// Makes `branch` the default one of the destination: GitHub doesn't delete the branch that is.
+fn use_branch(ctx: &Ctx, api: &str, branch: &str) -> Result<()> {
+    let url = format!("{api}/repos/{}", ctx.dst);
+    let now: RepoInfo = with_retry(|| Ok(ctx.req("GET", &url).timeout(Duration::from_secs(60)).call()?.json_counted()?))?;
+    if now.default_branch != branch {
+        let change = serde_json::json!({ "default_branch": branch });
+        with_retry(|| Ok(ctx.req("PATCH", &url).timeout(Duration::from_secs(60)).send_json(change.clone())?))?;
+    }
+    Ok(())
 }
 
 // ---------- releases ----------
@@ -757,10 +852,10 @@ fn copy_release(ctx: &Ctx, rel: &Release, workdir: &Path, prev: Option<&Signatur
     Ok(())
 }
 
-fn run_cycle(ctx: &Ctx, state: &mut State, scope: Scope) -> Result<()> {
+fn run_cycle(ctx: &Ctx, state: &mut State, scope: Scope, replace: bool) -> Result<()> {
     check_destination(ctx)?;
-    if scope.code || scope.releases {
-        mirror_git(ctx, scope.code)?;
+    if (scope.code || scope.releases) && mirror_git(ctx, scope.code, replace)? {
+        state.done.clear();
     }
     if !scope.releases {
         logln!("Releases are left out of this check.");
@@ -838,6 +933,19 @@ pub struct Engine {
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
+/// Makes the worker look at the clock and the settings now. It never interrupts what is running.
+pub(crate) fn wake() {
+    if let Some(e) = ENGINE.get() {
+        e.cmd_tx.0.send(Cmd::Wake).ok(); // not CmdSender::send: nothing has to step aside for this
+    }
+}
+
+/// Called when settings were saved, so that a new interval counts right away.
+pub(crate) fn settings_changed() {
+    wake();
+    crate::update::settings_changed();
+}
+
 /// Starts the worker the first time and returns the same one afterwards, so closing and reopening
 /// the window (Android) never starts a second worker.
 pub fn start_engine(dir: PathBuf, store: Store, initial_token: String) -> &'static Engine {
@@ -857,7 +965,10 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
     let mut skip_startup = store.load_settings().skip_startup_check;
     // What the next manual round covers
     let mut parts = Scope::ALL;
+    // How often in a row a due check was put off for one on a connected device
+    let mut put_off = 0;
     loop {
+        let mut soon = false;
         // `anchor` is when the code and release part of the round ended. The next scheduled check counts from
         // there, not from the end of the issue and pull request copying that follows it, so a long issue copy
         // never pushes the schedule back (it steps aside when the next check is due instead).
@@ -867,8 +978,23 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
         } else if kind == "manual" {
             sync_all(&client, &dir, &store, &token, &rx, None, kind, None, std::mem::replace(&mut parts, Scope::ALL))
         } else {
-            run_due(&client, &dir, &store, &token, &rx, kind)
+            if kind == "startup" {
+                crate::lan::wait_for_start();
+            }
+            match hold_back(crate::live::checking_elsewhere(), put_off) {
+                Hold::No => run_due(&client, &dir, &store, &token, &rx, kind),
+                Hold::Skip(name) => {
+                    logln!("Skipped this check: {name} is checking the same mirrors right now.");
+                    None
+                }
+                Hold::Later(name) => {
+                    logln!("{name} is checking right now, so the check here waits a few minutes.");
+                    soon = true;
+                    None
+                }
+            }
         };
+        put_off = if soon { put_off + 1 } else { 0 };
         let anchor = ran.unwrap_or_else(Instant::now);
         let mut secs = store.load_settings().check_minutes as u64 * 60;
         // The schedule is kept on the wall clock as well as on `Instant`. `Instant` stops counting while a phone
@@ -878,12 +1004,31 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
         let anchor_wall = chrono::Local::now() - elapsed;
         let mut next = anchor + Duration::from_secs(secs);
         let mut next_wall = anchor_wall + chrono::Duration::seconds(secs as i64);
+        if soon {
+            next = anchor + PUT_OFF;
+            next_wall = anchor_wall + chrono::Duration::seconds(PUT_OFF.as_secs() as i64);
+        }
         let announce = |at: chrono::DateTime<chrono::Local>| emit(Event::NextCheck(Some(at)));
         announce(next_wall);
         while rx.try_recv().is_ok() {} // ignore clicks that arrived mid-sync
-        let mut ticks = 0u32;
         loop {
-            match rx.recv_timeout(Duration::from_millis(500)) {
+            set_queued(Vec::new()); // nothing runs: a click that could not start a check isn't queued either
+            // Read after the commands were dropped, so a changed interval is never missed
+            let now_secs = store.load_settings().check_minutes as u64 * 60;
+            if now_secs != secs {
+                secs = now_secs;
+                next = anchor + Duration::from_secs(secs);
+                next_wall = anchor_wall + chrono::Duration::seconds(secs as i64);
+                announce(next_wall);
+            }
+            let left = time_left(next, next_wall);
+            if left.is_zero() {
+                kind = "scheduled";
+                break;
+            }
+            // Sleeps until something is asked or the check is due. The wall clock can jump ahead (a phone or PC that
+            // was asleep), hence the look once a minute; on Android the alarm for the check also sends a Wake.
+            match rx.recv_timeout(left.min(Duration::from_secs(60))) {
                 Ok(Cmd::CheckNow) => {
                     kind = "manual";
                     break;
@@ -899,34 +1044,51 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                     while rx.try_recv().is_ok() {}
                     announce(next_wall);
                 }
+                Ok(Cmd::Replace(dst)) => {
+                    may_replace(&dst);
+                    sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next), Scope::ALL);
+                    take_replace(&dst); // never left over for a later check
+                    while rx.try_recv().is_ok() {}
+                    announce(next_wall);
+                }
                 Ok(Cmd::CheckParts(Some(dst), scope)) => {
                     sync_all(&client, &dir, &store, &token, &rx, Some(&dst), "single", Some(next), scope);
                     while rx.try_recv().is_ok() {}
                     announce(next_wall);
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    ticks += 1;
-                    set_queued(Vec::new()); // nothing runs: a click that could not start a check isn't queued either
-                    // Pick up a changed interval without waiting for the old one to run out
-                    if ticks % 4 == 0 {
-                        let now_secs = store.load_settings().check_minutes as u64 * 60;
-                        if now_secs != secs {
-                            secs = now_secs;
-                            next = anchor + Duration::from_secs(secs);
-                            next_wall = anchor_wall + chrono::Duration::seconds(secs as i64);
-                            announce(next_wall);
-                        }
-                    }
-                    if Instant::now() >= next || chrono::Local::now() >= next_wall {
-                        kind = "scheduled";
-                        break;
-                    }
-                }
+                Ok(Cmd::Wake) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
         emit(Event::NextCheck(None));
     }
+}
+
+/// How long a check waits for a different one on a connected device, and how often in a row before it runs anyway.
+const PUT_OFF: Duration = Duration::from_secs(5 * 60);
+const PUT_OFF_MOST: u32 = 6;
+
+#[derive(Debug, PartialEq)]
+enum Hold {
+    No,
+    Skip(String),
+    Later(String),
+}
+
+/// Whether a check that starts by itself makes room for the one on a connected device (see
+/// `live::checking_elsewhere`). When that one covers the same work this round is left out, otherwise it only waits.
+fn hold_back(elsewhere: Option<(String, bool)>, put_off: u32) -> Hold {
+    match elsewhere {
+        Some((name, true)) => Hold::Skip(name),
+        Some((name, false)) if put_off < PUT_OFF_MOST => Hold::Later(name),
+        _ => Hold::No,
+    }
+}
+
+/// How long until a check is due, by whichever clock gets there first. Zero when it is.
+fn time_left(next: Instant, next_wall: chrono::DateTime<chrono::Local>) -> Duration {
+    let by_wall = (next_wall - chrono::Local::now()).to_std().unwrap_or(Duration::ZERO);
+    next.saturating_duration_since(Instant::now()).min(by_wall)
 }
 
 /// True once the next scheduled check is due.
@@ -963,6 +1125,7 @@ fn sync_all(
         logln!("No GitHub token yet. Add one in the Settings tab, then press Check now.");
         return None;
     }
+    FULL_ROUND.store(only.is_none() && round == Scope::ALL, Ordering::SeqCst);
     emit(Event::Busy(true));
     stats::work_begin();
     crate::selfquit::task_started();
@@ -995,6 +1158,12 @@ fn sync_all(
                 while let Ok(cmd) = rx.try_recv() {
                     let asked = match cmd {
                         Cmd::CheckOne(d) => Some((d, Scope::ALL)),
+                        Cmd::Replace(d) => {
+                            if mirrors.iter().any(|m| m.dst == d) {
+                                may_replace(&d);
+                            }
+                            Some((d, Scope::ALL))
+                        }
                         Cmd::CheckParts(Some(d), s) => Some((d, s)),
                         _ => None,
                     };
@@ -1183,6 +1352,7 @@ fn make_ctx(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
 
 fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mirror, force: bool, scope: Scope) -> Checked {
     let status = |text: String| emit(Event::Status { dst: m.dst.clone(), text });
+    let replace = take_replace(&m.dst);
     if !m.enabled && !force {
         status("Off".into());
         return Checked { counted: false, ok: false, error: None };
@@ -1218,7 +1388,7 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
         }
     };
     // A bug hit by one repo must not take the whole engine down without a word
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_cycle(&ctx, &mut state, scope)))
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_cycle(&ctx, &mut state, scope, replace)))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("something went wrong inside Git Mirror")));
     let used = stats::snapshot().since(&before);
     let ok = outcome.is_ok();
@@ -1394,6 +1564,46 @@ pub fn create_repo(token: &str, full: &str, private: bool) -> Result<String> {
     Ok(repo.html_url)
 }
 
+/// A name for a repo next to `dst` that no mirror uses yet.
+pub fn other_name(dst: &str, mirrors: &[Mirror]) -> String {
+    let free = |name: &String| !mirrors.iter().any(|m| m.dst.eq_ignore_ascii_case(name));
+    let first = format!("{dst}-mirror");
+    std::iter::once(first.clone()).chain((2..).map(|n| format!("{first}-{n}"))).find(free).unwrap_or(first)
+}
+
+/// Whether `new` can become the destination of the mirror into `dst`, before anything is created on GitHub.
+pub fn check_new_destination(store: &Store, dst: &str, new: &str) -> Result<()> {
+    crate::config::validate_dst(new)?;
+    if current_mirror().as_deref() == Some(dst) {
+        bail!("{dst} is being checked right now. Try again when that has finished.");
+    }
+    if store.list_mirrors()?.iter().any(|m| m.dst.eq_ignore_ascii_case(new)) {
+        bail!("{new} is already the destination of a mirror. Choose another name.");
+    }
+    Ok(())
+}
+
+/// Creates the empty repo `new` and lets the mirror into `dst` copy there from now on. `dst` itself is left as it is.
+/// Returns what to tell the user.
+pub fn use_new_destination(store: &Store, token: &str, dst: &str, new: &str, private: bool) -> Result<String> {
+    check_new_destination(store, dst, new)?;
+    if repo_exists(token, new)? {
+        bail!("{new} already exists on GitHub. Choose another name.");
+    }
+    let url = create_repo(token, new, private)?;
+    store.set_destination(dst, new).with_context(|| format!("{new} was created, but the mirror could not be changed"))?;
+    emit(Event::MirrorsChanged);
+    let s = store.load_settings();
+    let held = is_busy() || (s.skip_metered && crate::metered::is_metered()) || (s.respect_battery_saver && crate::battery::is_saving());
+    if !held {
+        if let Some(e) = ENGINE.get() {
+            e.cmd_tx.send(Cmd::CheckOne(new.to_string())).ok();
+        }
+    }
+    let when = if held { "It is filled at the next check." } else { "It is being filled now." };
+    Ok(format!("Created {url}. {when} {dst} was left as it is."))
+}
+
 /// What to do about the errors GitHub gives when a repo can't be created, mostly seen with organisations.
 fn create_err(e: ureq::Error, owner: &str, name: &str) -> anyhow::Error {
     let ureq::Error::Status(code, resp) = e else { return e.into() };
@@ -1438,6 +1648,72 @@ mod tests {
         assert_eq!(status_line(false, true, Some("Checking...")), "Checking...");
         assert_eq!(status_line(false, true, None), "Waiting for the next check");
         assert_eq!(status_line(false, false, None), "Off");
+    }
+
+    #[test]
+    fn a_due_check_makes_room_for_one_elsewhere() {
+        let on = |covers| Some(("Phone".to_string(), covers));
+        assert_eq!(hold_back(None, 0), Hold::No);
+        assert_eq!(hold_back(on(true), 0), Hold::Skip("Phone".into()));
+        assert_eq!(hold_back(on(false), 0), Hold::Later("Phone".into()));
+        assert_eq!(hold_back(on(false), PUT_OFF_MOST), Hold::No); // not forever
+    }
+
+    #[test]
+    fn a_permission_to_replace_counts_once() {
+        may_replace("me/t-replace");
+        assert!(!take_replace("me/t-other"));
+        assert!(take_replace("me/t-replace"));
+        assert!(!take_replace("me/t-replace"));
+    }
+
+    #[test]
+    fn a_new_name_is_free() {
+        let m = |dst: &str| Mirror { src: "o/x".into(), dst: dst.into(), enabled: true, keep_files: false, issues: false };
+        assert_eq!(other_name("me/a", &[m("me/a")]), "me/a-mirror");
+        assert_eq!(other_name("me/a", &[m("me/a"), m("me/A-Mirror")]), "me/a-mirror-2");
+    }
+
+    /// Plays GitHub: answers each request with what `reply` says and returns the request lines.
+    fn github(replies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}", l.local_addr().unwrap());
+        let t = thread::spawn(move || {
+            let mut asked = Vec::new();
+            for r in replies {
+                let mut s = l.accept().unwrap().0;
+                let mut text = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !text.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).unwrap();
+                    text.extend_from_slice(&buf[..n]);
+                }
+                asked.push(String::from_utf8_lossy(&text).lines().next().unwrap().replace(" HTTP/1.1", ""));
+                let (code, body) = r.split_once(' ').unwrap();
+                write!(s, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            asked
+        });
+        (api, t)
+    }
+
+    #[test]
+    fn old_releases_go_and_the_default_branch_follows() {
+        let dir = std::env::temp_dir().join(format!("gm-replace-{}", std::process::id()));
+        let store = Store::open(dir.join("a.db")).unwrap();
+        let m = Mirror { src: "o/x".into(), dst: "me/x".into(), enabled: true, keep_files: false, issues: false };
+        let ctx = make_ctx(&make_client(), &dir, &store, "t", &m).unwrap();
+        let (api, t) = github(vec![r#"200 [{"id":7},{"id":8}]"#, "204 ", "404 {}", r#"200 [{"id":8}]"#, "404 {}"]);
+        remove_releases(&ctx, &api).unwrap(); // ends although the list keeps naming one that is gone
+        let asked = t.join().unwrap();
+        assert_eq!(asked[1..3], ["DELETE /repos/me/x/releases/7", "DELETE /repos/me/x/releases/8"]);
+        let (api, t) = github(vec![r#"200 {"default_branch":"master"}"#, "200 {}"]);
+        use_branch(&ctx, &api, "main").unwrap();
+        assert_eq!(t.join().unwrap()[1], "PATCH /repos/me/x");
+        let (api, t) = github(vec![r#"200 {"default_branch":"main"}"#]);
+        use_branch(&ctx, &api, "main").unwrap();
+        t.join().unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

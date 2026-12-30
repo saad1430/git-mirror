@@ -5,14 +5,16 @@ pub fn watch() {
     static WATCHER: std::sync::Once = std::sync::Once::new();
     WATCHER.call_once(|| {
         std::thread::spawn(|| {
-            let mut last = None;
+            let (mut last, mut heard) = (None, 0);
             loop {
                 let m = is_metered();
                 if last != Some(m) {
                     crate::sync::emit(crate::sync::Event::Metered(m));
                     last = Some(m);
                 }
-                std::thread::sleep(std::time::Duration::from_secs(20));
+                // This is only for showing it: a check asks for itself. So rarely while nobody looks, to save battery.
+                let secs = if crate::live::watched() { 20 } else { 600 };
+                crate::live::BELL.wait(&mut heard, std::time::Duration::from_secs(secs));
             }
         });
     });

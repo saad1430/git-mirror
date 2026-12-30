@@ -110,7 +110,10 @@ final class SettingsPage {
     private static final String NO_LOG_FILE =
             "There is no log file yet. Turn on “Keep a log file”, and it fills up as Git Mirror works.";
 
+    private static final int MOST_MINUTES = 1440;
     private final List<Integer> intervalValues = new ArrayList<>();
+    /** The saved interval. */
+    private int checkMinutes = 30;
     /** True while the controls are being filled in from saved settings, so that doesn't count as a change. */
     private boolean binding;
 
@@ -165,6 +168,8 @@ final class SettingsPage {
         interval.setOnItemClickListener((parent, view, position, id) -> {
             if (!binding && position < intervalValues.size()) {
                 save(Native.args("check_minutes", intervalValues.get(position)));
+            } else if (!binding) {
+                askInterval();
             }
         });
         skipMetered.setOnCheckedChangeListener((b, on) -> {
@@ -455,6 +460,41 @@ final class SettingsPage {
         }
     }
 
+    /** "Other…" in the list of intervals: any number of minutes. */
+    private void askInterval() {
+        interval.setText(describe(checkMinutes), false); // until another one is saved
+        View view = android.view.LayoutInflater.from(activity).inflate(R.layout.dialog_interval, null);
+        TextView minutes = view.findViewById(R.id.interval_minutes);
+        com.google.android.material.textfield.TextInputLayout layout = view.findViewById(R.id.interval_minutes_layout);
+        minutes.setText(String.valueOf(checkMinutes));
+        androidx.appcompat.app.AlertDialog box = new com.google.android.material.dialog.MaterialAlertDialogBuilder(activity)
+                .setTitle("Check every")
+                .setView(view)
+                .setPositiveButton("Save", null)
+                .setNegativeButton("Cancel", null)
+                .show();
+        // Set here and not above, so that the box stays open when the number can't be used
+        box.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener(v -> {
+            int typed = wholeNumber(minutes.getText().toString());
+            if (typed < 1 || typed > MOST_MINUTES) {
+                layout.setError("Enter a number from 1 to " + MOST_MINUTES + ".");
+                return;
+            }
+            box.dismiss();
+            activity.background(() -> Native.requestObject("save_settings", Native.args("check_minutes", typed)), this::bind);
+        });
+        minutes.requestFocus();
+    }
+
+    /** 0 for anything that is not a number. */
+    private static int wholeNumber(String text) {
+        try {
+            return Integer.parseInt(text.trim());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
     private void showOwnerChoices(String raw) {
         List<String> choices = new ArrayList<>();
         choices.add("My account");
@@ -570,6 +610,8 @@ final class SettingsPage {
             intervalValues.add(m);
             labels.add(describe(m));
         }
+        labels.add("Other…"); // has no value of its own: it asks for one
+        checkMinutes = minutes;
         interval.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_list_item_1, labels));
         interval.setText(describe(minutes), false);
 

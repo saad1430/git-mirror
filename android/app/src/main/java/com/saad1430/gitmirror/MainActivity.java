@@ -181,7 +181,7 @@ public class MainActivity extends AppCompatActivity {
         rail.setOnItemSelectedListener(navListener);
         limitWidth(statsPage.root, 640);
         limitWidth(settingsPage.root, 640);
-        limitWidth(devicesPage.root, 640);
+        limitWidth(findViewById(R.id.devices_scroll), 640);
         applyDevicesTab();
         applyLayoutMode();
         showPage(page);
@@ -519,6 +519,9 @@ public class MainActivity extends AppCompatActivity {
     // ---------- pages and the toolbar ----------
 
     private void showPage(int id) {
+        if (page == R.id.nav_devices && id != page) {
+            devicesPage.left();
+        }
         page = id;
         if (id != R.id.nav_mirrors) {
             mirrorsPage.stopSelecting();
@@ -774,6 +777,29 @@ public class MainActivity extends AppCompatActivity {
         background(() -> Native.request("check_on", args), v -> {
             message("Asked " + device.optString("name") + " to check. You can follow it here.");
             refresh();
+        });
+    }
+
+    /** Changing a repo needs this device's own GitHub account. */
+    boolean canResolve() {
+        return state != null && state.optBoolean("token_set");
+    }
+
+    /** The user agreed to delete what is in `dst`: copies the source over it. `force` goes ahead on metered or low battery. */
+    void replaceDestination(String dst, boolean force) {
+        background(() -> Native.requestObject("replace_dst", Native.args("dst", dst, "force", force)), r -> {
+            boolean metered = r.optBoolean("metered");
+            if (metered || r.optBoolean("battery_saver")) {
+                new MaterialAlertDialogBuilder(this)
+                        .setTitle(metered ? "You're on a metered connection" : "Battery saver is on")
+                        .setMessage("Replacing " + dst + " may upload a lot. Go ahead anyway?")
+                        .setPositiveButton("Go ahead", (d, w) -> replaceDestination(dst, true))
+                        .setNegativeButton("Not now", null)
+                        .show();
+            } else {
+                message("Replacing what is in " + dst + "…");
+                refresh();
+            }
         });
     }
 

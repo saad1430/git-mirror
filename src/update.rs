@@ -162,7 +162,7 @@ fn is_due(last: Option<(chrono::DateTime<chrono::Utc>, Looked)>, now: chrono::Da
 }
 
 /// Runs `look` shortly after start and then every `hours()` hours, for as long as the program lives. The time
-/// is read from the wall clock in short steps: a plain long sleep stands still while a phone or PC is asleep.
+/// is read from the wall clock in steps: a plain long sleep stands still while a phone or PC is asleep.
 pub fn watch(hours: impl Fn() -> u32 + Send + 'static, look: impl Fn() -> Looked + Send + 'static) {
     use std::sync::atomic::Ordering::SeqCst;
     std::thread::spawn(move || {
@@ -173,7 +173,7 @@ pub fn watch(hours: impl Fn() -> u32 + Send + 'static, look: impl Fn() -> Looked
             if is_due(last, chrono::Utc::now(), hours(), NUDGED.swap(false, SeqCst)) {
                 last = Some((chrono::Utc::now(), look()));
             }
-            std::thread::park_timeout(Duration::from_secs(60));
+            std::thread::park_timeout(Duration::from_secs(15 * 60)); // cut short by nudge and settings_changed
         }
     });
 }
@@ -182,6 +182,13 @@ pub fn watch(hours: impl Fn() -> u32 + Send + 'static, look: impl Fn() -> Looked
 /// failed before, happens now.
 pub fn nudge() {
     NUDGED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(t) = WATCHER.get() {
+        t.unpark();
+    }
+}
+
+/// Automatic checks may have been switched on, or their interval changed.
+pub(crate) fn settings_changed() {
     if let Some(t) = WATCHER.get() {
         t.unpark();
     }
