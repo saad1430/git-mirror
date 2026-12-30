@@ -181,7 +181,7 @@ public class MainActivity extends AppCompatActivity {
         rail.setOnItemSelectedListener(navListener);
         limitWidth(statsPage.root, 640);
         limitWidth(settingsPage.root, 640);
-        limitWidth(devicesPage.root, 640);
+        limitWidth(findViewById(R.id.devices_scroll), 640);
         applyDevicesTab();
         applyLayoutMode();
         showPage(page);
@@ -519,6 +519,9 @@ public class MainActivity extends AppCompatActivity {
     // ---------- pages and the toolbar ----------
 
     private void showPage(int id) {
+        if (page == R.id.nav_devices && id != page) {
+            devicesPage.left();
+        }
         page = id;
         if (id != R.id.nav_mirrors) {
             mirrorsPage.stopSelecting();

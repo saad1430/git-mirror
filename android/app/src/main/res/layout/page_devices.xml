@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Devices: "Share this device" decides which cards show. DevicesPage fills them in. -->
-<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<!-- Devices: "Share this device" decides which cards show. DevicesPage fills them in.
+     Pulling the page down at the top scans for devices again. -->
+<androidx.swiperefreshlayout.widget.SwipeRefreshLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+<androidx.core.widget.NestedScrollView
+    android:id="@+id/devices_scroll"
     android:layout_width="match_parent"
     android:layout_height="match_parent">
 
@@ -146,6 +152,7 @@
                     android:text="Shared devices on this network" />
 
                 <com.google.android.material.progressindicator.LinearProgressIndicator
+                    android:id="@+id/devices_searching"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:indeterminate="true" />
@@ -163,6 +170,14 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/devices_search"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Scan devices" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/devices_scan"
@@ -223,6 +238,14 @@
                     android:layout_marginTop="8dp"
                     android:visibility="gone"
                     android:text="Update this device" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/devices_peer_search"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Scan devices" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/devices_disconnect"
@@ -346,3 +369,4 @@
         </com.google.android.material.card.MaterialCardView>
     </LinearLayout>
 </androidx.core.widget.NestedScrollView>
+</androidx.swiperefreshlayout.widget.SwipeRefreshLayout>

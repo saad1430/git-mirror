@@ -198,6 +198,8 @@ pub struct App {
     lan_polled: Option<Instant>,
     lan_found: Vec<lan::Found>,
     lan_searched: Option<Instant>,
+    /// The Devices tab is the open one.
+    devices_shown: bool,
     lan_searching: bool,
     /// A device wants to connect and its code is on screen.
     lan_asked: bool,
@@ -308,6 +310,7 @@ impl App {
             lan_polled: None,
             lan_found: Vec::new(),
             lan_searched: None,
+            devices_shown: false,
             lan_searching: false,
             lan_asked: false,
         };
@@ -1566,9 +1569,12 @@ impl App {
     }
 
     fn devices_tab(&mut self, ui: &mut egui::Ui) {
-        // A window left open in the background, or hidden in the tray, doesn't keep the search going
+        if !std::mem::replace(&mut self.devices_shown, true) {
+            lan::scan(true);
+        }
+        // A window left open in the background, or hidden in the tray, doesn't keep a scan going
         if ui.input(|i| i.focused) {
-            lan::look();
+            lan::devices_open();
         }
         let info = lan::info();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1682,11 +1688,22 @@ impl App {
         }
     }
 
+    /// Starts a scan of the network, or stops the one that is going on.
+    fn scan_button(&mut self, ui: &mut egui::Ui, scanning: bool) {
+        if ui.button(if scanning { "Stop scanning" } else { "Scan devices" }).clicked() {
+            lan::scan(!scanning);
+            self.lan_searched = None;
+        }
+        if scanning {
+            ui.spinner();
+        }
+    }
+
     /// Not shared and not connected: the shared devices around, and a way in with their code.
     fn search_cards(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let looking = lan::looking();
-        if looking && !self.lan_searching && self.lan_searched.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+        let scanning = lan::scanning();
+        if scanning && !self.lan_searching && self.lan_searched.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
             self.lan_searching = true;
             self.lan_searched = Some(Instant::now());
             let (tx, ctx) = (self.note_tx.clone(), ctx.clone());
@@ -1699,12 +1716,10 @@ impl App {
         lan_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Shared devices on this network");
-                if looking {
-                    ui.spinner();
-                }
+                self.scan_button(ui, scanning);
             });
-            if !looking {
-                ui.label(RichText::new("The search is paused. It goes on when you come back to this window.").weak());
+            if !scanning && self.lan_found.is_empty() {
+                ui.label(RichText::new("Not scanning. Turn on \"Share this device\" on the other one, then press Scan devices.").weak());
             } else if self.lan_found.is_empty() {
                 ui.label(RichText::new("Looking... Turn on \"Share this device\" on the other one, and it shows up here.").weak());
             }
@@ -1815,9 +1830,11 @@ impl App {
                 ui.heading(format!("Connected to {name}"));
             } else if info.problem.is_some() {
                 ui.heading(format!("{name} can't be reached"));
-                ui.label("It connects again by itself once that device is on, shared and on this network.");
-            } else {
+                ui.label("That device has to be on, shared and on this network. A scan finds it again.");
+            } else if info.scanning {
                 ui.heading(format!("Looking for {name}..."));
+            } else {
+                ui.heading(format!("Not connected to {name}"));
             }
             if online {
                 if let Some(p) = &info.peer {
@@ -1842,6 +1859,9 @@ impl App {
                     self.lan_state = None;
                     self.lan_message.clear();
                     self.lan_searched = None;
+                }
+                if !online {
+                    self.scan_button(ui, info.scanning);
                 }
                 if self.lan_waiting {
                     ui.spinner();
@@ -3173,6 +3193,9 @@ impl eframe::App for App {
         }
         self.progress_bar(ctx);
         self.self_quit_banner(ctx);
+        if self.tab != Tab::Devices && std::mem::take(&mut self.devices_shown) {
+            lan::scan(false);
+        }
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Mirrors => self.mirrors_tab(ui),
             Tab::Log => self.log_tab(ui),

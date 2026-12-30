@@ -9,6 +9,8 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
+
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
@@ -94,6 +96,15 @@ final class DevicesPage {
                 .setPrompt("Scan the picture shown on the other device, under Devices")
                 .setBeepEnabled(false)
                 .setOrientationLocked(false)));
+        root.findViewById(R.id.devices_search).setOnClickListener(v -> scan(!isScanning()));
+        root.findViewById(R.id.devices_peer_search).setOnClickListener(v -> scan(!isScanning()));
+        // Pull the page down at the top to scan again
+        SwipeRefreshLayout pull = (SwipeRefreshLayout) root;
+        pull.setOnRefreshListener(() -> {
+            scan(true);
+            // The bar in the card shows the scan itself, so the spinner only has to confirm the pull
+            pull.postDelayed(() -> pull.setRefreshing(false), 700);
+        });
         root.findViewById(R.id.devices_manual).setOnClickListener(v -> askAddress());
         root.findViewById(R.id.devices_update).setOnClickListener(v -> activity.openUpdates(true));
         sync.setOnClickListener(v -> tap(() -> Native.request("lan_sync")));
@@ -121,8 +132,24 @@ final class DevicesPage {
         tap(() -> Native.request("lan_options", Native.args("what", next)));
     }
 
+    /** The page was opened: scan right away. It ends with the Stop button, or when the page is left. */
     void load() {
-        read();
+        scan(true);
+    }
+
+    private void scan(boolean on) {
+        tap(() -> Native.request("lan_scan_on", Native.args("on", on)));
+    }
+
+    /** The page was left. */
+    void left() {
+        if (isScanning()) {
+            scan(false);
+        }
+    }
+
+    private boolean isScanning() {
+        return info != null && info.optBoolean("scanning");
     }
 
     /** Called about once a second while the page is on screen. */
@@ -226,7 +253,7 @@ final class DevicesPage {
                     }
                     JSONObject s = state;
                     onScreen(asked, () -> showRemote(s));
-                } else if (!i.optBoolean("sharing")) {
+                } else if (!i.optBoolean("sharing") && i.optBoolean("scanning")) {
                     Object found = Native.request("lan_search");
                     onScreen(asked, () -> showFound(found instanceof JSONArray ? (JSONArray) found : new JSONArray()));
                 }
@@ -288,6 +315,15 @@ final class DevicesPage {
         if (!paired) {
             show(root.findViewById(R.id.devices_remote_card), false);
         }
+        boolean scanning = i.optBoolean("scanning");
+        show(root.findViewById(R.id.devices_searching), scanning);
+        ((TextView) root.findViewById(R.id.devices_looking)).setText(scanning
+                ? "Looking… Turn on “Share this device” on the other one, and it shows up here."
+                : "Not scanning. Turn on “Share this device” on the other one, then press Scan devices or pull the page down.");
+        for (int id : new int[] {R.id.devices_search, R.id.devices_peer_search}) {
+            ((MaterialButton) root.findViewById(id)).setText(scanning ? "Stop scanning" : "Scan devices");
+        }
+        show(root.findViewById(R.id.devices_peer_search), !isOnline(i));
         String entering = MainActivity.optString(i, "entering");
         if (entering == null) {
             if (codeBox != null) {
@@ -462,12 +498,13 @@ final class DevicesPage {
         String versions = peer == null ? "same" : peer.optString("versions");
         boolean same = "same".equals(versions);
         ((TextView) root.findViewById(R.id.devices_peer_name)).setText(online ? "Connected to " + name
-                : problem != null ? name + " can’t be reached" : "Looking for " + name + "…");
+                : problem != null ? name + " can’t be reached"
+                : i.optBoolean("scanning") ? "Looking for " + name + "…" : "Not connected to " + name);
         String status;
         if (online) {
             status = describe(peer) + (same ? "\nMirrors and Activity show both devices live. Checks you start ask which one should do it." : "");
         } else {
-            status = "It connects again by itself once that device is on, shared and on this network." + (problem != null ? "\n" + problem : "");
+            status = "That device has to be on, shared and on this network. A scan finds it again." + (problem != null ? "\n" + problem : "");
         }
         ((TextView) root.findViewById(R.id.devices_peer_status)).setText(status);
         TextView text = root.findViewById(R.id.devices_peer_advice);

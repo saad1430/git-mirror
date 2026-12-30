@@ -30,6 +30,8 @@ const CALM: Duration = Duration::from_secs(2);
 /// The same while nobody is looking at either device.
 const UNSEEN: Duration = Duration::from_secs(15);
 const RESTING: Duration = Duration::from_secs(60);
+/// How often a lost connection is tried again, which takes about a minute.
+const RECOVER_TRIES: u32 = 6;
 /// A check asked for on a device that did not pick it up in this time is dropped: it would come as a surprise. A
 /// resting device asks for it within a minute.
 const ASK_LASTS: Duration = Duration::from_secs(75);
@@ -416,8 +418,9 @@ pub fn stop_everywhere() {
 // ---------- the exchange ----------
 
 /// Keeps a connection going for as long as the program runs. Without one, the other device is only looked for while
-/// `lan::looking()`. After that there is a single try at its last known address when this device is awake anyway: at
-/// the start, when a check starts or ends and when somebody opens the app.
+/// `lan::looking()`: during a scan, and for a few tries after a connection was lost. After that there is a single try at
+/// its last known address when this device is awake anyway: at the start, when a check starts or ends and when somebody
+/// opens the app.
 pub(crate) fn start() {
     std::thread::spawn(|| {
         let (mut misses, mut connected, mut asked, mut heard) = (0u32, false, true, 0);
@@ -425,11 +428,13 @@ pub(crate) fn start() {
             part(|l| l.left().is_zero());
             let wait = if !lan::is_client() {
                 (misses, connected) = (0, false);
+                lan::recover(false);
                 until_silence()
             } else if connected || asked || lan::looking() {
                 match exchange() {
                     Ok(wanted) => {
                         (misses, connected) = (0, true);
+                        lan::recover(false);
                         lan::regular_sync();
                         // Slower only after the other side was told, or it would take this one for gone
                         let promised = Duration::from_millis(PROMISED.swap(wanted.as_millis() as u64, Ordering::SeqCst));
@@ -437,11 +442,14 @@ pub(crate) fn start() {
                     }
                     Err(_) => {
                         if std::mem::take(&mut connected) {
-                            lan::keep_looking();
+                            lan::recover(true);
                         }
                         misses += 1;
                         if misses == 3 {
                             part_all();
+                        }
+                        if misses == RECOVER_TRIES {
+                            lan::recover(false);
                         }
                         Duration::from_secs(if misses < 3 { 2 } else { 10 })
                     }

@@ -22,7 +22,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAdd
 use std::cmp::Ordering as Order;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 47615;
 const MAGIC: &[u8; 4] = b"GM02";
@@ -58,10 +58,11 @@ static FOUND: Mutex<Vec<(Found, Instant)>> = Mutex::new(Vec::new());
 static SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
 /// Rings when sharing is switched on or off.
 static SHARING: Bell = Bell::new();
-/// How long the network is searched after the Devices page was last used, or after a connection was lost.
-const LOOK_FOR: Duration = Duration::from_secs(5 * 60);
-/// When that was. On the wall clock, as `Instant` stands still while a phone sleeps.
-static LOOKED: Mutex<Option<SystemTime>> = Mutex::new(None);
+/// The Devices page says this often enough that it is open; after this long without a word it is not.
+const PAGE_GONE: Duration = Duration::from_secs(15);
+/// Whether a scan is switched on, and when the Devices page was last on screen.
+static SCAN: Mutex<(bool, Option<Instant>)> = Mutex::new((false, None));
+static RECOVERING: AtomicBool = AtomicBool::new(false);
 /// When the last regular sync started.
 static SYNCED: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -200,6 +201,7 @@ pub struct Info {
     /// The QR code that pairs without typing, a row per string, '1' for a dark square.
     pub qr: Vec<String>,
     pub sharing: bool,
+    pub scanning: bool,
     /// Set while another device waits for the code.
     pub asking: Option<Asking>,
     /// The shared device whose code has to be typed here now.
@@ -234,29 +236,49 @@ fn put(key: &str, value: &str) -> Result<()> {
     lan()?.store.set(key, value)
 }
 
-/// The Devices page is in use: search the network from now on, for a few minutes.
-pub fn look() {
-    let already = looking();
-    keep_looking();
-    if !already {
+/// Starts or stops scanning the network for devices: the Devices page was opened, or the user asked for it there.
+pub fn scan(on: bool) {
+    if let Ok(mut s) = SCAN.lock() {
+        *s = (on, Some(Instant::now()));
+    }
+    RECOVERING.store(false, Ordering::SeqCst);
+    if on {
+        if let Ok(mut last) = SWEPT.lock() {
+            *last = None; // asks every address again
+        }
         crate::live::hurry();
     }
 }
 
-/// The same after a connection was lost: the other device may be back in a moment, or have a new address.
-pub(crate) fn keep_looking() {
-    if let Ok(mut at) = LOOKED.lock() {
-        *at = Some(SystemTime::now());
+/// Called again and again while the Devices page is on screen. A scan ends by itself when this stops.
+pub fn devices_open() {
+    let resumed = SCAN.lock().is_ok_and(|mut s| {
+        let was = scan_active(*s);
+        s.1 = Some(Instant::now());
+        s.0 && !was
+    });
+    if resumed {
+        crate::live::hurry();
     }
 }
 
-/// Whether the network may be searched now. Nothing searches it all the time.
-pub fn looking() -> bool {
-    LOOKED.lock().is_ok_and(|at| still_looking(*at, SystemTime::now()))
+/// Whether a scan is going on: switched on, and the Devices page still on screen.
+pub fn scanning() -> bool {
+    SCAN.lock().is_ok_and(|s| scan_active(*s))
 }
 
-fn still_looking(since: Option<SystemTime>, now: SystemTime) -> bool {
-    since.is_some_and(|t| now.duration_since(t).is_ok_and(|gone| gone < LOOK_FOR))
+fn scan_active((on, open): (bool, Option<Instant>)) -> bool {
+    on && open.is_some_and(|t| t.elapsed() < PAGE_GONE)
+}
+
+/// A connection was just lost: the next few tries to get it back may look for a new address.
+pub(crate) fn recover(on: bool) {
+    RECOVERING.store(on, Ordering::SeqCst);
+}
+
+/// Whether the network may be searched now. Nothing searches it all the time.
+pub(crate) fn looking() -> bool {
+    scanning() || RECOVERING.load(Ordering::SeqCst)
 }
 
 /// Starts listening (if sharing is on) and the automatic sync. Safe to call more than once.
@@ -362,6 +384,7 @@ pub fn info() -> Info {
         give_account: setting("lan_give_account") == "1",
         qr: qr(&link),
         sharing,
+        scanning: scanning(),
         asking: crate::pair::asking().map(|(name, code)| Asking { name, code }),
         entering: crate::pair::entering(),
         address: hosts.first().cloned(),
@@ -562,7 +585,7 @@ pub fn remote(method: &str, args: Value) -> Result<Value> {
         // While connected the request itself shows whether it is still there, which saves a connection each time
         let addr = match saved.filter(|a| ONLINE.load(Ordering::SeqCst) || answers(a)) {
             Some(a) => a,
-            None if !looking() => bail!("{} could not be reached. Open Devices to look for it on this network.", info_name()),
+            None if !looking() => bail!("{} could not be reached. Open Devices and scan to look for it on this network.", info_name()),
             None => {
                 // Asking every address of the network is for people who are waiting, so rarely done from here
                 let a = find(&peer_id(), sweep_due(Duration::from_secs(600))).with_context(|| {
@@ -1314,14 +1337,12 @@ mod tests {
     }
 
     #[test]
-    fn searching_ends_after_five_minutes() {
-        let now = SystemTime::now();
-        let ago = |secs| Some(now - Duration::from_secs(secs));
-        assert!(!still_looking(None, now)); // the Devices page was never opened
-        assert!(still_looking(ago(0), now));
-        assert!(still_looking(ago(299), now));
-        assert!(!still_looking(ago(300), now));
-        assert!(!still_looking(Some(now + Duration::from_secs(60)), now)); // the clock was set back
+    fn a_scan_ends_with_the_page() {
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
+        assert!(!scan_active((false, None))); // the Devices page was never opened
+        assert!(scan_active((true, ago(0))));
+        assert!(!scan_active((false, ago(0)))); // stopped by the user
+        assert!(!scan_active((true, ago(20)))); // the page was left
     }
 
     #[test]

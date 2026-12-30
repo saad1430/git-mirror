@@ -476,9 +476,9 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             Ok(Value::Null)
         }
         // Other devices on the network (see lan.rs)
-        // Only the Devices page asks for this, so the network is searched while it is open and a little longer
+        // Only the Devices page asks for this, so a scan goes on for as long as it is open
         "lan_info" => {
-            crate::lan::look();
+            crate::lan::devices_open();
             Ok(serde_json::to_value(crate::lan::info())?)
         }
         "lan_share" => {
@@ -520,6 +520,10 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
         }
         "lan_scan" => {
             crate::pair::scan(str_arg(args, "link")?)?;
+            Ok(Value::Null)
+        }
+        "lan_scan_on" => {
+            crate::lan::scan(args["on"].as_bool().unwrap_or(false));
             Ok(Value::Null)
         }
         "lan_search" => Ok(serde_json::to_value(crate::lan::search())?),
