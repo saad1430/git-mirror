@@ -90,6 +90,13 @@ pub fn is_metered_now() -> bool {
 pub fn is_busy() -> bool {
     BUSY.load(Ordering::SeqCst)
 }
+/// The running check covers every mirror and every part.
+static FULL_ROUND: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_full_round() -> bool {
+    FULL_ROUND.load(Ordering::SeqCst)
+}
+
 static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// The last status line of each mirror and the one being checked, for a connected device to read.
@@ -872,7 +879,10 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
     let mut skip_startup = store.load_settings().skip_startup_check;
     // What the next manual round covers
     let mut parts = Scope::ALL;
+    // How often in a row a due check was put off for one on a connected device
+    let mut put_off = 0;
     loop {
+        let mut soon = false;
         // `anchor` is when the code and release part of the round ended. The next scheduled check counts from
         // there, not from the end of the issue and pull request copying that follows it, so a long issue copy
         // never pushes the schedule back (it steps aside when the next check is due instead).
@@ -882,8 +892,23 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
         } else if kind == "manual" {
             sync_all(&client, &dir, &store, &token, &rx, None, kind, None, std::mem::replace(&mut parts, Scope::ALL))
         } else {
-            run_due(&client, &dir, &store, &token, &rx, kind)
+            if kind == "startup" {
+                crate::lan::wait_for_start();
+            }
+            match hold_back(crate::live::checking_elsewhere(), put_off) {
+                Hold::No => run_due(&client, &dir, &store, &token, &rx, kind),
+                Hold::Skip(name) => {
+                    logln!("Skipped this check: {name} is checking the same mirrors right now.");
+                    None
+                }
+                Hold::Later(name) => {
+                    logln!("{name} is checking right now, so the check here waits a few minutes.");
+                    soon = true;
+                    None
+                }
+            }
         };
+        put_off = if soon { put_off + 1 } else { 0 };
         let anchor = ran.unwrap_or_else(Instant::now);
         let mut secs = store.load_settings().check_minutes as u64 * 60;
         // The schedule is kept on the wall clock as well as on `Instant`. `Instant` stops counting while a phone
@@ -893,6 +918,10 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
         let anchor_wall = chrono::Local::now() - elapsed;
         let mut next = anchor + Duration::from_secs(secs);
         let mut next_wall = anchor_wall + chrono::Duration::seconds(secs as i64);
+        if soon {
+            next = anchor + PUT_OFF;
+            next_wall = anchor_wall + chrono::Duration::seconds(PUT_OFF.as_secs() as i64);
+        }
         let announce = |at: chrono::DateTime<chrono::Local>| emit(Event::NextCheck(Some(at)));
         announce(next_wall);
         while rx.try_recv().is_ok() {} // ignore clicks that arrived mid-sync
@@ -942,6 +971,27 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
     }
 }
 
+/// How long a check waits for a different one on a connected device, and how often in a row before it runs anyway.
+const PUT_OFF: Duration = Duration::from_secs(5 * 60);
+const PUT_OFF_MOST: u32 = 6;
+
+#[derive(Debug, PartialEq)]
+enum Hold {
+    No,
+    Skip(String),
+    Later(String),
+}
+
+/// Whether a check that starts by itself makes room for the one on a connected device (see
+/// `live::checking_elsewhere`). When that one covers the same work this round is left out, otherwise it only waits.
+fn hold_back(elsewhere: Option<(String, bool)>, put_off: u32) -> Hold {
+    match elsewhere {
+        Some((name, true)) => Hold::Skip(name),
+        Some((name, false)) if put_off < PUT_OFF_MOST => Hold::Later(name),
+        _ => Hold::No,
+    }
+}
+
 /// How long until a check is due, by whichever clock gets there first. Zero when it is.
 fn time_left(next: Instant, next_wall: chrono::DateTime<chrono::Local>) -> Duration {
     let by_wall = (next_wall - chrono::Local::now()).to_std().unwrap_or(Duration::ZERO);
@@ -982,6 +1032,7 @@ fn sync_all(
         logln!("No GitHub token yet. Add one in the Settings tab, then press Check now.");
         return None;
     }
+    FULL_ROUND.store(only.is_none() && round == Scope::ALL, Ordering::SeqCst);
     emit(Event::Busy(true));
     stats::work_begin();
     crate::selfquit::task_started();
@@ -1457,6 +1508,15 @@ mod tests {
         assert_eq!(status_line(false, true, Some("Checking...")), "Checking...");
         assert_eq!(status_line(false, true, None), "Waiting for the next check");
         assert_eq!(status_line(false, false, None), "Off");
+    }
+
+    #[test]
+    fn a_due_check_makes_room_for_one_elsewhere() {
+        let on = |covers| Some(("Phone".to_string(), covers));
+        assert_eq!(hold_back(None, 0), Hold::No);
+        assert_eq!(hold_back(on(true), 0), Hold::Skip("Phone".into()));
+        assert_eq!(hold_back(on(false), 0), Hold::Later("Phone".into()));
+        assert_eq!(hold_back(on(false), PUT_OFF_MOST), Hold::No); // not forever
     }
 
     #[test]

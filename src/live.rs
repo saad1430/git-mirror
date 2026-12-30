@@ -43,6 +43,8 @@ pub struct Side {
     pub id: String,
     pub name: String,
     pub busy: bool,
+    /// What runs is a check of every mirror and every part.
+    pub full: bool,
     pub current: Option<String>,
     pub queued: Vec<String>,
     pub progress: Option<(String, Option<f32>)>,
@@ -139,6 +141,8 @@ static WATCHED: Mutex<Option<Instant>> = Mutex::new(None);
 
 struct Link {
     side: Side,
+    /// Its mirror list, as `Packet::list`.
+    list: String,
     seen: Instant,
     /// It counts as gone after this long without a word.
     quiet: Duration,
@@ -225,6 +229,7 @@ fn own_side() -> Side {
         id: lan::own_id(),
         name: lan::device_name(),
         busy,
+        full: busy && sync::is_full_round(),
         current: sync::current_mirror(),
         queued: sync::queued(),
         progress: open(&PROGRESS).clone().filter(|_| busy),
@@ -298,7 +303,7 @@ pub(crate) fn take(p: Packet) {
         all.retain(|l| l.side.id != p.side.id);
         let new = all.len() == before;
         let every = Duration::from_millis(p.every.max(PROMISED.load(Ordering::SeqCst))).min(RESTING);
-        all.push(Link { side: p.side, seen: Instant::now(), quiet: every + SILENT });
+        all.push(Link { side: p.side, list: p.list, seen: Instant::now(), quiet: every + SILENT });
         all.sort_by(|a, b| (&a.side.name, &a.side.id).cmp(&(&b.side.name, &b.side.id)));
         new
     };
@@ -349,6 +354,19 @@ pub(crate) fn is_linked(id: &str) -> bool {
 /// Whether another device has this mirror waiting in its check.
 pub(crate) fn queued_elsewhere(dst: &str) -> bool {
     open(&LINKED).iter().any(|l| l.side.busy && !l.left().is_zero() && l.side.queued.iter().any(|q| q == dst))
+}
+
+/// A connected device that is checking mirrors right now: its name, and whether that check covers everything a check
+/// here would. Takes a moment on the device that connected, as it asks first: what it last heard can be a minute old.
+/// The shared device needs no question, because the other one tells it at once when a check starts.
+pub(crate) fn checking_elsewhere() -> Option<(String, bool)> {
+    if lan::is_client() {
+        exchange().ok(); // not reachable: then what was last heard counts, for as long as it may
+    }
+    let mine = lan::list_mark();
+    let all = open(&LINKED);
+    let busy = all.iter().filter(|l| l.side.busy && !l.left().is_zero());
+    busy.map(|l| (l.side.name.clone(), l.side.full && l.list == mine)).max_by_key(|(_, covers)| *covers)
 }
 
 /// Ends the connection with the devices `which` picks, so that nothing keeps looking as if it still ran.
@@ -552,6 +570,21 @@ mod tests {
         part_from("t-rest");
         part_from("t-odd");
         assert!(!is_linked("t-rest"));
+    }
+
+    #[test]
+    fn a_check_elsewhere_is_noticed() {
+        let says = |busy, full, list: String| {
+            let p = from("t-check", 1, vec![]);
+            take(Packet { side: Side { busy, full, ..p.side.clone() }, list, ..p });
+            checking_elsewhere()
+        };
+        assert_eq!(says(false, false, lan::list_mark()), None);
+        assert_eq!(says(true, true, lan::list_mark()), Some(("Phone".into(), true)));
+        assert_eq!(says(true, false, lan::list_mark()), Some(("Phone".into(), false))); // only one mirror
+        assert_eq!(says(true, true, "another list".into()), Some(("Phone".into(), false)));
+        part_from("t-check");
+        assert_eq!(checking_elsewhere(), None);
     }
 
     #[test]

@@ -303,6 +303,14 @@ pub fn start(store: Store, engine: &'static Engine) {
     crate::live::start();
 }
 
+/// The engine starts a moment before this part does. Its first check waits here, to know about a connected device.
+pub(crate) fn wait_for_start() {
+    let end = Instant::now() + Duration::from_secs(2);
+    while LAN.get().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The regular sync, while connected: often when somebody is looking, else rarely. A changed mirror list doesn't wait
 /// for it (see `follow_list`).
 pub(crate) fn regular_sync() {

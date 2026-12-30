@@ -171,8 +171,9 @@ From then on they stay connected in the background. While they are connected:
 Good to know:
 
 - Both devices need the **same version** of Git-Mirror. If they differ, the app says which one to update.
-- Each device still runs its own scheduled checks. Give one of them a long interval, so they don't both copy the same
-  thing at once.
+- Each device keeps its own schedule, but they don't check at the same time. If the other device is already checking the
+  same mirrors when a check is due, this one skips that round. If it is checking something else, this one waits a few
+  minutes. A check you start yourself always runs.
 - **Git-Mirror doesn't search the network all the time.** It scans when you open **Devices**, until you press **Stop
   scanning** or leave the page. **Scan devices** starts it again (Android: or pull the page down). When a connection is
   lost it also looks for about a minute. Later it only tries the other device's last address, when a check runs or you
