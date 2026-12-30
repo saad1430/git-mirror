@@ -45,6 +45,8 @@ pub enum Cmd {
     CheckOne(String),
     /// A check of some parts only (source, releases, or what a metered connection allows): every mirror, or one.
     CheckParts(Option<String>, Scope),
+    /// Look at the clock and the settings again.
+    Wake,
 }
 
 /// Sends commands to the worker. Sending also raises a flag, so an issue copy that is in progress notices that
@@ -838,6 +840,19 @@ pub struct Engine {
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
+/// Makes the worker look at the clock and the settings now. It never interrupts what is running.
+pub(crate) fn wake() {
+    if let Some(e) = ENGINE.get() {
+        e.cmd_tx.0.send(Cmd::Wake).ok(); // not CmdSender::send: nothing has to step aside for this
+    }
+}
+
+/// Called when settings were saved, so that a new interval counts right away.
+pub(crate) fn settings_changed() {
+    wake();
+    crate::update::settings_changed();
+}
+
 /// Starts the worker the first time and returns the same one afterwards, so closing and reopening
 /// the window (Android) never starts a second worker.
 pub fn start_engine(dir: PathBuf, store: Store, initial_token: String) -> &'static Engine {
@@ -881,9 +896,24 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
         let announce = |at: chrono::DateTime<chrono::Local>| emit(Event::NextCheck(Some(at)));
         announce(next_wall);
         while rx.try_recv().is_ok() {} // ignore clicks that arrived mid-sync
-        let mut ticks = 0u32;
         loop {
-            match rx.recv_timeout(Duration::from_millis(500)) {
+            set_queued(Vec::new()); // nothing runs: a click that could not start a check isn't queued either
+            // Read after the commands were dropped, so a changed interval is never missed
+            let now_secs = store.load_settings().check_minutes as u64 * 60;
+            if now_secs != secs {
+                secs = now_secs;
+                next = anchor + Duration::from_secs(secs);
+                next_wall = anchor_wall + chrono::Duration::seconds(secs as i64);
+                announce(next_wall);
+            }
+            let left = time_left(next, next_wall);
+            if left.is_zero() {
+                kind = "scheduled";
+                break;
+            }
+            // Sleeps until something is asked or the check is due. The wall clock can jump ahead (a phone or PC that
+            // was asleep), hence the look once a minute; on Android the alarm for the check also sends a Wake.
+            match rx.recv_timeout(left.min(Duration::from_secs(60))) {
                 Ok(Cmd::CheckNow) => {
                     kind = "manual";
                     break;
@@ -904,29 +934,18 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                     while rx.try_recv().is_ok() {}
                     announce(next_wall);
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    ticks += 1;
-                    set_queued(Vec::new()); // nothing runs: a click that could not start a check isn't queued either
-                    // Pick up a changed interval without waiting for the old one to run out
-                    if ticks % 4 == 0 {
-                        let now_secs = store.load_settings().check_minutes as u64 * 60;
-                        if now_secs != secs {
-                            secs = now_secs;
-                            next = anchor + Duration::from_secs(secs);
-                            next_wall = anchor_wall + chrono::Duration::seconds(secs as i64);
-                            announce(next_wall);
-                        }
-                    }
-                    if Instant::now() >= next || chrono::Local::now() >= next_wall {
-                        kind = "scheduled";
-                        break;
-                    }
-                }
+                Ok(Cmd::Wake) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
         emit(Event::NextCheck(None));
     }
+}
+
+/// How long until a check is due, by whichever clock gets there first. Zero when it is.
+fn time_left(next: Instant, next_wall: chrono::DateTime<chrono::Local>) -> Duration {
+    let by_wall = (next_wall - chrono::Local::now()).to_std().unwrap_or(Duration::ZERO);
+    next.saturating_duration_since(Instant::now()).min(by_wall)
 }
 
 /// True once the next scheduled check is due.

@@ -43,15 +43,19 @@ public class MirrorService extends Service {
     /** While a check runs: if the process is ended mid-check, the alarm brings it back after about this long. */
     private static final long WATCHDOG_MS = 15 * 60 * 1000;
     private long lastFailure;
-    /** How often the notification is refreshed while a check is running, and while nothing is. */
+    /** How often the notification is refreshed while a check is running, with the screen on and off. */
     private static final long BUSY_MS = 2000;
-    private static final long IDLE_MS = 10000;
+    private static final long BUSY_DARK_MS = 15 * 1000;
+    /** While nothing runs the engine says when something changed (see watchForChanges); this is only a safety net. */
+    private static final long IDLE_MS = 30 * 60 * 1000;
+    /** Until the engine has started there is nothing that could say so. */
+    private static final long STARTING_MS = 5000;
     /** While "Quit after the next check" counts down, so the seconds shown are right and it ends on time. */
     private static final long CLOSING_MS = 1000;
     /** The longest the phone is kept awake without the service renewing it (it renews every refresh while busy). */
     private static final long BUSY_WAKE_MS = 3 * 60 * 1000;
-    /** How long an alarm keeps the phone awake: time for the engine to notice the check is due and start it. */
-    private static final long ALARM_WAKE_MS = 60 * 1000;
+    /** How long an alarm keeps the phone awake: time for the engine to start the check that is due. */
+    private static final long ALARM_WAKE_MS = 20 * 1000;
 
     private static PowerManager.WakeLock wakeLock;
     /** True while a MirrorService exists in this process: an alarm that outlived the process must not act. */
@@ -63,8 +67,9 @@ public class MirrorService extends Service {
     private PendingIntent checkIntent;
     private PendingIntent alarmIntent;
     private PendingIntent keepIntent;
+    private volatile Thread watcher;
     private HandlerThread thread;
-    private Handler handler;
+    private volatile Handler handler;
     private volatile boolean foreground;
     private volatile boolean destroyed;
     /** What the notification shows now, so it is only rebuilt when something changed. */
@@ -101,17 +106,61 @@ public class MirrorService extends Service {
     }
 
     /**
-     * Called by the alarm: keep the processor running for a minute so a due check can start. If Android had ended
-     * the app in the meantime, this is also what brings the service back.
+     * Called by the alarm: keep the processor running for a moment so a due check can start, and tell the engine to
+     * look at the clock. If Android had ended the app in the meantime, this is also what brings the service back.
      */
     static void onAlarm(Context context) {
         if (!GitMirrorApp.engineStarted() || GitMirrorApp.isQuitting() || !wanted(context)) {
             return;
         }
         holdAwake(context, ALARM_WAKE_MS);
+        wakeEngine();
         if (!running) {
             revive(context, ACTION_ALARM);
         }
+    }
+
+    /** The engine looks at the clock now, and a watcher that waits for a change stops waiting. */
+    private static void wakeEngine() {
+        if (!GitMirrorApp.engineStarted() || GitMirrorApp.startError != null) {
+            return;
+        }
+        try {
+            Native.request("wake");
+        } catch (Native.Failure ignored) {
+            // it looks by itself within a minute
+        }
+    }
+
+    /**
+     * Refreshes the notification when the engine says that something changed, so that an idle app does nothing at
+     * all. The thread sleeps inside the engine in between, which costs no battery.
+     */
+    private void watchForChanges() {
+        if (watcher != null) {
+            return;
+        }
+        watcher = new Thread(() -> {
+            long seen = 0;
+            while (!destroyed) {
+                try {
+                    Object now = Native.request("wait_change", Native.args("seen", seen, "secs", IDLE_MS / 1000));
+                    long next = now instanceof Number ? ((Number) now).longValue() : seen;
+                    if (next != seen) {
+                        seen = next;
+                        Handler h = handler;
+                        if (h != null && !destroyed) {
+                            h.removeCallbacks(refresh);
+                            h.post(refresh);
+                        }
+                    }
+                } catch (Native.Failure f) {
+                    android.os.SystemClock.sleep(STARTING_MS);
+                }
+            }
+        }, "git-mirror-watch");
+        watcher.setDaemon(true);
+        watcher.start();
     }
 
     private static synchronized void holdAwake(Context context, long ms) {
@@ -257,7 +306,7 @@ public class MirrorService extends Service {
             if (destroyed) {
                 return;
             }
-            long next = IDLE_MS;
+            long next = BUSY_DARK_MS;
             try {
                 next = update();
             } catch (Throwable ignored) {
@@ -274,14 +323,18 @@ public class MirrorService extends Service {
         if (!foreground || GitMirrorApp.isQuitting()) {
             return IDLE_MS;
         }
-        if (!GitMirrorApp.engineStarted() || GitMirrorApp.startError != null) {
-            return IDLE_MS; // nothing to ask yet
+        if (!GitMirrorApp.engineStarted()) {
+            return STARTING_MS; // nothing to ask yet
         }
+        if (GitMirrorApp.startError != null) {
+            return IDLE_MS;
+        }
+        watchForChanges();
         JSONObject s;
         try {
             s = Native.requestObject("state");
         } catch (Native.Failure e) {
-            return IDLE_MS;
+            return BUSY_DARK_MS;
         }
 
         showFailure(s.optJSONObject("failure"));
@@ -358,7 +411,12 @@ public class MirrorService extends Service {
             shownClosing = closing;
             manager.notify(NOTIFICATION_ID, build(title, text, percent, busy, closing));
         }
-        return closing ? CLOSING_MS : busy ? BUSY_MS : IDLE_MS;
+        return closing ? CLOSING_MS : busy ? (screenOn() ? BUSY_MS : BUSY_DARK_MS) : IDLE_MS;
+    }
+
+    private boolean screenOn() {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        return pm == null || pm.isInteractive();
     }
 
     /** One notification for what failed in the last check; it stays until swiped away. */
@@ -500,6 +558,10 @@ public class MirrorService extends Service {
             cancelAlarm();
         }
         letSleep();
+        if (watcher != null) {
+            watcher = null;
+            wakeEngine(); // the watcher sees that the service has ended
+        }
         if (handler != null) {
             handler.removeCallbacksAndMessages(null);
         }

@@ -1,9 +1,11 @@
 //! What connected devices show each other while they are connected: the console, the status of each mirror and
-//! what is running, plus checks that one starts on the other. The client asks the shared device about once a
-//! second (see lan.rs); question and answer have the same shape, so both sides end up with the same picture.
+//! what is running, plus checks that one starts on the other. The client asks the shared device (see lan.rs) every
+//! second or two while somebody is looking at either screen, and about once a minute otherwise, to save battery.
+//! Question and answer have the same shape, so both sides end up with the same picture.
 //!
 //! Each side numbers what it reports and says up to which number it has the other's, so a lost answer only means
 //! that the same lines are sent again, and nothing is shown twice.
+use crate::bell::Bell;
 use crate::store::Scope;
 use crate::sync::{self, Event};
 use crate::lan;
@@ -11,7 +13,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,10 +22,17 @@ const KEEP: usize = 2000;
 /// How many of them a newly connected device gets, and the most that one answer carries.
 const FIRST: usize = 300;
 const MOST: usize = 500;
-/// A device that has been silent this long is no longer connected.
+/// A device that has been silent this much longer than it said it would be is no longer connected.
 const SILENT: Duration = Duration::from_secs(8);
-/// A check asked for on a device that did not pick it up in this time is dropped: it would come as a surprise.
-const ASK_LASTS: Duration = Duration::from_secs(20);
+/// How often the client asks while somebody is looking, and something or nothing is running.
+const LIVE: Duration = Duration::from_secs(1);
+const CALM: Duration = Duration::from_secs(2);
+/// The same while nobody is looking at either device.
+const UNSEEN: Duration = Duration::from_secs(15);
+const RESTING: Duration = Duration::from_secs(60);
+/// A check asked for on a device that did not pick it up in this time is dropped: it would come as a surprise. A
+/// resting device asks for it within a minute.
+const ASK_LASTS: Duration = Duration::from_secs(75);
 
 /// What a device is doing.
 #[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -69,6 +78,10 @@ pub(crate) struct Packet {
     did: u64,
     /// Changes whenever the mirror list does.
     pub(crate) list: String,
+    /// Somebody is looking at Git-Mirror on the sender.
+    watched: bool,
+    /// The client asks again within this many milliseconds.
+    every: u64,
 }
 
 impl Packet {
@@ -111,11 +124,51 @@ struct Shown {
 static REPORTED: Mutex<(u64, VecDeque<Reported>)> = Mutex::new((0, VecDeque::new()));
 static PROGRESS: Mutex<Option<(String, Option<f32>)>> = Mutex::new(None);
 static POSITIONS: Mutex<Vec<Position>> = Mutex::new(Vec::new());
-static LINKED: Mutex<Vec<(Side, Instant)>> = Mutex::new(Vec::new());
+static LINKED: Mutex<Vec<Link>> = Mutex::new(Vec::new());
 /// The last number given out, and what is still to be done.
 static ASKED: Mutex<(u64, Vec<Waiting>)> = Mutex::new((0, Vec::new()));
 static STATUS: OnceLock<Mutex<HashMap<String, Shown>>> = OnceLock::new();
-static HURRY: AtomicBool = AtomicBool::new(false);
+/// Rings when the next exchange should not wait.
+pub(crate) static BELL: Bell = Bell::new();
+/// What this device, as a client, last promised as `Packet::every`.
+static PROMISED: AtomicU64 = AtomicU64::new(CALM.as_millis() as u64);
+/// When a screen of this device last said that it is being looked at.
+static WATCHED: Mutex<Option<Instant>> = Mutex::new(None);
+
+struct Link {
+    side: Side,
+    seen: Instant,
+    /// It counts as gone after this long without a word.
+    quiet: Duration,
+}
+
+impl Link {
+    fn left(&self) -> Duration {
+        self.quiet.saturating_sub(self.seen.elapsed())
+    }
+}
+
+/// Called again and again by the screens for as long as somebody looks at them.
+pub fn watching() {
+    let already = watched();
+    *open(&WATCHED) = Some(Instant::now());
+    if !already {
+        hurry();
+    }
+}
+
+pub(crate) fn watched() -> bool {
+    open(&WATCHED).is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+}
+
+fn pace(watched: bool, busy: bool) -> Duration {
+    match (watched, busy) {
+        (true, true) => LIVE,
+        (true, false) => CALM,
+        (false, true) => UNSEEN,
+        (false, false) => RESTING,
+    }
+}
 
 /// A panic elsewhere must not end the exchange for good.
 fn open<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -150,7 +203,7 @@ pub(crate) fn record(e: &Event) {
             return;
         }
         Event::Busy(_) => {
-            HURRY.store(true, Ordering::SeqCst);
+            hurry();
             return;
         }
         _ => return,
@@ -198,7 +251,18 @@ pub(crate) fn pack(to: &str) -> Packet {
     asked.1.retain(|w| w.at.elapsed() < ASK_LASTS && (w.to != to || w.ask.n > they_did));
     let asks = asked.1.iter().filter(|w| w.to == to).map(|w| w.ask.clone()).collect();
     drop(asked);
-    Packet { side: own_side(), run: run(), lines: lines_after(they_have), asks, your_run, have, did, list: lan::list_mark() }
+    Packet {
+        side: own_side(),
+        run: run(),
+        lines: lines_after(they_have),
+        asks,
+        your_run,
+        have,
+        did,
+        list: lan::list_mark(),
+        watched: watched(),
+        every: PROMISED.load(Ordering::SeqCst),
+    }
 }
 
 // ---------- what the other one reports ----------
@@ -229,13 +293,15 @@ pub(crate) fn take(p: Packet) {
     let new = {
         let mut all = open(&LINKED);
         let before = all.len();
-        all.retain(|(s, _)| s.id != p.side.id);
+        all.retain(|l| l.side.id != p.side.id);
         let new = all.len() == before;
-        all.push((p.side, Instant::now()));
-        all.sort_by(|(a, _), (b, _)| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        let every = Duration::from_millis(p.every.max(PROMISED.load(Ordering::SeqCst))).min(RESTING);
+        all.push(Link { side: p.side, seen: Instant::now(), quiet: every + SILENT });
+        all.sort_by(|a, b| (&a.side.name, &a.side.id).cmp(&(&b.side.name, &b.side.id)));
         new
     };
     if new {
+        hurry(); // from now on somebody has to notice when it goes silent
         sync::show(Event::Log(format!("Connected to {name}. What it does shows up here too, marked [{name}].")));
     }
     for l in lines {
@@ -271,21 +337,25 @@ fn marked(name: &str, text: &str) -> String {
 
 /// The devices that are connected right now, whichever side connected.
 pub fn linked() -> Vec<Side> {
-    open(&LINKED).iter().filter(|(_, seen)| seen.elapsed() < SILENT).map(|(s, _)| s.clone()).collect()
+    open(&LINKED).iter().filter(|l| !l.left().is_zero()).map(|l| l.side.clone()).collect()
+}
+
+pub(crate) fn is_linked(id: &str) -> bool {
+    open(&LINKED).iter().any(|l| l.side.id == id && !l.left().is_zero())
 }
 
 /// Whether another device has this mirror waiting in its check.
 pub(crate) fn queued_elsewhere(dst: &str) -> bool {
-    open(&LINKED).iter().any(|(s, seen)| s.busy && seen.elapsed() < SILENT && s.queued.iter().any(|q| q == dst))
+    open(&LINKED).iter().any(|l| l.side.busy && !l.left().is_zero() && l.side.queued.iter().any(|q| q == dst))
 }
 
 /// Ends the connection with the devices `which` picks, so that nothing keeps looking as if it still ran.
-fn part(which: impl Fn(&Side, &Instant) -> bool) {
+fn part(which: impl Fn(&Link) -> bool) {
     let mut gone = Vec::new();
-    open(&LINKED).retain(|(s, seen)| {
-        let ends = which(s, seen);
+    open(&LINKED).retain(|l| {
+        let ends = which(l);
         if ends {
-            gone.push(s.clone());
+            gone.push(l.side.clone());
         }
         !ends
     });
@@ -301,11 +371,11 @@ fn part(which: impl Fn(&Side, &Instant) -> bool) {
 }
 
 pub(crate) fn part_all() {
-    part(|_, _| true);
+    part(|_| true);
 }
 
 pub(crate) fn part_from(id: &str) {
-    part(|s, _| s.id == id);
+    part(|l| l.side.id == id);
 }
 
 // ---------- doing something on the other device ----------
@@ -320,7 +390,7 @@ fn ask(id: &str, method: &str, args: Value) -> Result<()> {
         let n = all.0;
         all.1.push(Waiting { to: id.to_string(), at: Instant::now(), ask: Ask { n, method: method.to_string(), args } });
     }
-    HURRY.store(true, Ordering::SeqCst);
+    hurry();
     Ok(())
 }
 
@@ -345,46 +415,68 @@ pub fn stop_everywhere() {
 
 // ---------- the exchange ----------
 
-/// Keeps the connection going for as long as the program runs.
+/// Keeps a connection going for as long as the program runs. Without one, the other device is only looked for while
+/// `lan::looking()`. After that there is a single try at its last known address when this device is awake anyway: at
+/// the start, when a check starts or ends and when somebody opens the app.
 pub(crate) fn start() {
     std::thread::spawn(|| {
-        let mut misses = 0u32;
+        let (mut misses, mut connected, mut asked, mut heard) = (0u32, false, true, 0);
         loop {
-            part(|_, seen| seen.elapsed() >= SILENT);
+            part(|l| l.left().is_zero());
             let wait = if !lan::is_client() {
-                misses = 0;
-                1000
-            } else if exchange().is_ok() {
-                misses = 0;
-                // Close to live while something happens, and easy on a phone's battery while nothing does
-                if sync::is_busy() || linked().iter().any(|s| s.busy) { 1000 } else { 2000 }
+                (misses, connected) = (0, false);
+                until_silence()
+            } else if connected || asked || lan::looking() {
+                match exchange() {
+                    Ok(wanted) => {
+                        (misses, connected) = (0, true);
+                        lan::regular_sync();
+                        // Slower only after the other side was told, or it would take this one for gone
+                        let promised = Duration::from_millis(PROMISED.swap(wanted.as_millis() as u64, Ordering::SeqCst));
+                        wanted.min(promised)
+                    }
+                    Err(_) => {
+                        if std::mem::take(&mut connected) {
+                            lan::keep_looking();
+                        }
+                        misses += 1;
+                        if misses == 3 {
+                            part_all();
+                        }
+                        Duration::from_secs(if misses < 3 { 2 } else { 10 })
+                    }
+                }
             } else {
-                misses += 1;
-                if misses < 3 { 2000 } else { 10_000 }
+                misses = 0;
+                until_silence()
             };
-            let until = Instant::now() + Duration::from_millis(wait);
-            while Instant::now() < until && !HURRY.swap(false, Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(200));
-            }
+            asked = BELL.wait(&mut heard, wait);
         }
     });
 }
 
-/// Asks for the next exchange now instead of in a moment.
-pub(crate) fn hurry() {
-    HURRY.store(true, Ordering::SeqCst);
+/// When the next connected device has to be heard from; long when there is none.
+fn until_silence() -> Duration {
+    open(&LINKED).iter().map(Link::left).min().unwrap_or(Duration::from_secs(3600))
 }
 
-fn exchange() -> Result<()> {
+/// Asks for the next exchange now instead of in a moment.
+pub(crate) fn hurry() {
+    BELL.ring();
+}
+
+/// Returns how long the next one can wait.
+fn exchange() -> Result<Duration> {
     let to = lan::peer_id();
     let answer: Packet = serde_json::from_value(lan::remote("live", serde_json::to_value(pack(&to))?)?)?;
     if !lan::is_client() {
-        return Ok(()); // disconnected while the answer was on its way
+        return Ok(CALM); // disconnected while the answer was on its way
     }
     let theirs = answer.list.clone();
+    let next = pace(answer.watched || watched(), answer.side.busy || sync::is_busy());
     take(answer);
     lan::follow_list(&theirs);
-    Ok(())
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -439,6 +531,19 @@ mod tests {
         take(from("t-status", 2, vec![Line { age: 0, n: 1, ..said(1) }]));
         assert!(status()["me/t-status"].at > at);
         assert_eq!(status()["me/t-status"].own.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_resting_device_stays_connected() {
+        take(Packet { every: RESTING.as_millis() as u64, ..from("t-rest", 1, vec![]) });
+        take(Packet { every: u64::MAX, ..from("t-odd", 1, vec![]) });
+        let left = |id: &str| open(&LINKED).iter().find(|l| l.side.id == id).unwrap().left();
+        assert!(left("t-rest") > RESTING);
+        assert!(left("t-odd") <= RESTING + SILENT); // nobody can stay connected forever
+        assert!(is_linked("t-rest"));
+        part_from("t-rest");
+        part_from("t-odd");
+        assert!(!is_linked("t-rest"));
     }
 
     #[test]

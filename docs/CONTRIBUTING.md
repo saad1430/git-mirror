@@ -80,7 +80,7 @@ back. `src/controller.rs` lists every request.
 | **Several devices** | `lan.rs` (finding, connecting, syncing), `pair.rs` (the 6-digit code), `live.rs` (console and status on both) |
 | **GitHub account** | `account.rs` |
 | **Updates** | `update.rs` |
-| **System state** | `metered.rs`, `battery.rs`, `platform.rs`, `timefmt.rs`, `selfquit.rs` |
+| **System state** | `metered.rs`, `battery.rs`, `platform.rs`, `timefmt.rs`, `selfquit.rs`, `bell.rs` (waiting without polling) |
 | **Error messages** | `errors.rs` |
 
 Each file starts with a comment that explains what it is for and why it works the way it does.

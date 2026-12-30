@@ -58,6 +58,8 @@ struct Shared {
 }
 
 static CONTROLLER: OnceLock<Controller> = OnceLock::new();
+/// Rings when something changed that the Android notification shows, so its service doesn't have to keep asking.
+static CHANGED: crate::bell::Bell = crate::bell::Bell::new();
 static NOTICE_ID: AtomicU64 = AtomicU64::new(0);
 static SIGN_IN_CANCEL: AtomicBool = AtomicBool::new(false);
 
@@ -115,8 +117,12 @@ fn start_with(data_dir: PathBuf, initial: String) -> Result<()> {
             if let Event::TokenReceived(t) = &e {
                 verify_in_background(t.clone()); // takes the lock itself
             }
+            let shown = matches!(e, Event::Busy(_) | Event::NextCheck(_) | Event::Failed(..));
             if let Ok(mut s) = events.lock() {
                 apply_event(&mut s, e);
+            }
+            if shown {
+                CHANGED.ring();
             }
         }
     });
@@ -186,6 +192,7 @@ fn check_for_update(manual: bool) -> update::Looked {
     if let Some(m) = message {
         notify(m);
     }
+    CHANGED.ring();
     looked
 }
 
@@ -303,7 +310,24 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
     let c = ctl()?;
     match method {
         // "view": for the screens, which also show a check that runs on a connected device
-        "state" => state(args["view"] == true),
+        "state" => {
+            if args["view"] == true {
+                live::watching();
+            }
+            state(args["view"] == true)
+        }
+        // Blocks until something changed since the answer "seen", or for "secs" seconds
+        "wait_change" => {
+            let mut seen = args["seen"].as_u64().unwrap_or(0);
+            CHANGED.wait(&mut seen, std::time::Duration::from_secs(args["secs"].as_u64().unwrap_or(60)));
+            Ok(seen.into())
+        }
+        // The phone woke up for a check: look at the clock now. Also ends a "wait_change".
+        "wake" => {
+            sync::wake();
+            CHANGED.ring();
+            Ok(Value::Null)
+        }
         "log" => log_since(args["from"].as_u64().unwrap_or(0)),
         "clear_log" => {
             with_shared(|s| {
@@ -452,7 +476,11 @@ fn dispatch(method: &str, args: &Value) -> Result<Value> {
             Ok(Value::Null)
         }
         // Other devices on the network (see lan.rs)
-        "lan_info" => Ok(serde_json::to_value(crate::lan::info())?),
+        // Only the Devices page asks for this, so the network is searched while it is open and a little longer
+        "lan_info" => {
+            crate::lan::look();
+            Ok(serde_json::to_value(crate::lan::info())?)
+        }
         "lan_share" => {
             crate::lan::set_sharing(args["on"].as_bool().unwrap_or(false))?;
             Ok(Value::Null)
@@ -658,6 +686,7 @@ fn add_mirror(args: &Value) -> Result<Value> {
     }
     let private = args["private"].as_bool().unwrap_or(false);
     with_shared(|s| s.creating = true)?;
+    CHANGED.ring();
     std::thread::spawn(move || {
         let msg = match sync::repo_exists(&token, &m.dst) {
             Ok(true) => add_after_create(&m, format!("{} already exists, so the mirror was added.", m.dst)),
@@ -669,6 +698,7 @@ fn add_mirror(args: &Value) -> Result<Value> {
         };
         sync::log(msg.clone());
         with_shared(|s| s.creating = false).ok();
+        CHANGED.ring();
         notify(msg);
     });
     Ok(json!({ "pending": true }))

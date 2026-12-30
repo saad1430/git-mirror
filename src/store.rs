@@ -502,6 +502,7 @@ impl Store {
         self.set("swipe_right", &s.swipe_right)?;
         self.set("swipe_left", &s.swipe_left)?;
         self.set("downloads_dir", s.downloads_dir.trim())?;
+        crate::sync::settings_changed();
         Ok(())
     }
 

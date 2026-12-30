@@ -74,7 +74,8 @@ the GitHub page that opens. You can also use [an access token](#which-permission
 
 **3. That's it.** Git-Mirror starts copying. The first time takes longest; after that, only what is new is copied.
 
-By default it checks every 30 minutes while it is running. You can change this in **Settings**, from 1 minute to 24 hours.
+By default it checks every 30 minutes while it is running. You can change this in **Settings**,
+"Checking", to any time from 1 minute to 24 hours (Android: pick a time from the list, or **Other…** to type one).
 
 > **Good to know:** don't make changes of your own in the repository a mirror copies into. Git-Mirror never overwrites
 > them, so the copy would fail from then on.
@@ -158,7 +159,7 @@ follow and control both from either one.
 2. On the other one, open **Devices** and press **Connect** next to its name.
 3. Type the 6-digit code that the shared device shows. A phone can also scan its QR code instead.
 
-From then on they connect by themselves. While they are connected:
+From then on they stay connected in the background. While they are connected:
 
 - **Both show the same thing live:** the status of each mirror, the progress and the console.
 - **Check now asks where to run.** The device you pick does the work. **Stop** works from both.
@@ -172,6 +173,10 @@ Good to know:
 - Both devices need the **same version** of Git-Mirror. If they differ, the app says which one to update.
 - Each device still runs its own scheduled checks. Give one of them a long interval, so they don't both copy the same
   thing at once.
+- **Git-Mirror doesn't search the network all the time.** It does while **Devices** is open and for 5 minutes after, or
+  after a connection was lost. Later it only tries the other device's last address, when a check runs or you open the
+  app. If they don't find each other again, open **Devices**.
+- While nobody looks at either device they talk about once a minute, to save battery.
 - If a device doesn't show up, let Git-Mirror through the computer's firewall (TCP and UDP port 47615).
 - The connection is encrypted. While a device is shared, others on the network can see its name and version, but can't
   connect without the code.
@@ -182,6 +187,7 @@ Good to know:
   while the screen is off. Leaving the app with Back or Home doesn't stop it.
 - **Checks stop after a while?** Some phones close background apps to save battery. In **Settings**, "Background", press
   **Allow running in the background**. For your brand, see [dontkillmyapp.com](https://dontkillmyapp.com).
+- **To use less battery,** choose a longer time between checks. In between, the app sleeps.
 - **To stop it completely,** press **Shutdown** in the notification, in the top-right menu or in Settings.
 - **Pull the Mirrors page down** to check everything.
 - **Swipe a mirror** right to check it, or left to turn it on or off. You can change both in **Settings**, "Mirror list".

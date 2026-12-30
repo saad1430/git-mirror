@@ -6,8 +6,8 @@ import android.content.Intent;
 
 /**
  * Fired by the alarm {@link MirrorService} sets for the next scheduled check. Its whole job is to wake the phone
- * and keep it awake for a moment, so the engine (which only checks the clock while the processor runs) sees that
- * the check is due and starts it.
+ * and keep it awake for a moment, and to tell the engine (which sleeps in between) to look at the clock, so that it
+ * starts the check that is due.
  */
 public class AlarmReceiver extends BroadcastReceiver {
     @Override

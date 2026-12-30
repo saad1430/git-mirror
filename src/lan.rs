@@ -7,6 +7,7 @@
 //! Pairing gives each pair of devices a random 256-bit key. Each TCP connection carries one request and one answer,
 //! sealed with ChaCha20-Poly1305 under keys made from that key and a fresh value from both sides, so nothing can be
 //! read, changed or replayed.
+use crate::bell::Bell;
 use crate::config::{parse_src, validate_dst, Mirror};
 use crate::store::{Scope, Store};
 use crate::sync::{self, Cmd, Engine, Event};
@@ -21,7 +22,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAdd
 use std::cmp::Ordering as Order;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const PORT: u16 = 47615;
 const MAGIC: &[u8; 4] = b"GM02";
@@ -55,6 +56,14 @@ static PROBLEM: Mutex<Option<String>> = Mutex::new(None);
 static CLIENTS: Mutex<Vec<(Peer, Instant)>> = Mutex::new(Vec::new());
 static FOUND: Mutex<Vec<(Found, Instant)>> = Mutex::new(Vec::new());
 static SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Rings when sharing is switched on or off.
+static SHARING: Bell = Bell::new();
+/// How long the network is searched after the Devices page was last used, or after a connection was lost.
+const LOOK_FOR: Duration = Duration::from_secs(5 * 60);
+/// When that was. On the wall clock, as `Instant` stands still while a phone sleeps.
+static LOOKED: Mutex<Option<SystemTime>> = Mutex::new(None);
+/// When the last regular sync started.
+static SYNCED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Which of two devices has to be updated before they can work together.
 #[derive(Clone, Copy, Serialize, PartialEq, Debug)]
@@ -225,6 +234,31 @@ fn put(key: &str, value: &str) -> Result<()> {
     lan()?.store.set(key, value)
 }
 
+/// The Devices page is in use: search the network from now on, for a few minutes.
+pub fn look() {
+    let already = looking();
+    keep_looking();
+    if !already {
+        crate::live::hurry();
+    }
+}
+
+/// The same after a connection was lost: the other device may be back in a moment, or have a new address.
+pub(crate) fn keep_looking() {
+    if let Ok(mut at) = LOOKED.lock() {
+        *at = Some(SystemTime::now());
+    }
+}
+
+/// Whether the network may be searched now. Nothing searches it all the time.
+pub fn looking() -> bool {
+    LOOKED.lock().is_ok_and(|at| still_looking(*at, SystemTime::now()))
+}
+
+fn still_looking(since: Option<SystemTime>, now: SystemTime) -> bool {
+    since.is_some_and(|t| now.duration_since(t).is_ok_and(|gone| gone < LOOK_FOR))
+}
+
 /// Starts listening (if sharing is on) and the automatic sync. Safe to call more than once.
 pub fn start(store: Store, engine: &'static Engine) {
     if LAN.set(Lan { store, engine }).is_err() {
@@ -245,12 +279,18 @@ pub fn start(store: Store, engine: &'static Engine) {
     std::thread::spawn(serve);
     std::thread::spawn(discovery);
     crate::live::start();
-    std::thread::spawn(|| loop {
-        std::thread::sleep(Duration::from_secs(30));
-        if is_client() && setting("lan_auto") != "0" && !sync::is_busy() {
-            sync_now().ok(); // the outcome is kept for the screen
-        }
-    });
+}
+
+/// The regular sync, while connected: often when somebody is looking, else rarely. A changed mirror list doesn't wait
+/// for it (see `follow_list`).
+pub(crate) fn regular_sync() {
+    let every = Duration::from_secs(if crate::live::watched() { 30 } else { 15 * 60 });
+    let Ok(mut last) = SYNCED.lock() else { return };
+    if last.is_some_and(|t| t.elapsed() < every) || setting("lan_auto") == "0" || sync::is_busy() {
+        return;
+    }
+    *last = Some(Instant::now());
+    std::thread::spawn(|| sync_now().ok()); // the outcome is kept for the screen
 }
 
 // ---------- what the screens call ----------
@@ -387,7 +427,7 @@ pub fn remove_client(id: &str) -> Result<()> {
 fn client_info(k: &Known) -> Device {
     let seen = CLIENTS.lock().ok().and_then(|c| c.iter().find(|(p, _)| p.id == k.id).cloned());
     match seen {
-        Some((p, at)) => p.info(at.elapsed() < Duration::from_secs(15)),
+        Some((p, at)) => p.info(at.elapsed() < Duration::from_secs(15) || crate::live::is_linked(&p.id)),
         None => Peer { id: k.id.clone(), name: k.name.clone(), version: k.version.clone() }.info(false),
     }
 }
@@ -423,7 +463,10 @@ pub fn set_sharing(on: bool) -> Result<()> {
     if let Ok(mut c) = CLIENTS.lock() {
         c.clear();
     }
-    put("lan_share", if on { "1" } else { "0" })
+    put("lan_share", if on { "1" } else { "0" })?;
+    SHARING.ring();
+    crate::live::hurry();
+    Ok(())
 }
 
 pub fn set_auto(on: bool) -> Result<()> {
@@ -516,8 +559,10 @@ pub fn remote(method: &str, args: Value) -> Result<Value> {
     let key = setting("lan_peer");
     let ask = |method: &str, args: Value| -> Result<Result<Value>> {
         let saved: Option<SocketAddr> = setting("lan_addr").parse().ok();
-        let addr = match saved.filter(answers) {
+        // While connected the request itself shows whether it is still there, which saves a connection each time
+        let addr = match saved.filter(|a| ONLINE.load(Ordering::SeqCst) || answers(a)) {
             Some(a) => a,
+            None if !looking() => bail!("{} could not be reached. Open Devices to look for it on this network.", info_name()),
             None => {
                 // Asking every address of the network is for people who are waiting, so rarely done from here
                 let a = find(&peer_id(), sweep_due(Duration::from_secs(600))).with_context(|| {
@@ -906,8 +951,9 @@ fn is_local(ip: IpAddr) -> bool {
 
 /// Waits until sharing is switched on, so nothing listens on the network before that.
 fn wait_for_sharing() {
+    let mut heard = 0;
     while !is_sharing() {
-        std::thread::sleep(Duration::from_secs(1));
+        SHARING.wait(&mut heard, Duration::from_secs(3600));
     }
 }
 
@@ -1265,6 +1311,17 @@ mod tests {
         assert_eq!(merge(&base, &list("abcd"), &list("cab")), list("cabd")); // added here, moved there
         assert_eq!(merge(&base, &list("cb"), &base), list("cb")); // moved and removed here
         assert_eq!(merge(&[], &list("ba"), &list("ab")), list("ab")); // the first sync
+    }
+
+    #[test]
+    fn searching_ends_after_five_minutes() {
+        let now = SystemTime::now();
+        let ago = |secs| Some(now - Duration::from_secs(secs));
+        assert!(!still_looking(None, now)); // the Devices page was never opened
+        assert!(still_looking(ago(0), now));
+        assert!(still_looking(ago(299), now));
+        assert!(!still_looking(ago(300), now));
+        assert!(!still_looking(Some(now + Duration::from_secs(60)), now)); // the clock was set back
     }
 
     #[test]

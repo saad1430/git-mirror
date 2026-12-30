@@ -377,6 +377,7 @@ impl App {
                 Cmd::CheckNow => (None, Scope::ALL),
                 Cmd::CheckOne(d) => (Some(d), Scope::ALL),
                 Cmd::CheckParts(d, s) => (d, s),
+                Cmd::Wake => return, // only for the worker here
             };
             if let Err(e) = live::check_on(&id, dst.as_deref(), scope) {
                 tx.send(Note::Refused(format!("The check did not start: {e:#}"))).ok();
@@ -1565,6 +1566,10 @@ impl App {
     }
 
     fn devices_tab(&mut self, ui: &mut egui::Ui) {
+        // A window left open in the background, or hidden in the tray, doesn't keep the search going
+        if ui.input(|i| i.focused) {
+            lan::look();
+        }
         let info = lan::info();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if info.paired {
@@ -1680,7 +1685,8 @@ impl App {
     /// Not shared and not connected: the shared devices around, and a way in with their code.
     fn search_cards(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if !self.lan_searching && self.lan_searched.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+        let looking = lan::looking();
+        if looking && !self.lan_searching && self.lan_searched.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
             self.lan_searching = true;
             self.lan_searched = Some(Instant::now());
             let (tx, ctx) = (self.note_tx.clone(), ctx.clone());
@@ -1693,9 +1699,13 @@ impl App {
         lan_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Shared devices on this network");
-                ui.spinner();
+                if looking {
+                    ui.spinner();
+                }
             });
-            if self.lan_found.is_empty() {
+            if !looking {
+                ui.label(RichText::new("The search is paused. It goes on when you come back to this window.").weak());
+            } else if self.lan_found.is_empty() {
                 ui.label(RichText::new("Looking... Turn on \"Share this device\" on the other one, and it shows up here.").weak());
             }
             for f in self.lan_found.clone() {
@@ -3103,6 +3113,9 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.linked = live::linked();
+        if ctx.input(|i| i.focused) {
+            live::watching(); // connected devices keep up with each other closely only while somebody looks
+        }
 
         if selfquit::status().due {
             // The countdown ran out with no answer: close, without asking anything
