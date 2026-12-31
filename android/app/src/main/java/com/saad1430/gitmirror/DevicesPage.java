@@ -58,6 +58,8 @@ final class DevicesPage {
     private int working;
     /** Goes up when the user disconnects: what earlier taps then still report no longer matters. */
     private int disconnects;
+    /** The user started a scan, which the engine may not have confirmed yet. */
+    private boolean scanAsked;
     /** The code as it was last typed, so that a slip can be corrected instead of typing it all again. */
     private String typed = "";
     /** Asks for the code while the other device shows it. */
@@ -132,18 +134,19 @@ final class DevicesPage {
         tap(() -> Native.request("lan_options", Native.args("what", next)));
     }
 
-    /** The page was opened: scan right away. It ends with the Stop button, or when the page is left. */
+    /** The page was opened. It only shows what is known: a scan starts with the button or by pulling the page down. */
     void load() {
-        scan(true);
+        read();
     }
 
     private void scan(boolean on) {
+        scanAsked = on;
         tap(() -> Native.request("lan_scan_on", Native.args("on", on)));
     }
 
-    /** The page was left. */
+    /** The page was left, or the app was: a scan must not go on by itself when the user comes back. */
     void left() {
-        if (isScanning()) {
+        if (scanAsked || isScanning()) {
             scan(false);
         }
     }
