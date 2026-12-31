@@ -172,12 +172,12 @@ Good to know:
 
 - Both devices need the **same version** of Git-Mirror. If they differ, the app says which one to update.
 - Each device keeps its own schedule, but they don't check at the same time. If the other device is already checking the
-  same mirrors when a check is due, this one skips that round. If it is checking something else, this one waits a few
-  minutes. A check you start yourself always runs.
-- **Git-Mirror doesn't search the network all the time.** It scans when you open **Devices**, until you press **Stop
-  scanning** or leave the page. **Scan devices** starts it again (Android: or pull the page down). When a connection is
-  lost it also looks for about a minute. Later it only tries the other device's last address, when a check runs or you
-  open the app. If they don't find each other again, scan in **Devices**.
+  same mirrors when a check is due, this one skips that round. If it is checking something else, this one waits until
+  that is done. A check you start while the other device is checking runs there too, or doesn't start.
+- **Git-Mirror doesn't search the network all the time.** On a computer it scans when you open **Devices**. On
+  Android it scans when you press **Scan devices** or pull the page down. **Stop scanning** or leaving the page ends
+  it. When a connection is lost it also looks for about a minute. Later it only tries the other device's last address,
+  when a check runs or you open the app. If they don't find each other again, scan in **Devices**.
 - While nobody looks at either device they talk about once a minute, to save battery.
 - If a device doesn't show up, let Git-Mirror through the computer's firewall (TCP and UDP port 47615).
 - The connection is encrypted. While a device is shared, others on the network can see its name and version, but can't

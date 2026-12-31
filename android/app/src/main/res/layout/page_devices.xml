@@ -155,14 +155,15 @@
                     android:id="@+id/devices_searching"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:indeterminate="true" />
+                    android:indeterminate="true"
+                    android:visibility="gone" />
 
                 <TextView
                     android:id="@+id/devices_looking"
                     style="@style/GitMirror.Hint"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="Looking… Turn on “Share this device” on the other one, and it shows up here."
+                    android:text="Not scanning. Turn on “Share this device” on the other one, then press Scan devices or pull the page down."
                     android:layout_marginTop="8dp" />
 
                 <LinearLayout

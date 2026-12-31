@@ -359,9 +359,16 @@ pub(crate) fn queued_elsewhere(dst: &str) -> bool {
 /// A connected device that is checking mirrors right now: its name, and whether that check covers everything a check
 /// here would. Takes a moment on the device that connected, as it asks first: what it last heard can be a minute old.
 /// The shared device needs no question, because the other one tells it at once when a check starts.
-pub(crate) fn checking_elsewhere() -> Option<(String, bool)> {
-    if lan::is_client() {
-        exchange().ok(); // not reachable: then what was last heard counts, for as long as it may
+/// `tries`: a phone that was just woken for a check may need a moment to get back on the network.
+pub(crate) fn checking_elsewhere(tries: u32) -> Option<(String, bool)> {
+    for n in 0..tries {
+        if n > 0 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        // Not reachable at all: then what was last heard counts, for as long as it may
+        if !lan::is_client() || exchange().is_ok() {
+            break;
+        }
     }
     let mine = lan::list_mark();
     let all = open(&LINKED);
@@ -577,14 +584,14 @@ mod tests {
         let says = |busy, full, list: String| {
             let p = from("t-check", 1, vec![]);
             take(Packet { side: Side { busy, full, ..p.side.clone() }, list, ..p });
-            checking_elsewhere()
+            checking_elsewhere(1)
         };
         assert_eq!(says(false, false, lan::list_mark()), None);
         assert_eq!(says(true, true, lan::list_mark()), Some(("Phone".into(), true)));
         assert_eq!(says(true, false, lan::list_mark()), Some(("Phone".into(), false))); // only one mirror
         assert_eq!(says(true, true, "another list".into()), Some(("Phone".into(), false)));
         part_from("t-check");
-        assert_eq!(checking_elsewhere(), None);
+        assert_eq!(checking_elsewhere(1), None);
     }
 
     #[test]

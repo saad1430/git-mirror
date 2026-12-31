@@ -288,6 +288,14 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onStop() {
+        super.onStop();
+        if (devicesPage != null && !isChangingConfigurations()) {
+            devicesPage.left();
+        }
+    }
+
+    @Override
     public void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         openFrom(intent);
