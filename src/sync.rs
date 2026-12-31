@@ -965,8 +965,6 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
     let mut skip_startup = store.load_settings().skip_startup_check;
     // What the next manual round covers
     let mut parts = Scope::ALL;
-    // How often in a row a due check was put off for one on a connected device
-    let mut put_off = 0;
     loop {
         let mut soon = false;
         // `anchor` is when the code and release part of the round ended. The next scheduled check counts from
@@ -981,7 +979,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
             if kind == "startup" {
                 crate::lan::wait_for_start();
             }
-            match hold_back(crate::live::checking_elsewhere(), put_off) {
+            match hold_back(crate::live::checking_elsewhere(3)) {
                 Hold::No => run_due(&client, &dir, &store, &token, &rx, kind),
                 Hold::Skip(name) => {
                     logln!("Skipped this check: {name} is checking the same mirrors right now.");
@@ -994,7 +992,6 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
                 }
             }
         };
-        put_off = if soon { put_off + 1 } else { 0 };
         let anchor = ran.unwrap_or_else(Instant::now);
         let mut secs = store.load_settings().check_minutes as u64 * 60;
         // The schedule is kept on the wall clock as well as on `Instant`. `Instant` stops counting while a phone
@@ -1029,6 +1026,7 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
             // Sleeps until something is asked or the check is due. The wall clock can jump ahead (a phone or PC that
             // was asleep), hence the look once a minute; on Android the alarm for the check also sends a Wake.
             match rx.recv_timeout(left.min(Duration::from_secs(60))) {
+                Ok(Cmd::CheckNow | Cmd::CheckOne(_) | Cmd::CheckParts(..)) if refused() => {}
                 Ok(Cmd::CheckNow) => {
                     kind = "manual";
                     break;
@@ -1064,9 +1062,8 @@ fn worker_loop(dir: PathBuf, store: Store, token: Arc<Mutex<String>>, rx: Receiv
     }
 }
 
-/// How long a check waits for a different one on a connected device, and how often in a row before it runs anyway.
+/// How long a check waits for a different one on a connected device before it looks again.
 const PUT_OFF: Duration = Duration::from_secs(5 * 60);
-const PUT_OFF_MOST: u32 = 6;
 
 #[derive(Debug, PartialEq)]
 enum Hold {
@@ -1076,13 +1073,23 @@ enum Hold {
 }
 
 /// Whether a check that starts by itself makes room for the one on a connected device (see
-/// `live::checking_elsewhere`). When that one covers the same work this round is left out, otherwise it only waits.
-fn hold_back(elsewhere: Option<(String, bool)>, put_off: u32) -> Hold {
+/// `live::checking_elsewhere`). When that one covers the same work this round is left out, otherwise it waits for as
+/// long as that takes. A device that goes silent no longer counts as checking, so this never waits for one that is gone.
+fn hold_back(elsewhere: Option<(String, bool)>) -> Hold {
     match elsewhere {
         Some((name, true)) => Hold::Skip(name),
-        Some((name, false)) if put_off < PUT_OFF_MOST => Hold::Later(name),
-        _ => Hold::No,
+        Some((name, false)) => Hold::Later(name),
+        None => Hold::No,
     }
+}
+
+/// Whether a check asked for by hand can't start because a connected device is already checking. The screens send it
+/// to that device instead, so this is for the tray, the notification, and a screen that didn't know about it yet.
+fn refused() -> bool {
+    let Some((name, _)) = crate::live::checking_elsewhere(1) else { return false };
+    logln!("Not started: {name} is already checking, and only one device checks at a time.");
+    notify_user("Check not started".into(), format!("{name} is already checking. Try again when it has finished."));
+    true
 }
 
 /// How long until a check is due, by whichever clock gets there first. Zero when it is.
@@ -1594,7 +1601,7 @@ pub fn use_new_destination(store: &Store, token: &str, dst: &str, new: &str, pri
     store.set_destination(dst, new).with_context(|| format!("{new} was created, but the mirror could not be changed"))?;
     emit(Event::MirrorsChanged);
     let s = store.load_settings();
-    let held = is_busy() || (s.skip_metered && crate::metered::is_metered()) || (s.respect_battery_saver && crate::battery::is_saving());
+    let held = is_busy() || crate::live::linked().iter().any(|o| o.busy) || (s.skip_metered && crate::metered::is_metered()) || (s.respect_battery_saver && crate::battery::is_saving());
     if !held {
         if let Some(e) = ENGINE.get() {
             e.cmd_tx.send(Cmd::CheckOne(new.to_string())).ok();
@@ -1653,10 +1660,9 @@ mod tests {
     #[test]
     fn a_due_check_makes_room_for_one_elsewhere() {
         let on = |covers| Some(("Phone".to_string(), covers));
-        assert_eq!(hold_back(None, 0), Hold::No);
-        assert_eq!(hold_back(on(true), 0), Hold::Skip("Phone".into()));
-        assert_eq!(hold_back(on(false), 0), Hold::Later("Phone".into()));
-        assert_eq!(hold_back(on(false), PUT_OFF_MOST), Hold::No); // not forever
+        assert_eq!(hold_back(None), Hold::No);
+        assert_eq!(hold_back(on(true)), Hold::Skip("Phone".into()));
+        assert_eq!(hold_back(on(false)), Hold::Later("Phone".into()));
     }
 
     #[test]

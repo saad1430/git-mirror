@@ -242,8 +242,9 @@ public class MirrorService extends Service {
             thread.start();
             handler = new Handler(thread.getLooper());
         }
-        // A restart by the alarm means a check is due (if the start-up check is already running, this is ignored)
-        if (ACTION_CHECK.equals(action) || ACTION_ALARM.equals(action)) {
+        // A restart by the alarm starts no check here: the alarm already told the engine to look at the clock, and only
+        // the engine knows whether a check is due and whether a connected device is doing it
+        if (ACTION_CHECK.equals(action)) {
             handler.post(this::checkFromNotification);
         } else if (ACTION_KEEP.equals(action)) {
             handler.post(this::keepRunning);
