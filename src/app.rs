@@ -6,7 +6,7 @@ use crate::store::{Scope, parse_backup, Export, Run, Settings, Store, Totals, Us
 use crate::sync::{self, Cmd, CmdSender, Event};
 use crate::update::{self, Release};
 use crate::timefmt::{local_datetime, stored_datetime};
-use crate::{battery, cache, gitops, lan, live, metered, pair, platform, selfquit, tray};
+use crate::{battery, bigfiles, cache, gitops, lan, live, metered, pair, platform, selfquit, tray};
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -99,6 +99,8 @@ struct PendingRemove {
     /// What to remove (one or several mirrors, by destination), in list order.
     dsts: Vec<String>,
     label: String,
+    /// Why removing it is recommended, when the app brought it up itself.
+    reason: Option<String>,
     forget: bool,
 }
 
@@ -175,6 +177,8 @@ pub struct App {
     resolve: Option<Resolve>,
     /// The mirrors this was already asked about by itself; the button in the list asks again.
     resolve_asked: std::collections::HashSet<String>,
+    /// The mirrors whose removal was already recommended.
+    removal_advised: HashSet<String>,
     pending_import: Option<(Export, usize)>,
 
     token_input: String,
@@ -303,6 +307,7 @@ impl App {
             edit_source: None,
             resolve: None,
             resolve_asked: Default::default(),
+            removal_advised: Default::default(),
             pending_import: None,
             token_input: String::new(),
             remember_token: HAS_CRED_STORE,
@@ -970,7 +975,7 @@ impl App {
                 let n = self.selected.len();
                 if ui.add_enabled(n > 0, egui::Button::new(format!("Remove selected ({n})"))).clicked() {
                     let dsts: Vec<String> = self.mirrors.iter().filter(|m| self.selected.contains(&m.dst)).map(|m| m.dst.clone()).collect();
-                    self.pending_remove = Some(PendingRemove { label: String::new(), dsts, forget: false });
+                    self.pending_remove = Some(PendingRemove { label: String::new(), dsts, reason: None, forget: false });
                 }
                 ui.label(RichText::new(if n == 0 { "Tick the mirrors to remove.".to_string() } else { format!("{n} selected") }).weak());
             });
@@ -1104,11 +1109,15 @@ impl App {
                                 change = Some(Change::Issues(m.dst.clone(), iss));
                             }
                         });
+                        let text = sync::shown_status(&m.dst, m.enabled, self.status.get(&m.dst).map(String::as_str));
+                        let too_big = m.enabled && bigfiles::is_too_big(&text);
                         row.col(|ui| {
-                            let text = sync::shown_status(&m.dst, m.enabled, self.status.get(&m.dst).map(String::as_str));
                             let color = if text.starts_with("Failed") { Color32::LIGHT_RED } else { ui.visuals().text_color() };
                             if m.enabled && gitops::is_conflict(&text) && ui.button("Resolve").on_hover_text("Choose what to do with the different code there").clicked() {
                                 change = Some(Change::Resolve(m.dst.clone()));
+                            }
+                            if too_big && ui.button("Remove...").on_hover_text("GitHub can't hold this repo, so removing the mirror is recommended").clicked() {
+                                remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), reason: Some(text.clone()), forget: false });
                             }
                             ui.add(egui::Label::new(RichText::new(&text).color(color)).truncate());
                         });
@@ -1131,7 +1140,7 @@ impl App {
                                 change = Some(Change::EditSource(m.dst.clone(), m.src.clone()));
                             }
                             if action_icon(ui, Icon::Remove, "Remove this mirror", true).clicked() {
-                                remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), forget: false });
+                                remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), reason: too_big.then(|| text.clone()), forget: false });
                             }
                         });
                     });
@@ -1175,7 +1184,8 @@ impl App {
                 let text = sync::shown_status(&m.dst, m.enabled, self.status.get(&m.dst).map(String::as_str));
                 let color = if text.starts_with("Failed") { Color32::LIGHT_RED } else { ui.visuals().text_color() };
                 let conflict = m.enabled && gitops::is_conflict(&text);
-                ui.label(RichText::new(text).color(color));
+                let too_big = m.enabled && bigfiles::is_too_big(&text);
+                ui.label(RichText::new(&text).color(color));
                 if conflict && ui.button("Resolve").clicked() {
                     change = Some(Change::Resolve(m.dst.clone()));
                 }
@@ -1213,7 +1223,7 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if action_icon(ui, Icon::Remove, "Remove this mirror", true).clicked() {
-                            remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), forget: false });
+                            remove = Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), reason: too_big.then(|| text.clone()), forget: false });
                         }
                     });
                 });
@@ -2696,7 +2706,24 @@ impl App {
         self.reload();
     }
 
+    /// Recommends removing a mirror that GitHub can't hold, once per mirror; the list keeps a button for it.
+    fn recommend_removal(&mut self) {
+        let free = self.resolve.is_none() && self.edit_source.is_none() && self.pending_where.is_none() && self.pending_metered.is_none() && self.pending_remove.is_none() && self.pending_import.is_none();
+        if !free {
+            return;
+        }
+        let found = self.mirrors.iter().filter(|m| m.enabled && !self.removal_advised.contains(&m.dst)).find_map(|m| {
+            let why = self.status.get(&m.dst).filter(|s| bigfiles::is_too_big(s))?;
+            Some(PendingRemove { dsts: vec![m.dst.clone()], label: format!("{} into {}", m.src, m.dst), reason: Some(why.clone()), forget: false })
+        });
+        if let Some(p) = found {
+            self.removal_advised.insert(p.dsts[0].clone());
+            self.pending_remove = Some(p);
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.recommend_removal();
         if let Some(p) = &mut self.pending_remove {
             let mut action = None;
             let many = p.dsts.len() > 1;
@@ -2713,6 +2740,11 @@ impl App {
                     ui.label("They are only taken off this list. The repos and their releases stay on GitHub.");
                 } else {
                     ui.label(&p.label);
+                    if let Some(why) = &p.reason {
+                        ui.set_max_width(440.0);
+                        ui.colored_label(AMBER, why);
+                        ui.add_space(4.0);
+                    }
                     ui.label("It is only taken off this list. The repo and its releases stay on GitHub.");
                 }
                 ui.checkbox(&mut p.forget, "Also forget what was already copied (everything is checked again if you add it back)");

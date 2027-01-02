@@ -603,6 +603,8 @@ fn mirror_json(m: &Mirror, all: &[Mirror], status: &HashMap<String, String>, cur
         "failed": text.starts_with("Failed"),
         // The destination holds different code and the user has to choose; the name is one to offer for a new repo
         "conflict": conflict,
+        // It holds a file that GitHub refuses: removing the mirror is offered
+        "too_big": m.enabled && crate::bigfiles::is_too_big(&text),
         "other_dst": conflict.then(|| sync::other_name(&m.dst, all)),
         "running": current == Some(m.dst.as_str()),
         "src_url": source_link(&m.src),
@@ -972,6 +974,10 @@ mod tests {
         assert!(err("replace_dst", r#"{"dst":"me/none"}"#).contains("no mirror"));
         assert!(err("replace_dst", r#"{"dst":"me/one"}"#).contains("Connect your GitHub account"));
         assert!(err("new_dst", r#"{"dst":"me/one","new":"me/three"}"#).contains("Connect your GitHub account"));
+        assert_eq!(one["too_big"], false);
+        let big = crate::bigfiles::TooBig { path: "a.dll".into(), size: "254.1 MB".into(), found: crate::bigfiles::Found::BeforeDownload };
+        with_shared(|s| s.status.insert("me/one".into(), format!("Failed: {big}"))).unwrap();
+        assert_eq!(ok("state", "")["mirrors"][0]["too_big"], true);
         with_shared(|s| s.status.remove("me/one")).unwrap();
 
         ok("move", r#"{"dst":"me/two","delta":-1}"#);

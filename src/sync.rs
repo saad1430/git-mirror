@@ -538,6 +538,25 @@ fn check_destination(ctx: &Ctx) -> Result<()> {
     }
 }
 
+/// Stops before a first download when the source's file list already shows a file that GitHub refuses. A GitHub source
+/// can't have one, and a Radicle seed node doesn't tell sizes. When the list can't be read the check goes on: the
+/// whole history is looked through before the upload anyway.
+fn check_file_sizes(ctx: &Ctx) -> Result<()> {
+    emit(Event::Progress { label: format!("Checking the file sizes of {}...", ctx.src), frac: None });
+    let get = |url: &str| -> Result<serde_json::Value> { ctx.src_get(url).timeout(Duration::from_secs(60)).call()?.json_counted() };
+    let found = default_branch(ctx, None).and_then(|branch| crate::bigfiles::in_source(&ctx.src_api(), &branch, get));
+    emit(Event::ProgressClear);
+    match found {
+        Ok(Some(big)) => Err(big.into()),
+        Ok(None) => Ok(()),
+        Err(e) if cancelled() => Err(e),
+        Err(e) => {
+            logln!("  could not check the file sizes before downloading ({e:#}); they are checked before the upload");
+            Ok(())
+        }
+    }
+}
+
 /// `with_branch` false sends only the tags (a releases-only check). `replace`: different code at the destination makes
 /// room for this. Returns true when the destination was emptied, so that nothing copied earlier is there any more.
 fn mirror_git(ctx: &Ctx, with_branch: bool, replace: bool) -> Result<bool> {
@@ -549,6 +568,9 @@ fn mirror_git(ctx: &Ctx, with_branch: bool, replace: bool) -> Result<bool> {
     let _cache_guard = crate::cache::use_copies();
     let cache = ctx.cache();
     let first = crate::gitops::is_first_download(&cache);
+    if first && ctx.kind == SourceKind::Forgejo {
+        check_file_sizes(ctx)?;
+    }
     logln!("{}", if first { "Downloading the whole source repo (the first time takes longest)..." } else { "Checking the source repo for updates..." });
     // The token only ever goes to GitHub, never to another server
     let src_token = ctx.src_host.is_none().then(|| ctx.token.clone());
@@ -1423,7 +1445,9 @@ fn sync_one(client: &ureq::Agent, dir: &Path, store: &Store, token: &str, m: &Mi
             if crate::errors::explain(&e).is_some() {
                 logln!("  Technical details: {e:#}");
             }
-            logln!("Other mirrors continue; this one retries on the next check.");
+            if !e.is::<crate::bigfiles::TooBig>() {
+                logln!("Other mirrors continue; this one retries on the next check.");
+            }
             status(format!("Failed: {plain}"));
             error = Some(plain);
         }
@@ -1694,6 +1718,12 @@ mod tests {
                     let n = s.read(&mut buf).unwrap();
                     text.extend_from_slice(&buf[..n]);
                 }
+                // The body has to be read as well: closing with unread data resets the connection
+                let head = text.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let headers = String::from_utf8_lossy(&text[..head]).to_ascii_lowercase();
+                let length = headers.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok()).unwrap_or(0);
+                let mut rest = vec![0; (head + length).saturating_sub(text.len())];
+                s.read_exact(&mut rest).unwrap();
                 asked.push(String::from_utf8_lossy(&text).lines().next().unwrap().replace(" HTTP/1.1", ""));
                 let (code, body) = r.split_once(' ').unwrap();
                 write!(s, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();

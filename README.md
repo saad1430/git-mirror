@@ -245,6 +245,11 @@ that case. It asks what to do, and **Resolve** next to the mirror asks again lat
   requests, stars and settings stay.
 - **Turn the mirror off.**
 
+**It says a file is too large for GitHub.**
+GitHub allows at most 100 MB per file, also in old commits, and refuses the whole repository otherwise. Git-Mirror looks
+for such files before it downloads (where the source's server lists file sizes) and always before it uploads. Such a
+repository can't be mirrored to GitHub, so remove the mirror, unless the source deletes the file from its history.
+
 **Why does it only copy the default branch?**
 A mirror keeps a project and its releases safe, not every branch that someone is working on. All tags are copied.
 
