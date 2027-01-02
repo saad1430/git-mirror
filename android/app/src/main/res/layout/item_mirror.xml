@@ -109,7 +109,7 @@
                     android:textAppearance="?attr/textAppearanceBodyMedium" />
             </LinearLayout>
 
-            <!-- Only when the destination holds different code -->
+            <!-- Only when the destination holds different code, or GitHub can't hold the repo ("Remove") -->
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/mirror_resolve"
                 style="@style/Widget.Material3.Button"

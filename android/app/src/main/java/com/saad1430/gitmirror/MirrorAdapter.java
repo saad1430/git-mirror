@@ -41,6 +41,8 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
     private boolean selecting;
     /** The mirrors whose different destination was already asked about by itself; the button asks again. */
     private static final Set<String> askedAbout = new LinkedHashSet<>();
+    /** The mirrors whose removal was already recommended; the button stays. */
+    private static final Set<String> advised = new LinkedHashSet<>();
 
     MirrorAdapter(MainActivity activity) {
         this.activity = activity;
@@ -67,6 +69,11 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
             if (m.optBoolean("conflict") && !selecting && activity.canResolve() && activity.hasWindowFocus()
                     && !askedAbout.contains(m.optString("dst"))) {
                 resolve(m);
+                break;
+            }
+            // GitHub can't hold this repo: removing the mirror is recommended, once
+            if (m.optBoolean("too_big") && !selecting && activity.hasWindowFocus() && advised.add(m.optString("dst"))) {
+                confirmRemove(java.util.Collections.singletonList(m.optString("dst")), m.optString("status"));
                 break;
             }
         }
@@ -374,8 +381,16 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
         h.select.setChecked(selected.contains(dst));
         h.select.setOnCheckedChangeListener((b, on) -> toggle(dst, on));
 
-        h.resolve.setVisibility(m.optBoolean("conflict") && !running ? View.VISIBLE : View.GONE);
-        h.resolve.setOnClickListener(v -> resolve(m));
+        boolean tooBig = m.optBoolean("too_big");
+        h.resolve.setVisibility((m.optBoolean("conflict") || tooBig) && !running ? View.VISIBLE : View.GONE);
+        h.resolve.setText(tooBig ? "Remove" : "Resolve");
+        h.resolve.setOnClickListener(v -> {
+            if (tooBig) {
+                confirmRemove(java.util.Collections.singletonList(dst), m.optString("status"));
+            } else {
+                resolve(m);
+            }
+        });
         h.check.setEnabled(enabled && !running);
         h.check.setText(running ? "Checking…" : "Check now");
         h.check.setOnClickListener(v -> activity.checkNow(dst));
@@ -508,6 +523,11 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
 
     /** Removing one mirror or several: the same question, worded for how many. */
     private void confirmRemove(List<String> dsts) {
+        confirmRemove(dsts, null);
+    }
+
+    /** `reason`: why the app recommends it, or null when the user asked. */
+    private void confirmRemove(List<String> dsts, String reason) {
         boolean many = dsts.size() > 1;
         View view = LayoutInflater.from(activity).inflate(R.layout.dialog_remove, null);
         String message;
@@ -522,6 +542,9 @@ final class MirrorAdapter extends RecyclerView.Adapter<MirrorAdapter.Holder> {
             message = sb.append("\n\nNothing is deleted on GitHub.").toString();
         } else {
             message = "Git Mirror stops copying into " + dsts.get(0) + ". Nothing is deleted on GitHub.";
+        }
+        if (reason != null) {
+            message = reason + "\n\n" + message;
         }
         ((TextView) view.findViewById(R.id.remove_message)).setText(message);
         MaterialCheckBox forget = view.findViewById(R.id.remove_forget);

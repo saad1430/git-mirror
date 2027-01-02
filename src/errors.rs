@@ -21,8 +21,8 @@ fn has_code(text: &str, code: u16) -> bool {
 
 fn explain_text(raw: &str) -> Option<String> {
     let t = raw.to_lowercase();
-    // These two messages are already written for people
-    if t.contains("different history") || t.contains("github refused") {
+    // These messages are already written for people
+    if crate::bigfiles::is_too_big(raw) || t.contains("different history") || t.contains("github refused") {
         return None;
     }
     let fetching = t.contains("fetching from") || t.contains("opening the local copy of the source");

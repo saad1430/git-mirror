@@ -4,6 +4,7 @@
 pub mod account;
 pub mod battery;
 mod bell;
+pub mod bigfiles;
 #[cfg(not(target_os = "android"))]
 pub mod app;
 pub mod config;

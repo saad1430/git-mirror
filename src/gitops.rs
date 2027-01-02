@@ -1,10 +1,12 @@
 //! Git work done in-process with libgit2: no separate `git` program is needed.
+use crate::bigfiles::{self, TooBig};
 use crate::stats;
 use crate::sync::{cancelled, emit, Event};
 use anyhow::{bail, Context, Result};
 use git2::{AutotagOption, Cred, FetchOptions, FetchPrune, PushOptions, RemoteCallbacks, Repository};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -176,6 +178,14 @@ pub fn fetch_source(cache: &Path, src_url: &str, token: Option<String>) -> Resul
     Ok(head)
 }
 
+/// Thrown to break off an upload, see `push`.
+struct StopUpload;
+
+/// What the server had to say about a refused push, without the routine lines ("Resolving deltas...").
+fn server_errors(answer: &str) -> Vec<&str> {
+    answer.split(['\n', '\r']).filter_map(|l| l.trim().strip_prefix("error: ")).collect()
+}
+
 /// Sends the default branch and all tags to the destination. Anything the server refuses is reported.
 pub fn push_destination(cache: &Path, dst_url: &str, token: &str, branch: &str) -> Result<()> {
     push(cache, dst_url, token, branch, true, false)
@@ -269,8 +279,9 @@ fn push(cache: &Path, dst_url: &str, token: &str, branch: &str, with_branch: boo
 
     let mut rejected: Vec<String> = Vec::new();
     let sent = Cell::new(0usize);
-    let last_pct = Cell::new(-1i64);
     let name = repo_label(dst_url);
+    let big: RefCell<Option<TooBig>> = RefCell::new(None);
+    let answer: RefCell<Vec<u8>> = RefCell::new(Vec::new());
     emit(Event::Progress { label: format!("Sending code to {name}..."), frac: None });
     let packed = Cell::new(-1i64);
     {
@@ -285,11 +296,37 @@ fn push(cache: &Path, dst_url: &str, token: &str, branch: &str, with_branch: boo
         cb.push_transfer_progress(|current, total, bytes| {
             stats::add_up(bytes.saturating_sub(sent.get()) as u64);
             sent.set(bytes);
-            let pct = (current * 100 / total.max(1)) as i64;
-            if bytes > 0 && pct != last_pct.get() {
-                last_pct.set(pct);
+            // git2 gives this callback no way to say "stop", but it does end the upload when the callback panics, and
+            // hands the panic on to the caller. `resume_unwind` does that without reporting a crash; it is caught below.
+            if cancelled() {
+                resume_unwind(Box::new(StopUpload));
+            }
+            // Called about twice a second. Always shown: the percentage counts objects, so it stands still during a big file
+            if total > 0 && current >= total {
+                emit(Event::Progress { label: format!("Sent {} to {name}. Waiting for GitHub to process it...", size(bytes)), frac: None });
+            } else if bytes > 0 {
+                let pct = current * 100 / total.max(1);
                 progress(format!("Uploading code to {name}: {pct}% ({} sent)", size(bytes)), current, total);
             }
+        });
+        // The destination said what it has, and nothing was sent yet
+        cb.push_negotiation(|updates| {
+            emit(Event::Progress { label: format!("Checking the file sizes before uploading to {name}..."), frac: None });
+            let updates: Vec<_> = updates.iter().map(|u| (u.src(), u.dst())).collect();
+            match bigfiles::in_push(&repo, &updates)? {
+                Some(found) => {
+                    *big.borrow_mut() = Some(found);
+                    Err(git2::Error::from_str("a file is too large"))
+                }
+                None => Ok(()),
+            }
+        });
+        cb.sideband_progress(|text| {
+            let mut all = answer.borrow_mut();
+            if all.len() < 64 * 1024 {
+                all.extend_from_slice(text);
+            }
+            true
         });
         cb.push_update_reference(|name, status| {
             if let Some(msg) = status {
@@ -301,7 +338,19 @@ fn push(cache: &Path, dst_url: &str, token: &str, branch: &str, with_branch: boo
         let mut po = PushOptions::new();
         po.remote_callbacks(cb);
         let specs: Vec<&str> = specs.iter().map(String::as_str).collect();
-        if let Err(e) = remote.push(&specs, Some(&mut po)) {
+        let pushed = catch_unwind(AssertUnwindSafe(|| remote.push(&specs, Some(&mut po)))).unwrap_or_else(|thrown| {
+            if !thrown.is::<StopUpload>() {
+                resume_unwind(thrown);
+            }
+            Err(git2::Error::from_str("stopped by user"))
+        });
+        if let Err(e) = pushed {
+            if cancelled() {
+                bail!("stopped by user");
+            }
+            if let Some(found) = big.take() {
+                return Err(found.into());
+            }
             if e.code() == git2::ErrorCode::NotFastForward {
                 return Err(DifferentHistory(branch.to_string()).into());
             }
@@ -309,6 +358,14 @@ fn push(cache: &Path, dst_url: &str, token: &str, branch: &str, with_branch: boo
         }
     }
     if !rejected.is_empty() {
+        let answer = answer.take();
+        let answer = String::from_utf8_lossy(&answer);
+        if let Some(found) = bigfiles::in_answer(&answer) {
+            return Err(found.into());
+        }
+        for line in server_errors(&answer) {
+            logln!("  GitHub says: {line}");
+        }
         let first: Vec<_> = rejected.iter().take(3).cloned().collect();
         bail!("GitHub refused {} update(s): {}", rejected.len(), first.join(" | "));
     }
@@ -498,6 +555,28 @@ mod tests {
         assert!(out.find_reference("refs/tags/v2").is_ok());
         assert_eq!(out.find_reference(&format!("refs/heads/{branch}")).unwrap().target(), Some(first));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_file_github_refuses_stops_the_push_before_anything_is_sent() {
+        let base = temp("toobig");
+        let (src, dst, cache) = (base.join("src"), base.join("dst.git"), base.join("cache.git"));
+        let repo = Repository::init(&src).unwrap();
+        commit(&repo, "big.bin", &"x".repeat(bigfiles::LIMIT as usize + 1), "big");
+        commit(&repo, "big.bin", "small again", "smaller");
+        let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        let out = Repository::init_bare(&dst).unwrap();
+        fetch_source(&cache, src.to_str().unwrap(), None).unwrap();
+        let err = push_destination(&cache, dst.to_str().unwrap(), "unused", &branch).unwrap_err();
+        assert_eq!(err.downcast_ref::<TooBig>().map(|b| b.path.as_str()), Some("big.bin"), "{err:#}");
+        assert!(out.is_empty().unwrap());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_the_servers_errors_are_shown() {
+        let said = "Resolving deltas: 10%\rResolving deltas: 100%, done.\nerror: GH013: Repository rule violations\n\nwarning: x\n";
+        assert_eq!(server_errors(said), ["GH013: Repository rule violations"]);
     }
 
     #[test]
